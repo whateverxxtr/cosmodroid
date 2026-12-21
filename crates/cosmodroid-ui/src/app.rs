@@ -1,0 +1,682 @@
+//! `libcosmic` 1.0 `Application` implementation wiring COSMIC theming, `NavBar`, `HeaderBar`,
+//! `ContextDrawer`, `ConfigRepository`, and async `cosmodroid-daemon` IPC tasks.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use cosmic::iced::{Alignment, Length, Subscription};
+use cosmic::prelude::*;
+use cosmic::widget::{self, about::About, icon, menu, nav_bar};
+use cosmodroid_core::{
+    APP_ID, APP_NAME, ConfigRepository, CosmoDroidPaths, DeviceProfile, InstanceConfig, Orientation,
+};
+use cosmodroid_daemon::DaemonClient;
+use cosmodroid_doctor::{HostReport, run_diagnostics};
+use cosmodroid_image::HttpImageManager;
+use cosmodroid_proto::{DaemonRequest, DaemonResponse, InstanceSummary};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::display_bridge::TransportMode;
+use crate::state::{
+    AppSection, ContextPage, CreateInstanceDraft, DaemonConnectionState, ImageDownloadProgressUi,
+    UiState, ViewportState,
+};
+use crate::views;
+
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+const APP_ICON: &[u8] = include_bytes!("../resources/icons/cosmodroid.svg");
+
+/// Actions triggered from the COSMIC top-left application menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    NewInstance,
+    RunDoctor,
+    About,
+}
+
+impl menu::action::MenuAction for MenuAction {
+    type Message = Message;
+
+    fn message(&self) -> Self::Message {
+        match self {
+            Self::NewInstance => Message::ToggleContextPage(ContextPage::CreateInstance),
+            Self::RunDoctor => Message::RunDoctor,
+            Self::About => Message::ToggleContextPage(ContextPage::About),
+        }
+    }
+}
+
+/// All UI and async background events processed by [`CosmoDroidApp`].
+#[derive(Debug, Clone)]
+pub enum Message {
+    ToggleContextPage(ContextPage),
+    JumpToSettings,
+    OpenInstanceViewport(Uuid),
+    RunDoctor,
+    DoctorCompleted(Box<HostReport>),
+    RefreshDaemon,
+    DaemonPolled(Result<DaemonSnapshot, String>),
+    DownloadDefaultImage,
+    ImageDownloadFinished(Result<String, String>),
+    StartInstance(Uuid),
+    StopInstance(Uuid),
+    PauseInstance(Uuid),
+    ResumeInstance(Uuid),
+    InstanceActionFinished(Result<InstanceActionOutcome, String>),
+    DraftNameChanged(String),
+    DraftProfileSelected(usize),
+    CreateInstanceSubmit,
+    StoreQueryChanged(String),
+    RequestInstallApp(String),
+    SetAutoDownloadImage(bool),
+    SetCreateDesktopShortcuts(bool),
+    SetEcoMode(bool),
+    ToggleOrientation,
+    ToggleMute,
+    ToggleFpsHud,
+    ToggleKeymapOverlay,
+    AndroidNavBack,
+    AndroidNavHome,
+    DismissToast,
+    OpenUrl(String),
+}
+
+/// Snapshot returned by polling `cosmodroid-daemon` over Unix domain socket.
+#[derive(Debug, Clone)]
+pub struct DaemonSnapshot {
+    pub uptime_secs: u64,
+    pub running_instances: usize,
+    pub installed_images: usize,
+    pub summaries: Vec<InstanceSummary>,
+}
+
+/// Outcome of an async VM lifecycle command sent to `cosmodroid-daemon`.
+#[derive(Debug, Clone)]
+pub struct InstanceActionOutcome {
+    pub instance_id: Uuid,
+    pub message: String,
+    pub display_socket: Option<String>,
+}
+
+/// Top-level `libcosmic` application model for `CosmoDroid`.
+pub struct CosmoDroidApp {
+    core: cosmic::Core,
+    nav: nav_bar::Model,
+    context_page: ContextPage,
+    about: About,
+    key_binds: HashMap<menu::KeyBind, MenuAction>,
+    paths: CosmoDroidPaths,
+    state: UiState,
+}
+
+impl cosmic::Application for CosmoDroidApp {
+    type Executor = cosmic::executor::Default;
+    type Flags = ();
+    type Message = Message;
+
+    const APP_ID: &'static str = APP_ID;
+
+    fn core(&self) -> &cosmic::Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut cosmic::Core {
+        &mut self.core
+    }
+
+    fn init(
+        core: cosmic::Core,
+        _flags: Self::Flags,
+    ) -> (Self, Task<cosmic::Action<Self::Message>>) {
+        let mut nav = nav_bar::Model::default();
+        for (idx, section) in AppSection::all().iter().copied().enumerate() {
+            let item = nav
+                .insert()
+                .text(section.title())
+                .data::<AppSection>(section)
+                .icon(icon::from_name(section.icon_name()));
+            if idx == 0 {
+                item.activate();
+            }
+        }
+
+        let about = About::default()
+            .name(APP_NAME)
+            .icon(icon::from_svg_bytes(APP_ICON))
+            .version(env!("CARGO_PKG_VERSION"))
+            .license(env!("CARGO_PKG_LICENSE"))
+            .links([("GitHub Repository", REPOSITORY)]);
+
+        let paths = CosmoDroidPaths::resolve()
+            .unwrap_or_else(|_| CosmoDroidPaths::under_root("/tmp/cosmodroid"));
+        let _ = paths.ensure_all();
+
+        let repo = ConfigRepository::new(paths.clone());
+        let global_config = repo.load_global_config().unwrap_or_default();
+        let instances = repo.list_instances().unwrap_or_default();
+        let installed_images = HttpImageManager::new(paths.clone())
+            .and_then(|mgr| mgr.list_installed_manifests())
+            .unwrap_or_default();
+        let host_report = run_diagnostics();
+
+        let active_instance_id = instances.first().map(|i| i.id);
+        let state = UiState {
+            daemon: DaemonConnectionState::Checking,
+            host_report,
+            global_config,
+            installed_images,
+            download_progress: None,
+            instances,
+            live_summaries: Vec::new(),
+            device_profiles: DeviceProfile::built_in_presets(),
+            create_draft: CreateInstanceDraft::default(),
+            viewport: ViewportState {
+                active_instance_id,
+                ..ViewportState::default()
+            },
+            store_query: String::new(),
+            store_featured: UiState::placeholder_store_catalog(),
+            last_toast: None,
+        };
+
+        let mut app = Self {
+            core,
+            nav,
+            context_page: ContextPage::About,
+            about,
+            key_binds: HashMap::new(),
+            paths,
+            state,
+        };
+
+        let title_task = app.update_title();
+        let poll_task = app.spawn_daemon_poll();
+        (app, Task::batch([title_task, poll_task]))
+    }
+
+    fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
+        let menu_bar = menu::bar(vec![menu::Tree::with_children(
+            menu::root("CosmoDroid").apply(Element::from),
+            menu::items(
+                &self.key_binds,
+                vec![
+                    menu::Item::Button("Yeni Örnek Oluştur", None, MenuAction::NewInstance),
+                    menu::Item::Button("Sistemi Tara (Doctor)", None, MenuAction::RunDoctor),
+                    menu::Item::Divider,
+                    menu::Item::Button("Hakkında", None, MenuAction::About),
+                ],
+            ),
+        )]);
+        vec![menu_bar.into()]
+    }
+
+    fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
+        let daemon_badge = match &self.state.daemon {
+            DaemonConnectionState::Checking => "Daemon: Kontrol...",
+            DaemonConnectionState::Connected { .. } => "Daemon: Bağlı",
+            DaemonConnectionState::Offline(_) => "Daemon: Çevrimdışı",
+        };
+        vec![
+            widget::button::standard(daemon_badge)
+                .on_press(Message::RefreshDaemon)
+                .into(),
+            widget::button::standard("Kontroller")
+                .on_press(Message::ToggleContextPage(ContextPage::QuickControls))
+                .into(),
+        ]
+    }
+
+    fn nav_model(&self) -> Option<&nav_bar::Model> {
+        Some(&self.nav)
+    }
+
+    fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<cosmic::Action<Self::Message>> {
+        self.nav.activate(id);
+        self.update_title()
+    }
+
+    fn context_drawer(&self) -> widget::ContextDrawer<'_, Self::Message> {
+        match self.context_page {
+            ContextPage::About => widget::context_drawer(
+                widget::about(&self.about, |url| Message::OpenUrl(url.to_string())),
+                Message::ToggleContextPage(ContextPage::About),
+            ),
+            ContextPage::QuickControls => widget::context_drawer(
+                self.quick_controls_drawer(),
+                Message::ToggleContextPage(ContextPage::QuickControls),
+            )
+            .title("Hızlı Ekran Kontrolleri"),
+            ContextPage::CreateInstance => widget::context_drawer(
+                self.create_instance_drawer(),
+                Message::ToggleContextPage(ContextPage::CreateInstance),
+            )
+            .title("Yeni Android Örneği"),
+        }
+    }
+
+    fn view(&self) -> Element<'_, Self::Message> {
+        let active = self
+            .nav
+            .active_data::<AppSection>()
+            .copied()
+            .unwrap_or(AppSection::Library);
+
+        let page = match active {
+            AppSection::Library => views::library::view(&self.state),
+            AppSection::Store => views::store::view(&self.state),
+            AppSection::Instances => views::instances::view(&self.state),
+            AppSection::Settings => views::settings::view(&self.state),
+        };
+
+        if let Some(toast) = &self.state.last_toast {
+            let sp = cosmic::theme::spacing();
+            let bar = widget::container(
+                widget::row::with_capacity(3)
+                    .push(widget::text::caption(toast))
+                    .push(views::h_spacer())
+                    .push(widget::button::text("Kapat").on_press(Message::DismissToast))
+                    .align_y(Alignment::Center),
+            )
+            .padding([sp.space_xxs, sp.space_m])
+            .width(Length::Fill)
+            .class(cosmic::style::Container::Card);
+
+            widget::column::with_capacity(2)
+                .push(page)
+                .push(bar)
+                .height(Length::Fill)
+                .into()
+        } else {
+            page
+        }
+    }
+
+    fn subscription(&self) -> Subscription<Self::Message> {
+        cosmic::iced::time::every(Duration::from_secs(5)).map(|_| Message::RefreshDaemon)
+    }
+
+    fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
+        match message {
+            Message::RunDoctor => Task::perform(
+                tokio::task::spawn_blocking(run_diagnostics),
+                |res| match res {
+                    Ok(report) => cosmic::action::app(Message::DoctorCompleted(Box::new(report))),
+                    Err(_) => cosmic::action::app(Message::DismissToast),
+                },
+            ),
+            Message::RefreshDaemon => self.spawn_daemon_poll(),
+            Message::DownloadDefaultImage => self.spawn_image_download(),
+            Message::StartInstance(id) => self.spawn_instance_rpc(
+                id,
+                DaemonRequest::StartInstance {
+                    instance_id: id.to_string(),
+                },
+            ),
+            Message::StopInstance(id) => self.spawn_instance_rpc(
+                id,
+                DaemonRequest::StopInstance {
+                    instance_id: id.to_string(),
+                },
+            ),
+            Message::PauseInstance(id) => self.spawn_instance_rpc(
+                id,
+                DaemonRequest::PauseInstance {
+                    instance_id: id.to_string(),
+                },
+            ),
+            Message::ResumeInstance(id) => self.spawn_instance_rpc(
+                id,
+                DaemonRequest::ResumeInstance {
+                    instance_id: id.to_string(),
+                },
+            ),
+            Message::InstanceActionFinished(Ok(outcome)) => {
+                self.state.last_toast = Some(outcome.message.clone());
+                self.state.viewport.status_banner = outcome.message;
+                if let Some(sock) = outcome.display_socket {
+                    self.state.viewport.active_instance_id = Some(outcome.instance_id);
+                    self.state.viewport.display_socket = Some(sock);
+                    self.state.viewport.transport = TransportMode::DmaBufZeroCopy;
+                }
+                self.spawn_daemon_poll()
+            }
+            other => {
+                self.handle_sync_message(other);
+                Task::none()
+            }
+        }
+    }
+}
+
+impl CosmoDroidApp {
+    fn handle_sync_message(&mut self, message: Message) {
+        match message {
+            Message::ToggleContextPage(page) => {
+                if self.context_page == page {
+                    self.toggle_show_context();
+                } else {
+                    self.context_page = page;
+                    self.set_show_context(true);
+                }
+            }
+            Message::JumpToSettings => self.activate_section(AppSection::Settings),
+            Message::OpenInstanceViewport(id) => {
+                self.state.viewport.active_instance_id = Some(id);
+                self.activate_section(AppSection::Instances);
+            }
+            Message::DoctorCompleted(report) => {
+                self.state.host_report = *report;
+                self.state.last_toast = Some("Sistem donanım taraması güncellendi.".into());
+            }
+            Message::DaemonPolled(Ok(snap)) => {
+                self.state.daemon = DaemonConnectionState::Connected {
+                    uptime_secs: snap.uptime_secs,
+                    running_instances: snap.running_instances,
+                    installed_images: snap.installed_images,
+                };
+                self.state.live_summaries = snap.summaries;
+            }
+            Message::DaemonPolled(Err(err)) => {
+                self.state.daemon = DaemonConnectionState::Offline(err);
+            }
+            Message::ImageDownloadFinished(res) => {
+                self.state.download_progress = None;
+                match res {
+                    Ok(msg) => {
+                        self.state.installed_images = HttpImageManager::new(self.paths.clone())
+                            .and_then(|mgr| mgr.list_installed_manifests())
+                            .unwrap_or_default();
+                        self.state.last_toast = Some(msg);
+                    }
+                    Err(err) => {
+                        self.state.last_toast = Some(format!("İmaj indirilemedi: {err}"));
+                    }
+                }
+            }
+            Message::InstanceActionFinished(Err(err)) => {
+                self.state.last_toast = Some(err.clone());
+                self.state.viewport.status_banner = err;
+            }
+            Message::DraftNameChanged(name) => self.state.create_draft.name = name,
+            Message::DraftProfileSelected(idx) => self.state.create_draft.profile_index = idx,
+            Message::CreateInstanceSubmit => self.submit_new_instance(),
+            Message::StoreQueryChanged(q) => self.state.store_query = q,
+            Message::RequestInstallApp(pkg) => {
+                self.state.last_toast = Some(format!(
+                    "'{pkg}' tek tıkla kurulumu Faz 4'te Play Store Protobuf + vsock motoruna bağlanacak."
+                ));
+            }
+            Message::SetAutoDownloadImage(v) => {
+                self.state.global_config.auto_download_image_on_first_launch = v;
+                self.persist_global_config();
+            }
+            Message::SetCreateDesktopShortcuts(v) => {
+                self.state.global_config.create_desktop_shortcuts_on_install = v;
+                self.persist_global_config();
+            }
+            Message::SetEcoMode(v) => {
+                self.state.global_config.enable_eco_mode_when_unfocused = v;
+                self.persist_global_config();
+            }
+            Message::ToggleOrientation => {
+                self.state.viewport.orientation = match self.state.viewport.orientation {
+                    Orientation::Landscape => Orientation::Portrait,
+                    Orientation::Portrait => Orientation::Landscape,
+                };
+            }
+            Message::ToggleMute => self.state.viewport.muted = !self.state.viewport.muted,
+            Message::ToggleFpsHud => {
+                self.state.viewport.show_fps_hud = !self.state.viewport.show_fps_hud;
+            }
+            Message::ToggleKeymapOverlay => {
+                self.state.viewport.show_keymap_overlay = !self.state.viewport.show_keymap_overlay;
+            }
+            Message::AndroidNavBack | Message::AndroidNavHome => {
+                self.state.last_toast = Some(
+                    "Android navigasyon olayları Faz 3 guest-agent üzerinden iletilecek.".into(),
+                );
+            }
+            Message::DismissToast => self.state.last_toast = None,
+            Message::OpenUrl(url) => self.state.last_toast = Some(format!("Bağlantı: {url}")),
+            _ => {}
+        }
+    }
+    fn update_title(&mut self) -> Task<cosmic::Action<Message>> {
+        let section_title = self
+            .nav
+            .active_data::<AppSection>()
+            .map_or("Kütüphane", |s| s.title());
+        let title = format!("{APP_NAME} — {section_title}");
+        if let Some(id) = self.core.main_window_id() {
+            self.set_window_title(title, id)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn activate_section(&mut self, target: AppSection) {
+        let target_id = self
+            .nav
+            .iter()
+            .find(|&id| self.nav.data::<AppSection>(id) == Some(&target));
+        if let Some(id) = target_id {
+            self.nav.activate(id);
+        }
+    }
+
+    fn persist_global_config(&mut self) {
+        let repo = ConfigRepository::new(self.paths.clone());
+        if let Err(err) = repo.save_global_config(&self.state.global_config) {
+            warn!(%err, "failed saving config.ron");
+            self.state.last_toast = Some(format!("Ayar kaydedilemedi: {err}"));
+        }
+    }
+
+    fn submit_new_instance(&mut self) {
+        let repo = ConfigRepository::new(self.paths.clone());
+        let cid = match repo.allocate_next_vsock_cid() {
+            Ok(c) => c,
+            Err(err) => {
+                self.state.last_toast = Some(format!("CID atanamadı: {err}"));
+                return;
+            }
+        };
+
+        let profile = self
+            .state
+            .device_profiles
+            .get(self.state.create_draft.profile_index)
+            .cloned()
+            .unwrap_or_else(DeviceProfile::rog_phone_9);
+
+        let name = if self.state.create_draft.name.trim().is_empty() {
+            format!("Android {cid}")
+        } else {
+            self.state.create_draft.name.trim().to_string()
+        };
+
+        let mut inst =
+            InstanceConfig::new_default(name, self.state.create_draft.image_id.clone(), cid);
+        inst.display = profile.default_display;
+        inst.device_profile = profile;
+        inst.resources.vcpus = self.state.create_draft.vcpus;
+        inst.resources.memory_mib = self.state.create_draft.memory_mib;
+
+        match repo.save_instance(&inst) {
+            Ok(()) => {
+                self.state.instances = repo.list_instances().unwrap_or_default();
+                self.state.viewport.active_instance_id = Some(inst.id);
+                self.set_show_context(false);
+                self.state.last_toast = Some(format!("'{}' örneği oluşturuldu.", inst.name));
+            }
+            Err(err) => {
+                self.state.last_toast = Some(format!("Örnek kaydedilemedi: {err}"));
+            }
+        }
+    }
+
+    fn spawn_daemon_poll(&self) -> Task<cosmic::Action<Message>> {
+        let socket = self.paths.daemon_socket();
+        Task::perform(
+            async move {
+                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                let status = client
+                    .call(DaemonRequest::GetDaemonStatus)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let (uptime_secs, running_instances, installed_images) = match status {
+                    DaemonResponse::DaemonStatus {
+                        uptime_secs,
+                        running_instances,
+                        installed_images,
+                    } => (uptime_secs, running_instances, installed_images),
+                    DaemonResponse::Error { message, .. } => return Err(message),
+                    _ => return Err("unexpected status reply".into()),
+                };
+
+                let summaries = match client
+                    .call(DaemonRequest::ListInstances)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::Instances { items } => items,
+                    _ => Vec::new(),
+                };
+
+                Ok(DaemonSnapshot {
+                    uptime_secs,
+                    running_instances,
+                    installed_images,
+                    summaries,
+                })
+            },
+            |res| cosmic::action::app(Message::DaemonPolled(res)),
+        )
+    }
+
+    fn spawn_image_download(&mut self) -> Task<cosmic::Action<Message>> {
+        let image_id = "aosp-15-x86_64".to_string();
+        self.state.download_progress = Some(ImageDownloadProgressUi {
+            image_id: image_id.clone(),
+            artifact: "catalog.json".into(),
+            percent: 5,
+            status_text: "Daemon üzerinden indirme başlatılıyor...".into(),
+        });
+        let socket = self.paths.daemon_socket();
+        Task::perform(
+            async move {
+                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                match client
+                    .call(DaemonRequest::DownloadImage { image_id })
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::Ok => Ok("Android EROFS imajı indirildi ve doğrulandı.".into()),
+                    DaemonResponse::Error { message, .. } => Err(message),
+                    other => Err(format!("beklenmeyen yanıt: {other:?}")),
+                }
+            },
+            |res| cosmic::action::app(Message::ImageDownloadFinished(res)),
+        )
+    }
+
+    fn spawn_instance_rpc(
+        &self,
+        instance_id: Uuid,
+        request: DaemonRequest,
+    ) -> Task<cosmic::Action<Message>> {
+        let socket = self.paths.daemon_socket();
+        Task::perform(
+            async move {
+                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                match client.call(request).await.map_err(|e| e.to_string())? {
+                    DaemonResponse::InstanceDisplayReady { display_socket, .. } => {
+                        Ok(InstanceActionOutcome {
+                            instance_id,
+                            message: "Android örneği başlatıldı ve ekran soketi hazır.".into(),
+                            display_socket: Some(display_socket),
+                        })
+                    }
+                    DaemonResponse::Ok => Ok(InstanceActionOutcome {
+                        instance_id,
+                        message: "Örnek komutu başarıyla uygulandı.".into(),
+                        display_socket: None,
+                    }),
+                    DaemonResponse::Error { message, .. } => Err(message),
+                    other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
+                }
+            },
+            |res| cosmic::action::app(Message::InstanceActionFinished(res)),
+        )
+    }
+
+    fn quick_controls_drawer(&self) -> Element<'_, Message> {
+        widget::settings::section()
+            .title("Ekran & Girdi")
+            .add(
+                widget::settings::item::builder("FPS & Aktarım HUD").control(
+                    widget::toggler(self.state.viewport.show_fps_hud)
+                        .on_toggle(|_| Message::ToggleFpsHud),
+                ),
+            )
+            .add(
+                widget::settings::item::builder("Keymapper Katmanı").control(
+                    widget::toggler(self.state.viewport.show_keymap_overlay)
+                        .on_toggle(|_| Message::ToggleKeymapOverlay),
+                ),
+            )
+            .add(widget::settings::item::builder("Sesi Kapat").control(
+                widget::toggler(self.state.viewport.muted).on_toggle(|_| Message::ToggleMute),
+            ))
+            .into()
+    }
+
+    fn create_instance_drawer(&self) -> Element<'_, Message> {
+        let sp = cosmic::theme::spacing();
+        let mut profiles_col =
+            widget::column::with_capacity(self.state.device_profiles.len()).spacing(sp.space_xxs);
+
+        for (idx, p) in self.state.device_profiles.iter().enumerate() {
+            let label = format!(
+                "{} ({}x{} @ {}Hz)",
+                p.display_name,
+                p.default_display.width,
+                p.default_display.height,
+                p.default_display.refresh_rate_hz
+            );
+            let btn = if idx == self.state.create_draft.profile_index {
+                widget::button::suggested(label)
+            } else {
+                widget::button::standard(label)
+            }
+            .on_press(Message::DraftProfileSelected(idx));
+            profiles_col = profiles_col.push(btn);
+        }
+
+        widget::column::with_capacity(6)
+            .push(widget::text::caption("Örnek Adı"))
+            .push(
+                widget::text_input("Örn: Main Gaming", &self.state.create_draft.name)
+                    .on_input(Message::DraftNameChanged),
+            )
+            .push(widget::text::caption("Cihaz Profili (Play Store & Ekran)"))
+            .push(profiles_col)
+            .push(widget::text::caption(format!(
+                "Taban İmaj: {} (Salt-Okunur EROFS + CoW)",
+                self.state.create_draft.image_id
+            )))
+            .push(
+                widget::button::suggested("Örneği Kaydet").on_press(Message::CreateInstanceSubmit),
+            )
+            .spacing(sp.space_s)
+            .into()
+    }
+}

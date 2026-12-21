@@ -23,7 +23,7 @@
 | `cosmodroid-input` | COSMIC uyumlu `.ron` Keymapper profil şeması (WASD, FPS fare kilidi, gamepad) |
 | `cosmodroid-guest-agent` | Android içinde çalışacak hafif Rust RPC ajanı |
 | `cosmodroid-daemon` | Unix-socket üzerinden VM yaşam döngüsü, imaj indirme ve olay akışı orkestratörü (`cosmodroid-daemon`) |
-| `cosmodroid-ui` | Faz 2'de bağlanacak `libcosmic` masaüstü arayüz çatısı |
+| `cosmodroid-ui` | `libcosmic` 1.0 tabanlı COSMIC native masaüstü uygulaması + QEMU `D-Bus`/`DMA-BUF` ekran köprüsü (`cosmodroid-ui`) |
 | `cosmodroid-cli` | `cosmodroid` komut satırı arayüzü (`doctor`, `paths`, `config`, `daemon`, `image`, `instance`, `profiles`, `keymap-template`) |
 
 ## Hızlı Başlangıç
@@ -39,6 +39,9 @@ cargo run -p cosmodroid-cli -- doctor --strict
 # Arka plan orkestratör daemon'unu başlatın (ayrı terminalde):
 cargo run -p cosmodroid-daemon
 cargo run -p cosmodroid-cli -- daemon status
+
+# COSMIC native masaüstü arayüzünü (libcosmic) başlatın:
+cargo run -p cosmodroid-ui
 
 # Android EROFS imajlarını listeleyin, çekin (HTTP + zstd + SHA-256) veya doğrulayın:
 cargo run -p cosmodroid-cli -- image list
@@ -60,7 +63,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - [x] **Faz 0:** Cargo monorepo iskeleti, paylaşılan modeller, `vsock` & daemon RPC protokolleri, `cosmodroid doctor` teşhis motoru ve CI hattı
 - [x] **Faz 1:** Gerçek `QemuBackend` + `QMP` kontrol istemcisi, `qemu-img` `CoW` disk yöneticisi, HTTP/`zstd`/SHA-256 ilk açılış imaj indiricisi ve `cosmodroid-daemon` orkestratörü
-- [ ] **Faz 2:** `libcosmic` arayüzü ve DMA-BUF sıfır kopyalı ekran gömme
+- [x] **Faz 2:** `libcosmic` 1.0 COSMIC native arayüzü (canlı tema/buzlu cam, Kütüphane, Mağaza, gömülü Ekran & Yan Araç Çubuğu, canlı `doctor` Ayarlar) ve QEMU `org.qemu.Display1` (`D-Bus GL` / `DMA-BUF`) köprüsü
 - [ ] **Faz 3:** Android içi Rust `guest-agent` ve `virtio-vsock` entegrasyonu
 - [ ] **Faz 4:** Google Play Protobuf API, F-Droid ve tek tıkla Split-APK/OBB kurulumu
 - [ ] **Faz 5:** Özel AOSP x86_64 `EROFS` imaj derleme hattı ve ilk açılış indiricisi

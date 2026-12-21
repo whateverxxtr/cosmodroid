@@ -1,0 +1,288 @@
+//! Pure, unit-testable UI state structures shared across all `libcosmic` views.
+
+use cosmodroid_core::{DeviceProfile, GlobalConfig, ImageManifest, InstanceConfig, Orientation};
+use cosmodroid_doctor::HostReport;
+use cosmodroid_proto::InstanceSummary;
+use cosmodroid_store::{CompatibilityBadge, StoreAppDetails, StoreSource};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::display_bridge::TransportMode;
+
+/// Primary navigation sections displayed in the `libcosmic` `NavBar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppSection {
+    /// Installed Android apps across instances with one-click launch & first-launch image wizard.
+    Library,
+    /// Native Play Store / F-Droid discovery & one-click installer (UI wired for Phase 4).
+    Store,
+    /// Multi-Instance VM manager and embedded Android viewport with BlueStacks-style toolbar.
+    Instances,
+    /// Live `cosmodroid-doctor` hardware diagnostics, GPU backend, and COSMIC theme settings.
+    Settings,
+}
+
+impl AppSection {
+    /// Returns all top-level sections in sidebar display order.
+    pub const fn all() -> &'static [Self] {
+        &[Self::Library, Self::Store, Self::Instances, Self::Settings]
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Library => "Kütüphane",
+            Self::Store => "Mağaza",
+            Self::Instances => "Örnekler & Ekran",
+            Self::Settings => "Ayarlar & Sistem",
+        }
+    }
+
+    pub const fn icon_name(self) -> &'static str {
+        match self {
+            Self::Library => "view-app-grid-symbolic",
+            Self::Store => "system-software-install-symbolic",
+            Self::Instances => "computer-symbolic",
+            Self::Settings => "preferences-system-symbolic",
+        }
+    }
+}
+
+/// Context drawer pages sliding in from the right edge following COSMIC HIG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextPage {
+    #[default]
+    About,
+    QuickControls,
+    CreateInstance,
+}
+
+/// Connection health of the local `cosmodroid-daemon` Unix socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonConnectionState {
+    Checking,
+    Connected {
+        uptime_secs: u64,
+        running_instances: usize,
+        installed_images: usize,
+    },
+    Offline(String),
+}
+
+/// Progress snapshot shown in the First-Launch Image Download banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageDownloadProgressUi {
+    pub image_id: String,
+    pub artifact: String,
+    pub percent: u8,
+    pub status_text: String,
+}
+
+/// State of the embedded BlueStacks-style Android viewport & side control bar.
+#[derive(Debug, Clone)]
+pub struct ViewportState {
+    pub active_instance_id: Option<Uuid>,
+    pub display_socket: Option<String>,
+    pub transport: TransportMode,
+    pub orientation: Orientation,
+    pub show_fps_hud: bool,
+    pub show_keymap_overlay: bool,
+    pub muted: bool,
+    pub fps: f32,
+    pub frame_time_ms: f32,
+    pub status_banner: String,
+}
+
+impl Default for ViewportState {
+    fn default() -> Self {
+        Self {
+            active_instance_id: None,
+            display_socket: None,
+            transport: TransportMode::Disconnected,
+            orientation: Orientation::Landscape,
+            show_fps_hud: true,
+            show_keymap_overlay: false,
+            muted: false,
+            fps: 0.0,
+            frame_time_ms: 0.0,
+            status_banner: "Başlatılmış bir Android örneği seçin veya yeni örnek oluşturun.".into(),
+        }
+    }
+}
+
+/// Draft form inputs for creating a new VM instance from the Context Drawer.
+#[derive(Debug, Clone)]
+pub struct CreateInstanceDraft {
+    pub name: String,
+    pub image_id: String,
+    pub profile_index: usize,
+    pub vcpus: u32,
+    pub memory_mib: u32,
+}
+
+impl Default for CreateInstanceDraft {
+    fn default() -> Self {
+        Self {
+            name: "Main Gaming".into(),
+            image_id: "aosp-15-x86_64".into(),
+            profile_index: 0,
+            vcpus: 4,
+            memory_mib: 4096,
+        }
+    }
+}
+
+/// Complete client-side view model backing the `libcosmic` application.
+pub struct UiState {
+    pub daemon: DaemonConnectionState,
+    pub host_report: HostReport,
+    pub global_config: GlobalConfig,
+    pub installed_images: Vec<ImageManifest>,
+    pub download_progress: Option<ImageDownloadProgressUi>,
+    pub instances: Vec<InstanceConfig>,
+    pub live_summaries: Vec<InstanceSummary>,
+    pub device_profiles: Vec<DeviceProfile>,
+    pub create_draft: CreateInstanceDraft,
+    pub viewport: ViewportState,
+    pub store_query: String,
+    pub store_featured: Vec<StoreAppDetails>,
+    pub last_toast: Option<String>,
+}
+
+impl UiState {
+    /// Returns whether the First-Launch Image Setup wizard banner should be shown.
+    pub fn needs_first_launch_image(&self) -> bool {
+        self.installed_images.is_empty()
+    }
+
+    /// Returns the runtime status string for an instance (`running`, `paused`, `stopped`).
+    pub fn runtime_state_for(&self, id: Uuid) -> &str {
+        let id_str = id.to_string();
+        self.live_summaries
+            .iter()
+            .find(|s| s.id == id_str)
+            .map_or("stopped", |s| s.state.as_str())
+    }
+
+    /// Filters featured/discoverable store items using the current search box text.
+    pub fn filtered_store_apps(&self) -> Vec<&StoreAppDetails> {
+        let q = self.store_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return self.store_featured.iter().collect();
+        }
+        self.store_featured
+            .iter()
+            .filter(|app| {
+                app.title.to_ascii_lowercase().contains(&q)
+                    || app.package_name.to_ascii_lowercase().contains(&q)
+                    || app.developer.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    /// Sample showcase entries shown in the Store UI until Phase 4 connects live Play Store Protobuf queries.
+    pub fn placeholder_store_catalog() -> Vec<StoreAppDetails> {
+        vec![
+            StoreAppDetails {
+                package_name: "org.fdroid.fdroid".into(),
+                title: "F-Droid".into(),
+                developer: "F-Droid Team".into(),
+                summary: "Özgür ve açık kaynaklı Android uygulama deposu".into(),
+                description: "Google hesabı gerektirmeden açık kaynak uygulamaları kurun.".into(),
+                version_name: "1.22".into(),
+                version_code: 1_022_000,
+                rating: Some(4.9),
+                icon_url: None,
+                screenshot_urls: Vec::new(),
+                download_size_bytes: Some(14_000_000),
+                available_abis: Vec::new(),
+                source: StoreSource::FDroid,
+                compatibility: CompatibilityBadge::Verified,
+            },
+            StoreAppDetails {
+                package_name: "com.supercell.brawlstars".into(),
+                title: "Brawl Stars".into(),
+                developer: "Supercell".into(),
+                summary: "Hızlı tempolu 3v3 çok oyunculu aksiyon oyunu".into(),
+                description:
+                    "WASD + fare nişan alma keymapper profili ile masaüstünde akıcı deneyim.".into(),
+                version_name: "59.x".into(),
+                version_code: 59_000,
+                rating: Some(4.5),
+                icon_url: None,
+                screenshot_urls: Vec::new(),
+                download_size_bytes: Some(420_000_000),
+                available_abis: Vec::new(),
+                source: StoreSource::GooglePlay,
+                compatibility: CompatibilityBadge::RequiresArmTranslator,
+            },
+            StoreAppDetails {
+                package_name: "com.whatsapp".into(),
+                title: "WhatsApp Messenger".into(),
+                developer: "WhatsApp LLC".into(),
+                summary: "Uçtan uca şifreli mesajlaşma ve görüntülü arama".into(),
+                description:
+                    "Tek pencere (Single-App) modu ve masaüstü bildirim köprüsü ile uyumlu.".into(),
+                version_name: "2.26".into(),
+                version_code: 26_000,
+                rating: Some(4.4),
+                icon_url: None,
+                screenshot_urls: Vec::new(),
+                download_size_bytes: Some(85_000_000),
+                available_abis: Vec::new(),
+                source: StoreSource::GooglePlay,
+                compatibility: CompatibilityBadge::Playable,
+            },
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmodroid_core::{GpuBackend, HypervisorKind};
+    use cosmodroid_doctor::ReadinessLevel;
+
+    fn sample_state() -> UiState {
+        UiState {
+            daemon: DaemonConnectionState::Checking,
+            host_report: HostReport {
+                arch: "x86_64".into(),
+                readiness: ReadinessLevel::Ready,
+                recommended_hypervisor: HypervisorKind::Qemu,
+                recommended_gpu_backend: GpuBackend::Venus,
+                recommended_vcpus: 4,
+                recommended_memory_mib: 4096,
+                cosmic_detected: true,
+                gpus: Vec::new(),
+                checks: Vec::new(),
+            },
+            global_config: GlobalConfig::default(),
+            installed_images: Vec::new(),
+            download_progress: None,
+            instances: Vec::new(),
+            live_summaries: Vec::new(),
+            device_profiles: DeviceProfile::built_in_presets(),
+            create_draft: CreateInstanceDraft::default(),
+            viewport: ViewportState::default(),
+            store_query: String::new(),
+            store_featured: UiState::placeholder_store_catalog(),
+            last_toast: None,
+        }
+    }
+
+    #[test]
+    fn first_launch_wizard_triggers_when_no_images_installed() {
+        let state = sample_state();
+        assert!(state.needs_first_launch_image());
+    }
+
+    #[test]
+    fn store_search_filters_by_title_and_package() {
+        let mut state = sample_state();
+        state.store_query = "brawl".into();
+        let results = state.filtered_store_apps();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].package_name, "com.supercell.brawlstars");
+    }
+}

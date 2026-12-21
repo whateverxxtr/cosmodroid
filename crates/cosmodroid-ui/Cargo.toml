@@ -1,17 +1,31 @@
 [package]
 name = "cosmodroid-ui"
-description = "COSMIC native desktop application UI built with libcosmic (Phase 2 integration target)"
+description = "COSMIC-native desktop application built with libcosmic and QEMU D-Bus/DMA-BUF viewport bridge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "cosmodroid-ui"
+path = "src/main.rs"
+
 [lints]
 workspace = true
 
 [dependencies]
+cosmodroid-core.workspace = true
+cosmodroid-daemon.workspace = true
+cosmodroid-doctor.workspace = true
+cosmodroid-image.workspace = true
+cosmodroid-proto.workspace = true
+cosmodroid-store.workspace = true
+libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "b126d48f19c658ee51058606ef1d65f783c9e74d", features = ["about", "tokio", "winit", "wayland", "wgpu", "dbus-config"] }
 serde.workspace = true
-
-# Phase 2: Enable native COSMIC theming, widgets, and frosted glass surfaces via libcosmic:
-# libcosmic = { git = "https://github.com/pop-os/libcosmic", features = ["tokio", "winit", "wayland", "wgpu"] }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zbus.workspace = true

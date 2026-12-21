@@ -17,7 +17,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.93"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/cosmodroid/cosmodroid"
 
@@ -52,6 +52,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "ne
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+zbus = { version = "5", default-features = false, features = ["tokio", "p2p"] }
 zstd = "0.13"
 
 cosmodroid-core = { path = "crates/cosmodroid-core" }
@@ -59,5 +60,6 @@ cosmodroid-proto = { path = "crates/cosmodroid-proto" }
 cosmodroid-doctor = { path = "crates/cosmodroid-doctor" }
 cosmodroid-hypervisor = { path = "crates/cosmodroid-hypervisor" }
 cosmodroid-image = { path = "crates/cosmodroid-image" }
+cosmodroid-store = { path = "crates/cosmodroid-store" }
 cosmodroid-input = { path = "crates/cosmodroid-input" }
 cosmodroid-daemon = { path = "crates/cosmodroid-daemon" }

@@ -1,0 +1,139 @@
+//! Library view: First-Launch Android `EROFS` download banner + quick-launch VM/App shelf.
+
+use cosmic::Element;
+use cosmic::iced::{Alignment, Length};
+use cosmic::widget;
+
+use crate::app::Message;
+use crate::state::{ContextPage, DaemonConnectionState, UiState};
+use crate::views::{cosmic_card, h_spacer};
+
+pub fn view(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
+    let mut col = widget::column::with_capacity(5).spacing(sp.space_m);
+
+    // Header row
+    let header = widget::row::with_capacity(3)
+        .push(widget::text::title2("Uygulama Kütüphanesi"))
+        .push(h_spacer())
+        .push(
+            widget::button::suggested("Yeni Örnek")
+                .on_press(Message::ToggleContextPage(ContextPage::CreateInstance)),
+        )
+        .align_y(Alignment::Center);
+    col = col.push(header);
+
+    // First-launch on-demand Android EROFS image download card
+    if state.needs_first_launch_image() {
+        col = col.push(first_launch_image_card(state));
+    }
+
+    // Daemon connectivity notice if offline
+    if let DaemonConnectionState::Offline(reason) = &state.daemon {
+        let notice = widget::row::with_capacity(3)
+            .push(widget::text::body(format!(
+                "cosmodroid-daemon bağlı değil ({reason}). Örnekleri başlatmak için daemon'u çalıştırın."
+            )))
+            .push(h_spacer())
+            .push(widget::button::standard("Tekrar Bağlan").on_press(Message::RefreshDaemon))
+            .align_y(Alignment::Center)
+            .spacing(sp.space_s);
+        col = col.push(cosmic_card(notice));
+    }
+
+    // Configured instances quick-launch cards
+    col = col.push(widget::text::title4("Android Örneklerim"));
+    if state.instances.is_empty() {
+        let empty = widget::column::with_capacity(2)
+            .push(widget::text::body(
+                "Henüz yapılandırılmış bir Android örneği yok. Sağ üstteki 'Yeni Örnek' düğmesiyle ilk oyun/uygulama örneğini oluşturabilirsin.",
+            ))
+            .push(
+                widget::button::suggested("İlk Örneği Oluştur")
+                    .on_press(Message::ToggleContextPage(ContextPage::CreateInstance)),
+            )
+            .spacing(sp.space_s);
+        col = col.push(cosmic_card(empty));
+    } else {
+        for inst in &state.instances {
+            let status = state.runtime_state_for(inst.id);
+            let is_running = status == "running" || status == "paused";
+            let action_btn = if is_running {
+                widget::button::destructive("Durdur").on_press(Message::StopInstance(inst.id))
+            } else {
+                widget::button::suggested("Başlat").on_press(Message::StartInstance(inst.id))
+            };
+
+            let row = widget::row::with_capacity(4)
+                .push(
+                    widget::column::with_capacity(2)
+                        .push(widget::text::title4(&inst.name))
+                        .push(widget::text::caption(format!(
+                            "{} • {}x{} @ {}Hz • {} vCPU / {} MiB • durum: {status}",
+                            inst.device_profile.display_name,
+                            inst.display.width,
+                            inst.display.height,
+                            inst.display.refresh_rate_hz,
+                            inst.resources.vcpus,
+                            inst.resources.memory_mib
+                        )))
+                        .spacing(sp.space_xxs),
+                )
+                .push(h_spacer())
+                .push(
+                    widget::button::standard("Ekranı Aç")
+                        .on_press(Message::OpenInstanceViewport(inst.id)),
+                )
+                .push(action_btn)
+                .spacing(sp.space_s)
+                .align_y(Alignment::Center);
+
+            col = col.push(cosmic_card(row));
+        }
+    }
+
+    widget::scrollable(
+        widget::container(col)
+            .padding(sp.space_l)
+            .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .into()
+}
+
+fn first_launch_image_card(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
+    let mut inner = widget::column::with_capacity(4)
+        .push(widget::text::title3("İlk Kurulum: Android EROFS Sistem İmajı"))
+        .push(widget::text::body(
+            "CosmoDroid paket boyutunu hafif tutmak için Android imajını ilk açılışta indirir. Salt-okunur EROFS imajı SHA-256 ile doğrulanır ve tüm örnekler arasında paylaşılır.",
+        ))
+        .spacing(sp.space_s);
+
+    if let Some(prog) = &state.download_progress {
+        inner = inner
+            .push(widget::text::caption(format!(
+                "{} — {} ({}%)",
+                prog.image_id, prog.status_text, prog.percent
+            )))
+            .push(cosmic::iced::widget::progress_bar(
+                0.0..=100.0,
+                f32::from(prog.percent),
+            ));
+    } else {
+        inner = inner.push(
+            widget::row::with_capacity(2)
+                .push(
+                    widget::button::suggested("Android 15 EROFS İmajını İndir")
+                        .on_press(Message::DownloadDefaultImage),
+                )
+                .push(
+                    widget::button::standard("Sistem Gereksinimlerini Gör")
+                        .on_press(Message::JumpToSettings),
+                )
+                .spacing(sp.space_s),
+        );
+    }
+
+    cosmic_card(inner)
+}

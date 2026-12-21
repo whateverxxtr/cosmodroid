@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Phase 2 (COSMIC Native UI & QEMU D-Bus/DMA-BUF Display Bridge)
+- Built full `libcosmic` 1.0 desktop application (`cosmodroid-ui`) with automatic COSMIC live theme sync (dark/light, accent colors, density, frosted glass), `NavBar`, `HeaderBar`, and `ContextDrawer` (`About`, `QuickControls`, `CreateInstance`).
+- Added original vector app icon (`crates/cosmodroid-ui/resources/icons/cosmodroid.svg`).
+- Implemented modular COSMIC views: `Library` (with First-Launch `EROFS` image download wizard & quick-launch shelf), `Store` (search + compatibility badges ready for Phase 4), `Instances` (BlueStacks-style embedded viewport, side control toolbar, FPS HUD, and multi-instance strip), and `Settings` (persistent `config.ron` toggles + live `cosmodroid-doctor` panel).
+- Added QEMU `org.qemu.Display1` peer D-Bus / `DMA-BUF` display bridge (`cosmodroid-ui::display_bridge`) with `DRM FourCC` descriptor parsing, `SetUIInfo` dynamic resize support, bounds-check-free `BGRX -> RGBA` fallback converter, and rolling `FrameStatsTracker`.
+- Updated GitHub Actions CI (`ci.yml`) with Linux Wayland/`xkbcommon`/D-Bus/EGL/GBM build libraries.
+
 ### Added — Phase 1 (Hypervisor Engine, Image Downloader & Orchestrator Daemon)
 - Added async `QMP` JSON client (`cosmodroid-hypervisor::qmp`) with capability handshake, async event filtering, `query-status`, `stop`, `cont`, `system_powerdown`, and `quit`.
 - Added `qemu-img` Copy-on-Write `userdata.qcow2` disk creation, instant backing-file cloning, and JSON inspection (`cosmodroid-hypervisor::disk`).

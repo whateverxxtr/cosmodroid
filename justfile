@@ -25,6 +25,14 @@ doctor:
 doctor-json:
     cargo run -q -p cosmodroid-cli -- doctor --json
 
+# Launch the background VM orchestrator daemon
+daemon:
+    cargo run -p cosmodroid-daemon
+
+# Launch the COSMIC-native desktop UI (libcosmic)
+ui:
+    cargo run -p cosmodroid-ui
+
 # Build rustdoc API documentation for all workspace crates
 doc:
     cargo doc --workspace --no-deps
