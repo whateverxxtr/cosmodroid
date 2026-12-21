@@ -1,5 +1,7 @@
-//! On-demand Android `EROFS` image manager, SHA-256 integrity verifier, and Copy-on-Write
-//! `userdata` disk lifecycle abstraction.
+//! On-demand Android `EROFS` image downloader, `zstd` decompressor, SHA-256 integrity verifier,
+//! and local manifest store.
+
+pub mod downloader;
 
 use std::path::{Path, PathBuf};
 
@@ -9,7 +11,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
 
-/// Errors raised while fetching, verifying, or preparing Android OS images.
+pub use downloader::{
+    CATALOG_URL_ENV, DEFAULT_CATALOG_URL, HttpImageManager, ImageCatalog, InstalledBootFiles,
+};
+
+/// Errors raised while fetching, decompressing, verifying, or preparing Android OS images.
 #[derive(Debug, Error)]
 pub enum ImageError {
     #[error("I/O error at {path}: {source}")]
@@ -19,6 +25,15 @@ pub enum ImageError {
         source: std::io::Error,
     },
 
+    #[error("HTTP error while downloading image: {0}")]
+    Http(String),
+
+    #[error("failed to parse image manifest/catalog at {path}: {reason}")]
+    ManifestParse { path: PathBuf, reason: String },
+
+    #[error("failed to decompress zstd artifact {path}: {reason}")]
+    Decompress { path: PathBuf, reason: String },
+
     #[error("SHA-256 mismatch for {filename}: expected {expected}, got {actual}")]
     ChecksumMismatch {
         filename: String,
@@ -26,11 +41,17 @@ pub enum ImageError {
         actual: String,
     },
 
+    #[error("image '{0}' is not installed locally")]
+    ImageNotInstalled(String),
+
+    #[error("image '{image_id}' manifest is missing required artifact role {missing_role}")]
+    IncompleteManifest {
+        image_id: String,
+        missing_role: String,
+    },
+
     #[error("missing required image artifact: {0}")]
     MissingArtifact(PathBuf),
-
-    #[error("image download backend not yet implemented (scheduled for Phase 1/5)")]
-    NotImplemented,
 }
 
 /// Download progress notification emitted during first-launch image setup.
@@ -112,10 +133,11 @@ mod tests {
     use chrono::Utc;
     use cosmodroid_core::{AndroidAbi, ArtifactRole, ImageArtifact, ImageChannel};
     use semver::Version;
+    use uuid::Uuid;
 
     #[tokio::test]
     async fn verifies_valid_and_detects_corrupted_image_artifacts() {
-        let root = std::env::temp_dir().join(format!("cosmodroid-img-test-{}", uuid_stub()));
+        let root = std::env::temp_dir().join(format!("cosmodroid-img-test-{}", Uuid::new_v4()));
         let paths = CosmoDroidPaths::under_root(&root);
         let img_dir = paths.image_dir("aosp-test");
         tokio::fs::create_dir_all(&img_dir).await.unwrap();
@@ -153,11 +175,5 @@ mod tests {
         assert!(matches!(err, ImageError::ChecksumMismatch { .. }));
 
         let _ = tokio::fs::remove_dir_all(&root).await;
-    }
-
-    fn uuid_stub() -> u128 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
     }
 }

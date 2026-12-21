@@ -1,16 +1,16 @@
-//! `cosmodroid` — Command-line interface and diagnostics runner for `CosmoDroid`.
+//! `cosmodroid` — Command-line interface, diagnostics, image manager, and VM controller for `CosmoDroid`.
 
+mod commands;
+
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
-use cosmodroid_core::{
-    APP_ID, APP_NAME, ConfigRepository, CosmoDroidPaths, DeviceProfile, InstanceConfig,
-};
+use cosmodroid_core::{APP_ID, APP_NAME, CosmoDroidPaths, DeviceProfile};
 use cosmodroid_doctor::{ReadinessLevel, format_report, run_diagnostics};
 use cosmodroid_input::KeymapProfile;
 use tracing_subscriber::EnvFilter;
-use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -49,7 +49,17 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    #[command(about = "Manage saved multi-instance Android VM configurations")]
+    #[command(about = "Query or inspect the background cosmodroid-daemon orchestrator")]
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    #[command(about = "Download, verify, and list read-only Android EROFS base images")]
+    Image {
+        #[command(subcommand)]
+        action: ImageAction,
+    },
+    #[command(about = "Create, inspect, and control multi-instance Android VMs")]
     Instance {
         #[command(subcommand)]
         action: InstanceAction,
@@ -66,15 +76,46 @@ enum Commands {
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]
-enum ConfigAction {
+pub enum ConfigAction {
     #[command(about = "Print the current global configuration in RON format")]
     Show,
     #[command(about = "Write default config.ron if it does not already exist")]
     Init,
 }
 
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub enum DaemonAction {
+    #[command(about = "Check whether cosmodroid-daemon is running and print runtime metrics")]
+    Status,
+}
+
 #[derive(Debug, Subcommand)]
-enum InstanceAction {
+pub enum ImageAction {
+    #[command(about = "List locally installed Android EROFS images")]
+    List,
+    #[command(about = "Fetch available Android images from the remote or custom catalog")]
+    Catalog {
+        #[arg(long, help = "Override catalog URL or local JSON path")]
+        catalog_url: Option<String>,
+    },
+    #[command(about = "Download, decompress (.zst), and SHA-256 verify an Android image")]
+    Pull {
+        #[arg(help = "Image ID from the catalog (omit when using --manifest-file)")]
+        image_id: Option<String>,
+        #[arg(long, help = "Override catalog URL or local JSON path")]
+        catalog_url: Option<String>,
+        #[arg(long, help = "Install directly from a local ImageManifest JSON file")]
+        manifest_file: Option<PathBuf>,
+    },
+    #[command(about = "Re-verify SHA-256 checksums of an installed Android image")]
+    Verify {
+        #[arg(help = "Installed image ID to verify")]
+        image_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InstanceAction {
     #[command(about = "List all configured Android VM instances")]
     List,
     #[command(about = "Create and persist a new Android VM instance configuration")]
@@ -108,6 +149,36 @@ enum InstanceAction {
         #[arg(help = "Instance UUID or exact instance name")]
         target: String,
     },
+    #[command(about = "Print the exact QEMU/KVM command line resolved for an instance")]
+    DryRun {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+        #[arg(
+            long,
+            help = "Override GPU backend (auto, venus, gfxstream, virgl, swiftshader)"
+        )]
+        gpu: Option<String>,
+    },
+    #[command(about = "Start an Android VM instance via cosmodroid-daemon")]
+    Start {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+    },
+    #[command(about = "Gracefully stop a running VM instance via QMP")]
+    Stop {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+    },
+    #[command(about = "Pause a running VM instance (Eco-Mode) via QMP")]
+    Pause {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+    },
+    #[command(about = "Resume a paused VM instance via QMP")]
+    Resume {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+    },
 }
 
 #[tokio::main]
@@ -118,7 +189,7 @@ async fn main() -> ExitCode {
         )
         .init();
 
-    match run(Cli::parse()) {
+    match run(Cli::parse()).await {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err:#}");
@@ -127,7 +198,7 @@ async fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<ExitCode> {
+async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Commands::Doctor { json, strict } => {
             let report = run_diagnostics();
@@ -155,8 +226,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("  cache     : {}", paths.cache_dir.display());
             println!("  runtime   : {}", paths.runtime_dir.display());
         }
-        Commands::Config { action } => handle_config(action)?,
-        Commands::Instance { action } => handle_instance(action)?,
+        Commands::Config { action } => commands::handle_config(action)?,
+        Commands::Daemon { action } => commands::handle_daemon(action).await?,
+        Commands::Image { action } => commands::handle_image(action).await?,
+        Commands::Instance { action } => commands::handle_instance(action).await?,
         Commands::Profiles => {
             for profile in DeviceProfile::built_in_presets() {
                 println!(
@@ -179,114 +252,4 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
 
     Ok(ExitCode::SUCCESS)
-}
-
-fn handle_config(action: ConfigAction) -> Result<()> {
-    let repo = ConfigRepository::new(CosmoDroidPaths::resolve()?);
-    match action {
-        ConfigAction::Show => {
-            let config = repo.load_global_config()?;
-            let pretty = ron::ser::PrettyConfig::new().struct_names(true);
-            println!("{}", ron::ser::to_string_pretty(&config, pretty)?);
-        }
-        ConfigAction::Init => {
-            let path = repo.global_config_path();
-            if path.exists() {
-                println!("Config already exists at {}", path.display());
-            } else {
-                let config = repo.load_global_config()?;
-                repo.save_global_config(&config)?;
-                println!("Initialized default config at {}", path.display());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn handle_instance(action: InstanceAction) -> Result<()> {
-    let repo = ConfigRepository::new(CosmoDroidPaths::resolve()?);
-    match action {
-        InstanceAction::List => {
-            let instances = repo.list_instances()?;
-            if instances.is_empty() {
-                println!(
-                    "No instances configured yet. Create one with `cosmodroid instance create \"Main Gaming\"`."
-                );
-                return Ok(());
-            }
-            for inst in instances {
-                println!(
-                    "{} | {:<20} | {} | {}x{} | {} vCPU / {} MiB | cid={}",
-                    inst.id,
-                    inst.name,
-                    inst.image_id,
-                    inst.display.width,
-                    inst.display.height,
-                    inst.resources.vcpus,
-                    inst.resources.memory_mib,
-                    inst.vsock_cid
-                );
-            }
-        }
-        InstanceAction::Create {
-            name,
-            image,
-            profile,
-            vcpus,
-            ram_mib,
-        } => {
-            let chosen_profile = DeviceProfile::built_in_presets()
-                .into_iter()
-                .find(|p| p.id == profile)
-                .with_context(|| {
-                    format!("unknown device profile '{profile}' (run `cosmodroid profiles`)")
-                })?;
-
-            let cid = repo.allocate_next_vsock_cid()?;
-            let mut instance = InstanceConfig::new_default(name, image, cid);
-            instance.display = chosen_profile.default_display;
-            instance.device_profile = chosen_profile;
-            if let Some(cores) = vcpus {
-                instance.resources.vcpus = cores;
-            }
-            if let Some(mem) = ram_mib {
-                instance.resources.memory_mib = mem;
-            }
-
-            repo.save_instance(&instance)?;
-            println!(
-                "Created instance '{}' (id: {}, vsock_cid: {}, profile: {})",
-                instance.name, instance.id, instance.vsock_cid, instance.device_profile.id
-            );
-        }
-        InstanceAction::Show { target } => {
-            let instance = resolve_instance(&repo, &target)?;
-            let pretty = ron::ser::PrettyConfig::new().struct_names(true);
-            println!("{}", ron::ser::to_string_pretty(&instance, pretty)?);
-        }
-        InstanceAction::Delete { target } => {
-            let instance = resolve_instance(&repo, &target)?;
-            repo.delete_instance(instance.id)?;
-            println!("Deleted instance '{}' ({})", instance.name, instance.id);
-        }
-    }
-    Ok(())
-}
-
-fn resolve_instance(repo: &ConfigRepository, target: &str) -> Result<InstanceConfig> {
-    if let Ok(uuid) = Uuid::parse_str(target) {
-        return Ok(repo.get_instance(uuid)?);
-    }
-
-    let matches: Vec<InstanceConfig> = repo
-        .list_instances()?
-        .into_iter()
-        .filter(|i| i.name == target)
-        .collect();
-
-    match matches.as_slice() {
-        [single] => Ok(single.clone()),
-        [] => bail!("no instance found matching '{target}'"),
-        _ => bail!("multiple instances named '{target}'; please specify the UUID instead"),
-    }
 }

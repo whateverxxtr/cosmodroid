@@ -9,6 +9,7 @@ members = [
     "crates/cosmodroid-store",
     "crates/cosmodroid-input",
     "crates/cosmodroid-guest-agent",
+    "crates/cosmodroid-daemon",
     "crates/cosmodroid-ui",
     "crates/cosmodroid-cli",
 ]
@@ -37,7 +38,9 @@ async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 directories = "5"
+futures-util = "0.3"
 hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 rmp-serde = "1"
 ron = "0.8"
 semver = { version = "1", features = ["serde"] }
@@ -45,12 +48,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "net", "process", "sync", "time", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "net", "process", "signal", "sync", "time", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+zstd = "0.13"
 
 cosmodroid-core = { path = "crates/cosmodroid-core" }
 cosmodroid-proto = { path = "crates/cosmodroid-proto" }
 cosmodroid-doctor = { path = "crates/cosmodroid-doctor" }
+cosmodroid-hypervisor = { path = "crates/cosmodroid-hypervisor" }
+cosmodroid-image = { path = "crates/cosmodroid-image" }
 cosmodroid-input = { path = "crates/cosmodroid-input" }
+cosmodroid-daemon = { path = "crates/cosmodroid-daemon" }

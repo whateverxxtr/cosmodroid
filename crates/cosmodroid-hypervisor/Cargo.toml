@@ -1,6 +1,6 @@
 [package]
 name = "cosmodroid-hypervisor"
-description = "Hypervisor backend abstraction (QEMU/KVM and crosvm) and VM lifecycle management for CosmoDroid"
+description = "Hypervisor backend abstraction (QEMU/KVM + QMP and crosvm) and VM lifecycle management for CosmoDroid"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,5 +13,10 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 cosmodroid-core.workspace = true
+cosmodroid-doctor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 uuid.workspace = true

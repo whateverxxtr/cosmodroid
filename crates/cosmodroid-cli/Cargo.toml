@@ -1,6 +1,6 @@
 [package]
 name = "cosmodroid-cli"
-description = "Command-line interface and diagnostics runner for CosmoDroid"
+description = "Command-line interface, diagnostics, image manager, and VM controller for CosmoDroid"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,8 +18,12 @@ workspace = true
 anyhow.workspace = true
 clap.workspace = true
 cosmodroid-core.workspace = true
+cosmodroid-daemon.workspace = true
 cosmodroid-doctor.workspace = true
+cosmodroid-hypervisor.workspace = true
+cosmodroid-image.workspace = true
 cosmodroid-input.workspace = true
+cosmodroid-proto.workspace = true
 ron.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

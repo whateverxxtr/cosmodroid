@@ -1,6 +1,6 @@
 [package]
 name = "cosmodroid-image"
-description = "On-demand Android EROFS image downloader, SHA-256 verifier, and Copy-on-Write userdata manager"
+description = "On-demand Android EROFS image downloader, zstd decompressor, SHA-256 verifier, and manifest store"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,11 +13,18 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 cosmodroid-core.workspace = true
+futures-util.workspace = true
 hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
 semver.workspace = true
+uuid.workspace = true

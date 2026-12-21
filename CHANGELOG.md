@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Phase 1 (Hypervisor Engine, Image Downloader & Orchestrator Daemon)
+- Added async `QMP` JSON client (`cosmodroid-hypervisor::qmp`) with capability handshake, async event filtering, `query-status`, `stop`, `cont`, `system_powerdown`, and `quit`.
+- Added `qemu-img` Copy-on-Write `userdata.qcow2` disk creation, instant backing-file cloning, and JSON inspection (`cosmodroid-hypervisor::disk`).
+- Added runtime GPU backend resolution & fallback chain (`cosmodroid-hypervisor::gpu`) and full `QemuBackend` process/socket lifecycle manager (`cosmodroid-hypervisor::qemu`) with `virtio-fs` and `passt` networking support.
+- Added production `HttpImageManager` (`cosmodroid-image::downloader`) supporting remote/local JSON catalogs, HTTP `Range` resume, streaming `zstd` decompression, SHA-256 verification, and atomic `manifest.json` persistence.
+- Added new `cosmodroid-daemon` crate & standalone binary (`cosmodroid-daemon`) implementing the Unix-socket `MessagePack` orchestrator server, event broadcast bus, and reusable `DaemonClient`.
+- Extended `cosmodroid` CLI with `daemon status`, `image list|catalog|pull|verify`, and `instance dry-run|start|stop|pause|resume`.
+
 ### Added — Phase 0 (Foundation & Diagnostics)
 - Initialized 10-crate Rust 2024 Cargo workspace under `GPL-3.0-or-later` with `unsafe_code = "forbid"` and strict Clippy pedantic lints.
 - Added `cosmodroid-core`: XDG directory layout (`CosmoDroidPaths`), built-in Android device profiles, `ImageManifest`, `InstanceConfig`, and atomic `.ron` `ConfigRepository` with automatic `vsock_cid` allocation.

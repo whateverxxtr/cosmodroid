@@ -22,10 +22,11 @@
 | `cosmodroid-store` | Çok kaynaklı mağaza kontratı (Play Store Protobuf, F-Droid, yerel APK) ve Split-APK ABI seçici |
 | `cosmodroid-input` | COSMIC uyumlu `.ron` Keymapper profil şeması (WASD, FPS fare kilidi, gamepad) |
 | `cosmodroid-guest-agent` | Android içinde çalışacak hafif Rust RPC ajanı |
+| `cosmodroid-daemon` | Unix-socket üzerinden VM yaşam döngüsü, imaj indirme ve olay akışı orkestratörü (`cosmodroid-daemon`) |
 | `cosmodroid-ui` | Faz 2'de bağlanacak `libcosmic` masaüstü arayüz çatısı |
-| `cosmodroid-cli` | `cosmodroid` komut satırı arayüzü (`doctor`, `paths`, `profiles`, `keymap-template`) |
+| `cosmodroid-cli` | `cosmodroid` komut satırı arayüzü (`doctor`, `paths`, `config`, `daemon`, `image`, `instance`, `profiles`, `keymap-template`) |
 
-## Hızlı Başlangıç (Faz 0)
+## Hızlı Başlangıç
 
 ```bash
 # Sisteminizin KVM, GPU/Vulkan, disk, grup izinleri, QEMU ve COSMIC hazırlığını kontrol edin:
@@ -35,13 +36,20 @@ cargo run -p cosmodroid-cli -- doctor
 cargo run -p cosmodroid-cli -- doctor --json
 cargo run -p cosmodroid-cli -- doctor --strict
 
-# XDG dizinlerini ve global config.ron dosyasını hazırlayın:
-cargo run -p cosmodroid-cli -- paths --init
-cargo run -p cosmodroid-cli -- config init
+# Arka plan orkestratör daemon'unu başlatın (ayrı terminalde):
+cargo run -p cosmodroid-daemon
+cargo run -p cosmodroid-cli -- daemon status
 
-# Çoklu Android VM örneği oluşturup yönetin (.ron kalıcı depolama):
+# Android EROFS imajlarını listeleyin, çekin (HTTP + zstd + SHA-256) veya doğrulayın:
+cargo run -p cosmodroid-cli -- image list
+cargo run -p cosmodroid-cli -- image pull aosp-15-x86_64
+
+# Çoklu Android VM örneği oluşturun, QEMU komutunu önizleyin ve yaşam döngüsünü yönetin:
 cargo run -p cosmodroid-cli -- instance create "Main Gaming" --profile asus-rog-phone-9
-cargo run -p cosmodroid-cli -- instance list
+cargo run -p cosmodroid-cli -- instance dry-run "Main Gaming" --gpu venus
+cargo run -p cosmodroid-cli -- instance start "Main Gaming"
+cargo run -p cosmodroid-cli -- instance pause "Main Gaming"
+cargo run -p cosmodroid-cli -- instance stop "Main Gaming"
 
 # Tüm workspace testlerini ve linter kontrollerini çalıştırın (veya `just check`):
 cargo test --workspace
@@ -50,8 +58,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Yol Haritası Durumu
 
-- [x] **Faz 0:** Cargo monorepo iskeleti, paylaşılan modeller, `vsock` RPC protokolü, `cosmodroid doctor` teşhis motoru ve CI hattı
-- [ ] **Faz 1:** KVM + QEMU 9.2+ ile ilk GPU hızlandırmalı Android VM açılışı ve CoW `userdata` yönetimi
+- [x] **Faz 0:** Cargo monorepo iskeleti, paylaşılan modeller, `vsock` & daemon RPC protokolleri, `cosmodroid doctor` teşhis motoru ve CI hattı
+- [x] **Faz 1:** Gerçek `QemuBackend` + `QMP` kontrol istemcisi, `qemu-img` `CoW` disk yöneticisi, HTTP/`zstd`/SHA-256 ilk açılış imaj indiricisi ve `cosmodroid-daemon` orkestratörü
 - [ ] **Faz 2:** `libcosmic` arayüzü ve DMA-BUF sıfır kopyalı ekran gömme
 - [ ] **Faz 3:** Android içi Rust `guest-agent` ve `virtio-vsock` entegrasyonu
 - [ ] **Faz 4:** Google Play Protobuf API, F-Droid ve tek tıkla Split-APK/OBB kurulumu

@@ -1,0 +1,814 @@
+//! Background VM lifecycle, image download, and IPC orchestrator for `CosmoDroid`.
+
+pub mod client;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use cosmodroid_core::{
+    ConfigRepository, CosmoDroidPaths, DeviceProfile, InstanceConfig, InstanceState,
+};
+use cosmodroid_doctor::{HostReport, run_diagnostics};
+use cosmodroid_hypervisor::{
+    HypervisorBackend, LaunchArtifacts, QemuBackend, ensure_userdata_disk, resolve_gpu_backend,
+};
+use cosmodroid_image::{DownloadProgress, HttpImageManager, ImageManager};
+use cosmodroid_proto::{
+    DAEMON_PROTOCOL_VERSION, DaemonEnvelope, DaemonEvent, DaemonPayload, DaemonRequest,
+    DaemonResponse, InstanceSummary, ProtoError, read_typed_frame, write_typed_frame,
+};
+use thiserror::Error;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{broadcast, mpsc, watch};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+pub use client::{ClientError, DaemonClient};
+
+/// Errors produced while starting or running the daemon socket server.
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error("daemon I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("core config error: {0}")]
+    Core(#[from] cosmodroid_core::CoreError),
+
+    #[error("image manager initialization error: {0}")]
+    Image(#[from] cosmodroid_image::ImageError),
+}
+
+/// Core orchestrator state shared across concurrent UI/CLI Unix-socket client sessions.
+pub struct Orchestrator {
+    paths: CosmoDroidPaths,
+    repo: ConfigRepository,
+    hypervisor: Arc<dyn HypervisorBackend>,
+    images: HttpImageManager,
+    host_report: HostReport,
+    started_at: Instant,
+    events: broadcast::Sender<DaemonEvent>,
+}
+
+impl Orchestrator {
+    /// Builds a production [`Orchestrator`] using [`QemuBackend`], [`HttpImageManager`],
+    /// and live host hardware diagnostics.
+    pub fn new(paths: CosmoDroidPaths) -> Result<Self, DaemonError> {
+        paths.ensure_all()?;
+        let repo = ConfigRepository::new(paths.clone());
+        let images = HttpImageManager::new(paths.clone())?;
+        let host_report = run_diagnostics();
+        Ok(Self::with_components(
+            paths,
+            repo,
+            Arc::new(QemuBackend::default()),
+            images,
+            host_report,
+        ))
+    }
+
+    /// Constructs an [`Orchestrator`] with injected dependencies (useful for testing or
+    /// swapping hypervisor backends such as `crosvm`).
+    pub fn with_components(
+        paths: CosmoDroidPaths,
+        repo: ConfigRepository,
+        hypervisor: Arc<dyn HypervisorBackend>,
+        images: HttpImageManager,
+        host_report: HostReport,
+    ) -> Self {
+        let (events, _) = broadcast::channel(128);
+        Self {
+            paths,
+            repo,
+            hypervisor,
+            images,
+            host_report,
+            started_at: Instant::now(),
+            events,
+        }
+    }
+
+    /// Subscribes to live [`DaemonEvent`] broadcasts.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
+        self.events.subscribe()
+    }
+
+    /// Dispatches a single [`DaemonRequest`] and returns its [`DaemonResponse`].
+    pub async fn handle_request(&self, request: DaemonRequest) -> DaemonResponse {
+        match request {
+            DaemonRequest::Handshake {
+                client_name,
+                protocol_version,
+            } => self.handle_handshake(&client_name, protocol_version),
+            DaemonRequest::GetDaemonStatus => self.handle_status().await,
+            DaemonRequest::ListInstances => self.handle_list_instances().await,
+            DaemonRequest::CreateInstance {
+                name,
+                image_id,
+                device_profile_id,
+            } => self.handle_create_instance(name, image_id, &device_profile_id),
+            DaemonRequest::DeleteInstance { instance_id } => {
+                self.handle_delete_instance(&instance_id).await
+            }
+            DaemonRequest::StartInstance { instance_id } => {
+                self.handle_start_instance(&instance_id).await
+            }
+            DaemonRequest::StopInstance { instance_id } => {
+                self.handle_stop_instance(&instance_id).await
+            }
+            DaemonRequest::PauseInstance { instance_id } => {
+                self.handle_pause_instance(&instance_id).await
+            }
+            DaemonRequest::ResumeInstance { instance_id } => {
+                self.handle_resume_instance(&instance_id).await
+            }
+            DaemonRequest::DownloadImage { image_id } => {
+                self.handle_download_image(&image_id).await
+            }
+            DaemonRequest::SubscribeEvents => DaemonResponse::Ok,
+            DaemonRequest::SearchStore { .. }
+            | DaemonRequest::InstallApp { .. }
+            | DaemonRequest::LaunchApp { .. } => DaemonResponse::Error {
+                code: "not_implemented".into(),
+                message: "Store and guest-app RPCs are scheduled for Phases 3 & 4".into(),
+            },
+        }
+    }
+
+    fn handle_handshake(&self, client_name: &str, protocol_version: u32) -> DaemonResponse {
+        let _ = self.started_at;
+        info!(client_name, protocol_version, "daemon client connected");
+        if protocol_version != DAEMON_PROTOCOL_VERSION {
+            return DaemonResponse::Error {
+                code: "protocol_mismatch".into(),
+                message: format!(
+                    "client protocol v{protocol_version} does not match daemon v{DAEMON_PROTOCOL_VERSION}"
+                ),
+            };
+        }
+        DaemonResponse::HandshakeAck {
+            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+        }
+    }
+
+    async fn handle_status(&self) -> DaemonResponse {
+        let instances = self.repo.list_instances().unwrap_or_default();
+        let mut running_instances = 0usize;
+        for inst in &instances {
+            if matches!(
+                self.hypervisor.state(inst.id).await,
+                Ok(InstanceState::Running | InstanceState::Paused | InstanceState::Starting)
+            ) {
+                running_instances += 1;
+            }
+        }
+        let installed_images = self
+            .images
+            .list_installed_manifests()
+            .map_or(0, |v| v.len());
+
+        DaemonResponse::DaemonStatus {
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            running_instances,
+            installed_images,
+        }
+    }
+
+    async fn handle_list_instances(&self) -> DaemonResponse {
+        let instances = match self.repo.list_instances() {
+            Ok(list) => list,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "storage_error".into(),
+                    message: err.to_string(),
+                };
+            }
+        };
+
+        let mut items = Vec::with_capacity(instances.len());
+        for inst in instances {
+            let state = self
+                .hypervisor
+                .state(inst.id)
+                .await
+                .unwrap_or(InstanceState::Stopped);
+            items.push(to_summary(&inst, state, &self.host_report));
+        }
+
+        DaemonResponse::Instances { items }
+    }
+
+    fn handle_create_instance(
+        &self,
+        name: String,
+        image_id: String,
+        device_profile_id: &str,
+    ) -> DaemonResponse {
+        let Some(profile) = DeviceProfile::built_in_presets()
+            .into_iter()
+            .find(|p| p.id == device_profile_id)
+        else {
+            return DaemonResponse::Error {
+                code: "unknown_profile".into(),
+                message: format!("unknown device profile '{device_profile_id}'"),
+            };
+        };
+
+        let cid = match self.repo.allocate_next_vsock_cid() {
+            Ok(cid) => cid,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "cid_allocation_failed".into(),
+                    message: err.to_string(),
+                };
+            }
+        };
+
+        let mut instance = InstanceConfig::new_default(name, image_id, cid);
+        instance.display = profile.default_display;
+        instance.device_profile = profile;
+
+        if let Err(err) = self.repo.save_instance(&instance) {
+            return DaemonResponse::Error {
+                code: "storage_error".into(),
+                message: err.to_string(),
+            };
+        }
+
+        DaemonResponse::InstanceCreated {
+            summary: to_summary(&instance, InstanceState::Stopped, &self.host_report),
+        }
+    }
+
+    async fn handle_delete_instance(&self, instance_id: &str) -> DaemonResponse {
+        let Ok(uuid) = Uuid::parse_str(instance_id) else {
+            return invalid_uuid(instance_id);
+        };
+
+        if matches!(
+            self.hypervisor.state(uuid).await,
+            Ok(InstanceState::Running | InstanceState::Paused | InstanceState::Starting)
+        ) && let Err(err) = self.hypervisor.stop(uuid).await
+        {
+            return DaemonResponse::Error {
+                code: "stop_failed".into(),
+                message: err.to_string(),
+            };
+        }
+
+        match self.repo.delete_instance(uuid) {
+            Ok(()) => DaemonResponse::Ok,
+            Err(err) => DaemonResponse::Error {
+                code: "delete_failed".into(),
+                message: err.to_string(),
+            },
+        }
+    }
+
+    async fn handle_start_instance(&self, instance_id: &str) -> DaemonResponse {
+        let Ok(uuid) = Uuid::parse_str(instance_id) else {
+            return invalid_uuid(instance_id);
+        };
+
+        let config = match self.repo.get_instance(uuid) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "not_found".into(),
+                    message: err.to_string(),
+                };
+            }
+        };
+
+        let boot_files = match self.images.resolve_boot_files(&config.image_id) {
+            Ok(files) => files,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "image_not_ready".into(),
+                    message: format!(
+                        "{err}. Run `cosmodroid image pull` to download the Android EROFS image first."
+                    ),
+                };
+            }
+        };
+
+        let userdata_disk = self.paths.instance_dir(uuid).join("userdata.qcow2");
+        if let Err(err) =
+            ensure_userdata_disk(&userdata_disk, config.resources.userdata_quota_gib).await
+        {
+            return DaemonResponse::Error {
+                code: "disk_error".into(),
+                message: err.to_string(),
+            };
+        }
+
+        let display_socket = format!(
+            "unix:path={}",
+            self.paths
+                .runtime_dir
+                .join(format!("display-{uuid}.sock"))
+                .display()
+        );
+        let qmp_socket = self.paths.runtime_dir.join(format!("qmp-{uuid}.sock"));
+        let resolved_gpu = resolve_gpu_backend(config.gpu_backend, &self.host_report);
+
+        let artifacts = LaunchArtifacts {
+            kernel_path: boot_files.kernel_path,
+            initrd_path: boot_files.initrd_path,
+            system_erofs_path: boot_files.system_erofs_path,
+            vendor_erofs_path: boot_files.vendor_erofs_path,
+            userdata_disk_path: userdata_disk,
+            qmp_socket_path: qmp_socket,
+            display_dbus_addr: Some(display_socket.clone()),
+            virtiofs_socket_path: None,
+            passt_socket_path: None,
+            resolved_gpu,
+        };
+
+        self.broadcast_state(uuid, "starting");
+        match self.hypervisor.start(&config, &artifacts).await {
+            Ok(()) => {
+                self.broadcast_state(uuid, "running");
+                DaemonResponse::InstanceDisplayReady {
+                    instance_id: uuid.to_string(),
+                    display_socket,
+                }
+            }
+            Err(err) => {
+                self.broadcast_state(uuid, "failed");
+                DaemonResponse::Error {
+                    code: "start_failed".into(),
+                    message: err.to_string(),
+                }
+            }
+        }
+    }
+
+    async fn handle_stop_instance(&self, instance_id: &str) -> DaemonResponse {
+        let Ok(uuid) = Uuid::parse_str(instance_id) else {
+            return invalid_uuid(instance_id);
+        };
+        self.broadcast_state(uuid, "stopping");
+        match self.hypervisor.stop(uuid).await {
+            Ok(()) => {
+                self.broadcast_state(uuid, "stopped");
+                DaemonResponse::Ok
+            }
+            Err(err) => DaemonResponse::Error {
+                code: "stop_failed".into(),
+                message: err.to_string(),
+            },
+        }
+    }
+
+    async fn handle_pause_instance(&self, instance_id: &str) -> DaemonResponse {
+        let Ok(uuid) = Uuid::parse_str(instance_id) else {
+            return invalid_uuid(instance_id);
+        };
+        match self.hypervisor.pause(uuid).await {
+            Ok(()) => {
+                self.broadcast_state(uuid, "paused");
+                DaemonResponse::Ok
+            }
+            Err(err) => DaemonResponse::Error {
+                code: "pause_failed".into(),
+                message: err.to_string(),
+            },
+        }
+    }
+
+    async fn handle_resume_instance(&self, instance_id: &str) -> DaemonResponse {
+        let Ok(uuid) = Uuid::parse_str(instance_id) else {
+            return invalid_uuid(instance_id);
+        };
+        match self.hypervisor.resume(uuid).await {
+            Ok(()) => {
+                self.broadcast_state(uuid, "running");
+                DaemonResponse::Ok
+            }
+            Err(err) => DaemonResponse::Error {
+                code: "resume_failed".into(),
+                message: err.to_string(),
+            },
+        }
+    }
+
+    async fn handle_download_image(&self, image_id: &str) -> DaemonResponse {
+        let catalog = match self.images.fetch_catalog().await {
+            Ok(items) => items,
+            Err(err) => {
+                return DaemonResponse::Error {
+                    code: "catalog_fetch_failed".into(),
+                    message: err.to_string(),
+                };
+            }
+        };
+
+        let Some(manifest) = catalog.into_iter().find(|m| m.id == image_id) else {
+            return DaemonResponse::Error {
+                code: "image_not_found".into(),
+                message: format!("image '{image_id}' not found in catalog"),
+            };
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<DownloadProgress>();
+        let events_tx = self.events.clone();
+        let id_owned = manifest.id.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(prog) = rx.recv().await {
+                let _ = events_tx.send(DaemonEvent::ImageDownloadProgress {
+                    image_id: id_owned.clone(),
+                    artifact: prog.artifact_filename,
+                    downloaded_bytes: prog.downloaded_bytes,
+                    total_bytes: prog.total_bytes,
+                });
+            }
+        });
+
+        let result = self
+            .images
+            .install_image_with_progress(&manifest, Some(tx))
+            .await;
+        let _ = forwarder.await;
+
+        match result {
+            Ok(_) => DaemonResponse::Ok,
+            Err(err) => DaemonResponse::Error {
+                code: "download_failed".into(),
+                message: err.to_string(),
+            },
+        }
+    }
+
+    fn broadcast_state(&self, instance_id: Uuid, state: &str) {
+        let _ = self.events.send(DaemonEvent::InstanceStateChanged {
+            instance_id: instance_id.to_string(),
+            state: state.to_string(),
+        });
+    }
+}
+
+/// Runs the `cosmodroid-daemon` Unix domain socket accept loop until `shutdown_rx` signals `true`.
+pub async fn serve_unix_socket(
+    socket_path: &Path,
+    orchestrator: Arc<Orchestrator>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), DaemonError> {
+    if let Some(parent) = socket_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if socket_path.exists() {
+        let _ = tokio::fs::remove_file(socket_path).await;
+    }
+
+    let listener = UnixListener::bind(socket_path)?;
+    info!(socket = %socket_path.display(), "cosmodroid-daemon listening");
+
+    loop {
+        tokio::select! {
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _)) => {
+                        let orch = Arc::clone(&orchestrator);
+                        tokio::spawn(async move {
+                            if let Err(err) = serve_client_connection(stream, orch).await {
+                                debug!(%err, "daemon client disconnected");
+                            }
+                        });
+                    }
+                    Err(err) => warn!(%err, "failed accepting daemon socket connection"),
+                }
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    info!("cosmodroid-daemon shutting down cleanly");
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = tokio::fs::remove_file(socket_path).await;
+    Ok(())
+}
+
+async fn serve_client_connection(
+    mut stream: UnixStream,
+    orchestrator: Arc<Orchestrator>,
+) -> Result<(), ProtoError> {
+    loop {
+        let envelope: DaemonEnvelope = match read_typed_frame(&mut stream).await {
+            Ok(env) => env,
+            Err(ProtoError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+
+        let DaemonPayload::Request(req) = envelope.payload else {
+            continue;
+        };
+
+        let is_subscribe = matches!(req, DaemonRequest::SubscribeEvents);
+        let resp = orchestrator.handle_request(req).await;
+        write_typed_frame(
+            &mut stream,
+            &DaemonEnvelope {
+                id: envelope.id,
+                payload: DaemonPayload::Response(resp),
+            },
+        )
+        .await?;
+
+        if is_subscribe {
+            let mut rx = orchestrator.subscribe_events();
+            while let Ok(evt) = rx.recv().await {
+                write_typed_frame(
+                    &mut stream,
+                    &DaemonEnvelope {
+                        id: 0,
+                        payload: DaemonPayload::Event(evt),
+                    },
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn to_summary(inst: &InstanceConfig, state: InstanceState, report: &HostReport) -> InstanceSummary {
+    let resolved_gpu = resolve_gpu_backend(inst.gpu_backend, report);
+    InstanceSummary {
+        id: inst.id.to_string(),
+        name: inst.name.clone(),
+        image_id: inst.image_id.clone(),
+        state: format!("{state:?}").to_ascii_lowercase(),
+        gpu_backend: resolved_gpu.label().to_string(),
+        vsock_cid: inst.vsock_cid,
+        display_width: inst.display.width,
+        display_height: inst.display.height,
+    }
+}
+
+fn invalid_uuid(raw: &str) -> DaemonResponse {
+    DaemonResponse::Error {
+        code: "invalid_uuid".into(),
+        message: format!("'{raw}' is not a valid instance UUID"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use cosmodroid_core::{
+        AndroidAbi, ArtifactRole, GpuBackend, HypervisorKind, ImageArtifact, ImageChannel,
+        ImageManifest,
+    };
+    use cosmodroid_doctor::ReadinessLevel;
+    use cosmodroid_hypervisor::HypervisorError;
+    use semver::Version;
+    use std::collections::HashMap;
+    use tokio::sync::Mutex;
+
+    struct FakeHypervisor {
+        states: Mutex<HashMap<Uuid, InstanceState>>,
+    }
+
+    impl FakeHypervisor {
+        fn new() -> Self {
+            Self {
+                states: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl HypervisorBackend for FakeHypervisor {
+        fn kind(&self) -> HypervisorKind {
+            HypervisorKind::Qemu
+        }
+
+        async fn start(
+            &self,
+            config: &InstanceConfig,
+            _artifacts: &LaunchArtifacts,
+        ) -> Result<(), HypervisorError> {
+            self.states
+                .lock()
+                .await
+                .insert(config.id, InstanceState::Running);
+            Ok(())
+        }
+
+        async fn stop(&self, instance_id: Uuid) -> Result<(), HypervisorError> {
+            self.states
+                .lock()
+                .await
+                .insert(instance_id, InstanceState::Stopped);
+            Ok(())
+        }
+
+        async fn pause(&self, instance_id: Uuid) -> Result<(), HypervisorError> {
+            self.states
+                .lock()
+                .await
+                .insert(instance_id, InstanceState::Paused);
+            Ok(())
+        }
+
+        async fn resume(&self, instance_id: Uuid) -> Result<(), HypervisorError> {
+            self.states
+                .lock()
+                .await
+                .insert(instance_id, InstanceState::Running);
+            Ok(())
+        }
+
+        async fn state(&self, instance_id: Uuid) -> Result<InstanceState, HypervisorError> {
+            Ok(*self
+                .states
+                .lock()
+                .await
+                .get(&instance_id)
+                .unwrap_or(&InstanceState::Stopped))
+        }
+    }
+
+    fn seed_dummy_image(paths: &CosmoDroidPaths, image_id: &str) {
+        let dir = paths.image_dir(image_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["vmlinuz", "initrd.img", "system.erofs", "vendor.erofs"] {
+            std::fs::write(dir.join(f), b"stub").unwrap();
+        }
+        let manifest = ImageManifest {
+            id: image_id.into(),
+            name: "Dummy AOSP".into(),
+            android_api_level: 35,
+            android_version: "15".into(),
+            release_version: Version::new(0, 1, 0),
+            channel: ImageChannel::Stable,
+            primary_abi: AndroidAbi::X86_64,
+            supports_16k_pages: true,
+            published_at: Utc::now(),
+            artifacts: vec![
+                dummy_artifact(ArtifactRole::BootKernel, "vmlinuz"),
+                dummy_artifact(ArtifactRole::Initrd, "initrd.img"),
+                dummy_artifact(ArtifactRole::SystemErofs, "system.erofs"),
+                dummy_artifact(ArtifactRole::VendorErofs, "vendor.erofs"),
+            ],
+        };
+        std::fs::write(dir.join("manifest.json"), serde_json_string(&manifest)).unwrap();
+    }
+
+    fn dummy_artifact(role: ArtifactRole, name: &str) -> ImageArtifact {
+        ImageArtifact {
+            role,
+            filename: name.into(),
+            download_url: format!("https://example.invalid/{name}"),
+            sha256: "0".repeat(64),
+            compressed_bytes: 4,
+            uncompressed_bytes: 4,
+        }
+    }
+
+    fn serde_json_string(m: &ImageManifest) -> String {
+        format!(
+            r#"{{"id":"{}","name":"{}","android_api_level":{},"android_version":"{}","release_version":"{}","channel":"stable","primary_abi":"x86_64","supports_16k_pages":true,"published_at":"{}","artifacts":[{{"role":"boot_kernel","filename":"vmlinuz","download_url":"https://example.invalid/vmlinuz","sha256":"{}","compressed_bytes":4,"uncompressed_bytes":4}},{{"role":"initrd","filename":"initrd.img","download_url":"https://example.invalid/initrd.img","sha256":"{}","compressed_bytes":4,"uncompressed_bytes":4}},{{"role":"system_erofs","filename":"system.erofs","download_url":"https://example.invalid/system.erofs","sha256":"{}","compressed_bytes":4,"uncompressed_bytes":4}},{{"role":"vendor_erofs","filename":"vendor.erofs","download_url":"https://example.invalid/vendor.erofs","sha256":"{}","compressed_bytes":4,"uncompressed_bytes":4}}]}}"#,
+            m.id,
+            m.name,
+            m.android_api_level,
+            m.android_version,
+            m.release_version,
+            m.published_at.to_rfc3339(),
+            "0".repeat(64),
+            "0".repeat(64),
+            "0".repeat(64),
+            "0".repeat(64),
+        )
+    }
+
+    fn test_host_report() -> HostReport {
+        HostReport {
+            arch: "x86_64".into(),
+            readiness: ReadinessLevel::Ready,
+            recommended_hypervisor: HypervisorKind::Qemu,
+            recommended_gpu_backend: GpuBackend::Venus,
+            recommended_vcpus: 4,
+            recommended_memory_mib: 4096,
+            cosmic_detected: true,
+            gpus: Vec::new(),
+            checks: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_unix_socket_end_to_end_instance_lifecycle() {
+        let root = std::env::temp_dir().join(format!("cosmodroid-daemon-{}", Uuid::new_v4()));
+        let paths = CosmoDroidPaths::under_root(&root);
+        paths.ensure_all().unwrap();
+        seed_dummy_image(&paths, "aosp-15-x86_64");
+
+        let sock = paths.daemon_socket();
+        let orch = Arc::new(Orchestrator::with_components(
+            paths.clone(),
+            ConfigRepository::new(paths.clone()),
+            Arc::new(FakeHypervisor::new()),
+            HttpImageManager::with_catalog_url(paths.clone(), "http://127.0.0.1:9/catalog.json")
+                .unwrap(),
+            test_host_report(),
+        ));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let sock_clone = sock.clone();
+        let server_task =
+            tokio::spawn(async move { serve_unix_socket(&sock_clone, orch, shutdown_rx).await });
+
+        // Wait briefly for listener bind
+        for _ in 0..20 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let mut client = DaemonClient::connect(&sock, "integration-test")
+            .await
+            .unwrap();
+
+        let created = client
+            .call(DaemonRequest::CreateInstance {
+                name: "Test VM".into(),
+                image_id: "aosp-15-x86_64".into(),
+                device_profile_id: "asus-rog-phone-9".into(),
+            })
+            .await
+            .unwrap();
+        let DaemonResponse::InstanceCreated { summary } = created else {
+            panic!("expected InstanceCreated, got {created:?}");
+        };
+
+        // Pre-create dummy userdata.qcow2 so test runs even on hosts without qemu-img installed
+        let inst_uuid = Uuid::parse_str(&summary.id).unwrap();
+        std::fs::write(
+            paths.instance_dir(inst_uuid).join("userdata.qcow2"),
+            b"stub",
+        )
+        .unwrap();
+
+        let started = client
+            .call(DaemonRequest::StartInstance {
+                instance_id: summary.id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            started,
+            DaemonResponse::InstanceDisplayReady { .. }
+        ));
+
+        assert_eq!(
+            client
+                .call(DaemonRequest::PauseInstance {
+                    instance_id: summary.id.clone()
+                })
+                .await
+                .unwrap(),
+            DaemonResponse::Ok
+        );
+        assert_eq!(
+            client
+                .call(DaemonRequest::ResumeInstance {
+                    instance_id: summary.id.clone()
+                })
+                .await
+                .unwrap(),
+            DaemonResponse::Ok
+        );
+        assert_eq!(
+            client
+                .call(DaemonRequest::StopInstance {
+                    instance_id: summary.id.clone()
+                })
+                .await
+                .unwrap(),
+            DaemonResponse::Ok
+        );
+        assert_eq!(
+            client
+                .call(DaemonRequest::DeleteInstance {
+                    instance_id: summary.id
+                })
+                .await
+                .unwrap(),
+            DaemonResponse::Ok
+        );
+
+        let _ = shutdown_tx.send(true);
+        server_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

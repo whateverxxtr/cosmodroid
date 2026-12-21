@@ -1,0 +1,33 @@
+[package]
+name = "cosmodroid-daemon"
+description = "Background VM lifecycle, image download, and IPC orchestrator daemon for CosmoDroid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "cosmodroid-daemon"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cosmodroid-core.workspace = true
+cosmodroid-doctor.workspace = true
+cosmodroid-hypervisor.workspace = true
+cosmodroid-image.workspace = true
+cosmodroid-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+semver.workspace = true
