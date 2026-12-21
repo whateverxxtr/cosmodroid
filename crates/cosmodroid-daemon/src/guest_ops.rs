@@ -65,7 +65,12 @@ impl Orchestrator {
             Err((code, message)) => return DaemonResponse::Error { code, message },
         };
 
-        let parts: Vec<PackagePart> = apk_paths
+        let expanded_paths = match self.expand_bundle_inputs(apk_paths) {
+            Ok(paths) => paths,
+            Err((code, message)) => return DaemonResponse::Error { code, message },
+        };
+
+        let parts: Vec<PackagePart> = expanded_paths
             .into_iter()
             .enumerate()
             .map(|(idx, guest_path)| {

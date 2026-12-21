@@ -2,6 +2,7 @@
 
 mod app_commands;
 mod commands;
+mod store_commands;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -69,6 +70,13 @@ enum Commands {
     App {
         #[command(subcommand)]
         action: AppAction,
+    },
+    #[command(
+        about = "Search Google Play / F-Droid, one-click install apps, and unpack XAPK/APKM bundles"
+    )]
+    Store {
+        #[command(subcommand)]
+        action: StoreAction,
     },
     #[command(
         about = "List built-in Android device profiles used for VM identity & Play Store queries"
@@ -247,6 +255,48 @@ pub enum AppAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum StoreAction {
+    #[command(about = "Search Android apps and games across Google Play and F-Droid")]
+    Search {
+        #[arg(help = "Search query or Android package ID")]
+        query: String,
+        #[arg(
+            long,
+            default_value_t = 15,
+            help = "Maximum number of results to print"
+        )]
+        limit: usize,
+        #[arg(
+            long,
+            help = "Query upstream stores directly without routing through cosmodroid-daemon"
+        )]
+        direct: bool,
+    },
+    #[command(
+        about = "Download, verify, and one-click install an app into an Android instance via daemon"
+    )]
+    Install {
+        #[arg(help = "Instance UUID or exact instance name")]
+        instance: String,
+        #[arg(help = "Android package ID (e.g. org.videolan.vlc)")]
+        package_name: String,
+        #[arg(
+            long,
+            default_value = "auto",
+            help = "Preferred store source (auto, google_play, f_droid)"
+        )]
+        source: String,
+    },
+    #[command(about = "Unpack a local .xapk, .apkm, or .apks Split-APK/OBB bundle")]
+    Unpack {
+        #[arg(help = "Path to local .xapk, .apkm, or .apks archive")]
+        bundle: PathBuf,
+        #[arg(long, help = "Output directory for extracted APK splits and OBB files")]
+        out: Option<PathBuf>,
+    },
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -297,6 +347,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Image { action } => commands::handle_image(action).await?,
         Commands::Instance { action } => commands::handle_instance(action).await?,
         Commands::App { action } => app_commands::handle_app(action).await?,
+        Commands::Store { action } => store_commands::handle_store(action).await?,
         Commands::Profiles => {
             for profile in DeviceProfile::built_in_presets() {
                 println!(

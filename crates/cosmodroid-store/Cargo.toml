@@ -1,6 +1,6 @@
 [package]
 name = "cosmodroid-store"
-description = "Multi-source Android app store engine (Google Play Protobuf API, F-Droid, local APK/XAPK) and Split-APK resolver"
+description = "Multi-source Android app store engine (Google Play Store + FDFE Protobuf, F-Droid, and local APK/XAPK/APKM bundles)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,5 +13,16 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 cosmodroid-core.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

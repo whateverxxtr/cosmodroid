@@ -5,6 +5,7 @@ pub mod error;
 pub mod image;
 pub mod instance;
 pub mod paths;
+pub mod shortcuts;
 pub mod storage;
 
 pub use error::{CoreError, Result};
@@ -16,6 +17,10 @@ pub use instance::{
     Orientation, ResourceConfig,
 };
 pub use paths::CosmoDroidPaths;
+pub use shortcuts::{
+    AppShortcutSpec, remove_app_shortcut, render_desktop_entry, shortcut_filename,
+    user_applications_dir, write_app_shortcut,
+};
 pub use storage::{ConfigRepository, FIRST_GUEST_VSOCK_CID, GlobalConfig};
 
 /// Application identifier following reverse-DNS convention for Flatpak / COSMIC / XDG portals.

@@ -21,6 +21,7 @@ cosmodroid-doctor.workspace = true
 cosmodroid-hypervisor.workspace = true
 cosmodroid-image.workspace = true
 cosmodroid-proto.workspace = true
+cosmodroid-store.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-vsock.workspace = true

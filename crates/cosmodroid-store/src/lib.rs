@@ -1,10 +1,28 @@
-//! Multi-source Android application store models (`Google Play Protobuf API`, `F-Droid`,
-//! and local `.apk` / `.xapk` / `.apkm` packages) and Split-APK ABI selection logic.
+//! Multi-source Android application store engine (`Google Play` storefront + `FDFE` `Protobuf`
+//! delivery, `F-Droid` JSON API, and local `.apk` / `.xapk` / `.apkm` / `.apks` bundle unpacker)
+//! plus Split-APK ABI selection and compatibility badges.
+
+pub mod aggregator;
+pub mod bundle;
+pub mod compat;
+pub mod fdroid;
+pub mod google_play;
+pub mod protobuf_wire;
 
 use async_trait::async_trait;
 use cosmodroid_core::AndroidAbi;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use aggregator::{AssetDownloadProgress, StoreAggregator};
+pub use bundle::{UnpackedBundle, is_bundle_archive, unpack_package_bundle};
+pub use compat::{compatibility_badge_code, lookup_compatibility};
+pub use fdroid::{FDroidConfig, FDroidProvider};
+pub use google_play::{GooglePlayConfig, GooglePlayProvider, PlayAuthSession};
+pub use protobuf_wire::{
+    ExpansionFileEntry, ParsedDeliveryData, SplitDeliveryEntry, decode_delivery_response,
+    encode_delivery_response_wrapper,
+};
 
 /// Origin repository of a store application listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +31,27 @@ pub enum StoreSource {
     GooglePlay,
     FDroid,
     LocalPackage,
+}
+
+impl StoreSource {
+    /// Returns the canonical `snake_case` IPC identifier for this store source.
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::GooglePlay => "google_play",
+            Self::FDroid => "f_droid",
+            Self::LocalPackage => "local_package",
+        }
+    }
+
+    /// Parses a user/IPC store source string (`"google_play"`, `"f_droid"`, `"fdroid"`, `"auto"`).
+    pub fn from_source_hint(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "google_play" | "play" | "googleplay" => Some(Self::GooglePlay),
+            "f_droid" | "fdroid" => Some(Self::FDroid),
+            "local" | "local_package" => Some(Self::LocalPackage),
+            _ => None,
+        }
+    }
 }
 
 /// Community/database compatibility rating shown on every store page so users know upfront
@@ -46,7 +85,7 @@ pub struct StoreAppDetails {
     pub compatibility: CompatibilityBadge,
 }
 
-/// Single downloadable APK split or OBB expansion asset returned by a store provider.
+/// Single downloadable APK split or `OBB` expansion asset returned by a store provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadAsset {
     pub filename: String,
@@ -56,7 +95,7 @@ pub struct DownloadAsset {
     pub abi: Option<AndroidAbi>,
 }
 
-/// Errors produced by store search or download resolution.
+/// Errors produced by store search, protocol decoding, bundle unpacking, or downloads.
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("no compatible ABI found among available splits: {available:?}")]
@@ -65,11 +104,30 @@ pub enum StoreError {
     #[error("authentication required for store source {0:?}")]
     AuthRequired(StoreSource),
 
+    #[error("application not found: {0}")]
+    NotFound(String),
+
     #[error("network/API error: {0}")]
     Transport(String),
+
+    #[error("protocol or metadata parsing error: {0}")]
+    Protocol(String),
+
+    #[error("invalid package bundle: {0}")]
+    InvalidBundle(String),
+
+    #[error("SHA-256 mismatch for {filename}: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        filename: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("filesystem I/O error: {0}")]
+    Io(String),
 }
 
-/// Contract implemented by Google Play Protobuf client, F-Droid client, and local importers.
+/// Contract implemented by Google Play `Protobuf` client, F-Droid client, and local importers.
 #[async_trait]
 pub trait AppStoreProvider: Send + Sync {
     fn source(&self) -> StoreSource;
@@ -131,5 +189,18 @@ mod tests {
         let abis = vec![AndroidAbi::Arm64V8a, AndroidAbi::ArmeabiV7a];
         assert_eq!(select_best_abi(&abis, true).unwrap(), AndroidAbi::Arm64V8a);
         assert!(select_best_abi(&abis, false).is_err());
+    }
+
+    #[test]
+    fn parses_store_source_hints() {
+        assert_eq!(
+            StoreSource::from_source_hint("google_play"),
+            Some(StoreSource::GooglePlay)
+        );
+        assert_eq!(
+            StoreSource::from_source_hint("fdroid"),
+            Some(StoreSource::FDroid)
+        );
+        assert_eq!(StoreSource::from_source_hint("auto"), None);
     }
 }

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Phase 4 (Multi-Source Store Engine, Split-APK/XAPK Unpacker & One-Click Install)
+- Added `cosmodroid-core::shortcuts` atomic COSMIC / FreeDesktop `.desktop` launcher generator (`~/.local/share/applications/cosmodroid-app-<pkg>.desktop`).
+- Built pure-Rust, zero-codegen `Protobuf` wire codec (`cosmodroid-store::protobuf_wire`) decoding Google Play `FDFE` `ResponseWrapper` / `AndroidAppDeliveryData` responses with base APKs, Split-APK ABI slices, and `OBB` expansion files.
+- Implemented `GooglePlayProvider` (`cosmodroid-store::google_play`) supporting zero-login storefront metadata/search scraping (`JSON-LD` + meta tags), Aurora-compatible anonymous token dispenser auth, personal OAuth/AAS sessions, and `DeviceProfile`-spoofed `FDFE` `/purchase` + `/delivery` resolution.
+- Implemented `FDroidProvider` (`cosmodroid-store::fdroid`) against F-Droid's open search & v1 package APIs, plus built-in `lookup_compatibility` badges (`cosmodroid-store::compat`).
+- Added zip-slip-safe `.apk`/`.xapk`/`.apkm`/`.apks` unpacker (`cosmodroid-store::bundle`) ordering base APKs first and extracting `OBB` files, plus `StoreAggregator` (`cosmodroid-store::aggregator`) with concurrent search merging, metadata caching, and SHA-256 verified download staging.
+- Wired live `DaemonRequest::SearchStore` and one-click `DaemonRequest::InstallApp` into `cosmodroid-daemon` (including automatic `.xapk`/`.apkm`/`.apks` unpacking on local installs and automatic COSMIC `.desktop` shortcut creation).
+- Added `cosmodroid store` CLI commands (`search`, `install`, `unpack`) and wired the `libcosmic` Store view (`cosmodroid-ui`) to live search and one-click installation.
+
 ### Added — Phase 3 (Android Rust Guest Agent, `AF_VSOCK` Bridge & Desktop Integration)
 - Built full `cosmodroid-guest-agent` crate & standalone binary (`cosmodroid-guest-agent`) with `AndroidSystem` abstraction (`ShellAndroidSystem` for live `pm install-create/write/commit`, OBB staging, `am`, `wm`, `dumpsys`, `cmd clipboard`, `input keyevent` + `MockAndroidSystem` for local testing).
 - Added dual `AF_VSOCK` (`tokio-vsock` port `5500`) and Unix-socket server loops in `cosmodroid-guest-agent`, plus Android boot service template `android/init.cosmodroid.rc`.

@@ -4,8 +4,9 @@ pub mod client;
 pub mod guest_client;
 mod guest_ops;
 pub mod notifications;
+mod store_ops;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,6 +22,7 @@ use cosmodroid_proto::{
     DAEMON_PROTOCOL_VERSION, DaemonEnvelope, DaemonEvent, DaemonPayload, DaemonRequest,
     DaemonResponse, GuestRequest, InstanceSummary, ProtoError, read_typed_frame, write_typed_frame,
 };
+use cosmodroid_store::StoreAggregator;
 use thiserror::Error;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -41,6 +43,9 @@ pub enum DaemonError {
 
     #[error("image manager initialization error: {0}")]
     Image(#[from] cosmodroid_image::ImageError),
+
+    #[error("store engine initialization error: {0}")]
+    Store(#[from] cosmodroid_store::StoreError),
 }
 
 /// Core orchestrator state shared across concurrent UI/CLI Unix-socket client sessions.
@@ -49,6 +54,8 @@ pub struct Orchestrator {
     repo: ConfigRepository,
     hypervisor: Arc<dyn HypervisorBackend>,
     images: HttpImageManager,
+    store: StoreAggregator,
+    applications_dir: Option<PathBuf>,
     host_report: HostReport,
     started_at: Instant,
     events: broadcast::Sender<DaemonEvent>,
@@ -56,11 +63,12 @@ pub struct Orchestrator {
 
 impl Orchestrator {
     /// Builds a production [`Orchestrator`] using [`QemuBackend`], [`HttpImageManager`],
-    /// and live host hardware diagnostics.
+    /// [`StoreAggregator`], and live host hardware diagnostics.
     pub fn new(paths: CosmoDroidPaths) -> Result<Self, DaemonError> {
         paths.ensure_all()?;
         let repo = ConfigRepository::new(paths.clone());
         let images = HttpImageManager::new(paths.clone())?;
+        let store = StoreAggregator::with_default_providers(Some(paths.store_cache_dir()))?;
         let host_report = run_diagnostics();
         Ok(Self::with_components(
             paths,
@@ -68,7 +76,8 @@ impl Orchestrator {
             Arc::new(QemuBackend::default()),
             images,
             host_report,
-        ))
+        )
+        .with_store(store))
     }
 
     /// Constructs an [`Orchestrator`] with injected dependencies (useful for testing or
@@ -81,15 +90,33 @@ impl Orchestrator {
         host_report: HostReport,
     ) -> Self {
         let (events, _) = broadcast::channel(128);
+        let store = StoreAggregator::new(Vec::new(), Some(paths.store_cache_dir()))
+            .expect("empty store aggregator initializes cleanly");
         Self {
             paths,
             repo,
             hypervisor,
             images,
+            store,
+            applications_dir: store_ops::default_applications_dir(),
             host_report,
             started_at: Instant::now(),
             events,
         }
+    }
+
+    /// Replaces the [`StoreAggregator`] used for remote app search and downloads.
+    #[must_use]
+    pub fn with_store(mut self, store: StoreAggregator) -> Self {
+        self.store = store;
+        self
+    }
+
+    /// Overrides the target directory for generated COSMIC `.desktop` app shortcuts.
+    #[must_use]
+    pub fn with_applications_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.applications_dir = dir;
+        self
     }
 
     /// Subscribes to live [`DaemonEvent`] broadcasts.
@@ -177,13 +204,16 @@ impl Orchestrator {
                 self.handle_simple_guest_rpc(&instance_id, GuestRequest::SetClipboard { text })
                     .await
             }
-            DaemonRequest::SearchStore { .. } | DaemonRequest::InstallApp { .. } => {
-                DaemonResponse::Error {
-                    code: "not_implemented".into(),
-                    message:
-                        "Remote Play Store / F-Droid search & download are scheduled for Phase 4"
-                            .into(),
-                }
+            DaemonRequest::SearchStore { query, limit } => {
+                self.handle_search_store(&query, limit).await
+            }
+            DaemonRequest::InstallApp {
+                instance_id,
+                package_name,
+                source,
+            } => {
+                self.handle_install_store_app(&instance_id, package_name, &source)
+                    .await
             }
         }
     }
@@ -969,6 +999,162 @@ mod tests {
             mock_handle.recorded_key_events().await,
             vec![cosmodroid_proto::keycodes::KEYCODE_BACK]
         );
+
+        let _ = guest_stop_tx.send(true);
+        guest_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    async fn spawn_mock_fdroid_http_server() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default();
+
+                let (status, ct, body): (&str, &str, &[u8]) = if first_line
+                    .contains("/api/search_apps")
+                {
+                    (
+                            "200 OK",
+                            "application/json",
+                            br#"{"apps":[{"name":"VLC","summary":"Open-source media player","icon":null,"url":"https://f-droid.org/en/packages/org.videolan.vlc/"}]}"#,
+                        )
+                } else if first_line.contains("/api/v1/packages/org.videolan.vlc") {
+                    (
+                            "200 OK",
+                            "application/json",
+                            br#"{"packageName":"org.videolan.vlc","title":"VLC","summary":"Open-source media player","suggestedVersionCode":305,"packages":[{"versionName":"3.5","versionCode":305,"size":12}]}"#,
+                        )
+                } else if first_line.contains("/repo/org.videolan.vlc_305.apk") {
+                    (
+                        "200 OK",
+                        "application/vnd.android.package-archive",
+                        b"fake-vlc-apk",
+                    )
+                } else {
+                    ("404 Not Found", "text/plain", b"not found")
+                };
+
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            }
+        });
+
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn daemon_searches_store_installs_app_and_creates_cosmic_shortcut() {
+        let short_tag = &Uuid::new_v4().to_string()[..8];
+        let root = std::env::temp_dir().join(format!("cd-st-{short_tag}"));
+        let paths = CosmoDroidPaths::under_root(&root);
+        paths.ensure_all().unwrap();
+        let apps_dir = root.join("applications");
+
+        let repo = ConfigRepository::new(paths.clone());
+        let inst = InstanceConfig::new_default("Store Test VM", "aosp-15-x86_64", 11);
+        repo.save_instance(&inst).unwrap();
+
+        let guest_sock = paths.runtime_dir.join(format!("guest-{}.sock", inst.id));
+        let mock_android = Arc::new(cosmodroid_guest_agent::MockAndroidSystem::with_defaults());
+        let (guest_stop_tx, guest_stop_rx) = watch::channel(false);
+        let sock_clone = guest_sock.clone();
+        let guest_task = tokio::spawn(async move {
+            cosmodroid_guest_agent::serve_unix_socket(
+                &sock_clone,
+                cosmodroid_guest_agent::AgentIdentity::default(),
+                mock_android,
+                guest_stop_rx,
+            )
+            .await
+        });
+        for _ in 0..40 {
+            if guest_sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(guest_sock.exists(), "guest-agent socket failed to bind");
+
+        let base = spawn_mock_fdroid_http_server().await;
+        let fdroid = Arc::new(
+            cosmodroid_store::FDroidProvider::with_config(cosmodroid_store::FDroidConfig {
+                search_base_url: base.clone(),
+                api_base_url: format!("{base}/api/v1"),
+                repo_base_url: format!("{base}/repo"),
+            })
+            .unwrap(),
+        );
+        let store = StoreAggregator::new(vec![fdroid], Some(paths.store_cache_dir())).unwrap();
+
+        let orch = Orchestrator::with_components(
+            paths.clone(),
+            repo,
+            Arc::new(FakeHypervisor::new()),
+            HttpImageManager::with_catalog_url(paths.clone(), "http://127.0.0.1:9/catalog.json")
+                .unwrap(),
+            test_host_report(),
+        )
+        .with_store(store)
+        .with_applications_dir(Some(apps_dir.clone()));
+
+        let DaemonResponse::StoreResults { items } = orch
+            .handle_request(DaemonRequest::SearchStore {
+                query: "vlc".into(),
+                limit: 5,
+            })
+            .await
+        else {
+            panic!("expected StoreResults");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].package_name, "org.videolan.vlc");
+        assert_eq!(items[0].source, "f_droid");
+        assert_eq!(items[0].compatibility, "verified");
+
+        let install_res = orch
+            .handle_request(DaemonRequest::InstallApp {
+                instance_id: inst.id.to_string(),
+                package_name: "org.videolan.vlc".into(),
+                source: "auto".into(),
+            })
+            .await;
+        assert_eq!(install_res, DaemonResponse::Ok);
+
+        // Verify the COSMIC .desktop launcher was generated automatically
+        let desktop_file = apps_dir.join(cosmodroid_core::shortcut_filename("org.videolan.vlc"));
+        assert!(
+            desktop_file.is_file(),
+            "expected .desktop shortcut to exist"
+        );
+        let desktop_body = std::fs::read_to_string(&desktop_file).unwrap();
+        assert!(desktop_body.contains("Name=VLC"));
+        assert!(desktop_body.contains("org.videolan.vlc"));
+
+        // Confirm the guest agent actually registered org.videolan.vlc as installed
+        let DaemonResponse::GuestApps { apps } = orch
+            .handle_request(DaemonRequest::ListGuestApps {
+                instance_id: inst.id.to_string(),
+                include_system: false,
+            })
+            .await
+        else {
+            panic!("expected GuestApps");
+        };
+        assert!(apps.iter().any(|a| a.package_name == "org.videolan.vlc"));
 
         let _ = guest_stop_tx.send(true);
         guest_task.await.unwrap().unwrap();

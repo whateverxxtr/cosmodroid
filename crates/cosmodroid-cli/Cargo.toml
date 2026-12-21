@@ -24,6 +24,7 @@ cosmodroid-hypervisor.workspace = true
 cosmodroid-image.workspace = true
 cosmodroid-input.workspace = true
 cosmodroid-proto.workspace = true
+cosmodroid-store.workspace = true
 ron.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

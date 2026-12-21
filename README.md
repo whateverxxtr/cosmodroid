@@ -14,17 +14,17 @@
 
 | Crate | Sorumluluk |
 | :--- | :--- |
-| `cosmodroid-core` | Örnek ayarları, cihaz profilleri, imaj manifesti ve XDG dizin çözümleyici |
+| `cosmodroid-core` | Örnek ayarları, cihaz profilleri, imaj manifesti, COSMIC `.desktop` kısayol üreteci ve XDG dizin çözümleyici |
 | `cosmodroid-proto` | Host <-> Android `virtio-vsock` MessagePack RPC çerçeveleme ve mesaj şemaları |
 | `cosmodroid-doctor` | KVM, `vhost-vsock`, RAM, GPU/DRM/Vulkan, QEMU/`crosvm`, COSMIC ve PipeWire teşhis motoru |
 | `cosmodroid-hypervisor` | `HypervisorBackend` soyutlaması ve QEMU 9.2+ başlatma argüman oluşturucusu |
 | `cosmodroid-image` | İlk açılış imaj yöneticisi kontratı ve akış tabanlı SHA-256 doğrulayıcı |
-| `cosmodroid-store` | Çok kaynaklı mağaza kontratı (Play Store Protobuf, F-Droid, yerel APK) ve Split-APK ABI seçici |
+| `cosmodroid-store` | Çok kaynaklı mağaza motoru (`Google Play` storefront + `FDFE` `Protobuf` Split-APK/OBB, `F-Droid` API, `.xapk`/`.apkm`/`.apks` çözücü, uyumluluk rozetleri ve SHA-256 indirici) |
 | `cosmodroid-input` | COSMIC uyumlu `.ron` Keymapper profil şeması (WASD, FPS fare kilidi, gamepad) |
 | `cosmodroid-guest-agent` | Android içinde `AF_VSOCK` (port 5500) / Unix-socket ile çalışan hafif Rust ajanı (`pm`/`am`/`wm`/`input`, Split-APK + OBB kurucu) |
-| `cosmodroid-daemon` | Unix-socket + `AF_VSOCK` VM yaşam döngüsü, imaj indirme, bildirim köprüsü ve olay akışı orkestratörü (`cosmodroid-daemon`) |
-| `cosmodroid-ui` | `libcosmic` 1.0 tabanlı COSMIC native masaüstü uygulaması + QEMU `D-Bus`/`DMA-BUF` ekran köprüsü (`cosmodroid-ui`) |
-| `cosmodroid-cli` | `cosmodroid` komut satırı arayüzü (`doctor`, `paths`, `config`, `daemon`, `image`, `instance`, `app`, `profiles`, `keymap-template`) |
+| `cosmodroid-daemon` | Unix-socket + `AF_VSOCK` VM yaşam döngüsü, imaj indirme, canlı mağaza & tek tıkla kurulum, bildirim köprüsü ve olay akışı orkestratörü (`cosmodroid-daemon`) |
+| `cosmodroid-ui` | `libcosmic` 1.0 tabanlı COSMIC native masaüstü uygulaması (canlı Mağaza, Kütüphane, Örnekler) + QEMU `D-Bus`/`DMA-BUF` ekran köprüsü (`cosmodroid-ui`) |
+| `cosmodroid-cli` | `cosmodroid` komut satırı arayüzü (`doctor`, `paths`, `config`, `daemon`, `image`, `instance`, `app`, `store`, `profiles`, `keymap-template`) |
 
 ## Hızlı Başlangıç
 
@@ -52,6 +52,11 @@ cargo run -p cosmodroid-cli -- instance create "Main Gaming" --profile asus-rog-
 cargo run -p cosmodroid-cli -- instance dry-run "Main Gaming" --gpu venus
 cargo run -p cosmodroid-cli -- instance start "Main Gaming"
 
+# Google Play & F-Droid'de uygulama arayın, tek tıkla kurun veya yerel .xapk/.apkm paketini açın:
+cargo run -p cosmodroid-cli -- store search "vlc"
+cargo run -p cosmodroid-cli -- store install "Main Gaming" org.videolan.vlc --source auto
+cargo run -p cosmodroid-cli -- store unpack ./game.xapk
+
 # Çalışan örnekteki Android uygulamalarını guest-agent (virtio-vsock) üzerinden yönetin:
 cargo run -p cosmodroid-cli -- app list "Main Gaming"
 cargo run -p cosmodroid-cli -- app install "Main Gaming" com.example.game base.apk split_x86_64.apk
@@ -70,7 +75,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - [x] **Faz 1:** Gerçek `QemuBackend` + `QMP` kontrol istemcisi, `qemu-img` `CoW` disk yöneticisi, HTTP/`zstd`/SHA-256 ilk açılış imaj indiricisi ve `cosmodroid-daemon` orkestratörü
 - [x] **Faz 2:** `libcosmic` 1.0 COSMIC native arayüzü (canlı tema/buzlu cam, Kütüphane, Mağaza, gömülü Ekran & Yan Araç Çubuğu, canlı `doctor` Ayarlar) ve QEMU `org.qemu.Display1` (`D-Bus GL` / `DMA-BUF`) köprüsü
 - [x] **Faz 3:** Android içi Rust `cosmodroid-guest-agent` (`AF_VSOCK` + Split-APK/OBB kurucu + `pm`/`am`/`wm`/`input`), `GuestClient`, COSMIC bildirim köprüsü ve `cosmodroid app` CLI/UI entegrasyonu
-- [ ] **Faz 4:** Google Play Protobuf API, F-Droid ve tek tıkla Split-APK/OBB kurulumu
+- [x] **Faz 4:** Çok kaynaklı Mağaza Motoru (`Google Play` storefront + `FDFE` `Protobuf` Split-APK/OBB, `F-Droid` API, `.xapk`/`.apkm`/`.apks` çözücü, uyumluluk rozetleri), canlı COSMIC Mağaza UI, `cosmodroid store` CLI ve otomatik `.desktop` kısayol üretimi
 - [ ] **Faz 5:** Özel AOSP x86_64 `EROFS` imaj derleme hattı ve ilk açılış indiricisi
 - [ ] **Faz 6:** Keymapper görsel editörü, Wayland FPS fare kilidi ve Gamepad desteği
 - [ ] **Faz 7:** Çoklu Örnek Yöneticisi, Eco-Mode, Tek Uygulama Pencere Modu ve `crosvm` arka ucu

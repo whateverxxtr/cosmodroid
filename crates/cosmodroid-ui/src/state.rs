@@ -2,7 +2,7 @@
 
 use cosmodroid_core::{DeviceProfile, GlobalConfig, ImageManifest, InstanceConfig, Orientation};
 use cosmodroid_doctor::HostReport;
-use cosmodroid_proto::InstanceSummary;
+use cosmodroid_proto::{InstanceSummary, StoreSearchSummary};
 use cosmodroid_store::{CompatibilityBadge, StoreAppDetails, StoreSource};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -145,6 +145,9 @@ pub struct UiState {
     pub create_draft: CreateInstanceDraft,
     pub viewport: ViewportState,
     pub store_query: String,
+    pub store_searching: bool,
+    pub store_installing_pkg: Option<String>,
+    pub store_live_results: Option<Vec<StoreAppDetails>>,
     pub store_featured: Vec<StoreAppDetails>,
     pub last_toast: Option<String>,
 }
@@ -164,8 +167,11 @@ impl UiState {
             .map_or("stopped", |s| s.state.as_str())
     }
 
-    /// Filters featured/discoverable store items using the current search box text.
+    /// Returns live store search results when present, otherwise filters curated showcase entries.
     pub fn filtered_store_apps(&self) -> Vec<&StoreAppDetails> {
+        if let Some(live) = &self.store_live_results {
+            return live.iter().collect();
+        }
         let q = self.store_query.trim().to_ascii_lowercase();
         if q.is_empty() {
             return self.store_featured.iter().collect();
@@ -180,9 +186,54 @@ impl UiState {
             .collect()
     }
 
-    /// Sample showcase entries shown in the Store UI until Phase 4 connects live Play Store Protobuf queries.
+    /// Converts a daemon IPC [`StoreSearchSummary`] into a UI-renderable [`StoreAppDetails`].
+    pub fn store_summary_to_details(summary: StoreSearchSummary) -> StoreAppDetails {
+        let source =
+            StoreSource::from_source_hint(&summary.source).unwrap_or(StoreSource::GooglePlay);
+        let compatibility = match summary.compatibility.as_str() {
+            "verified" => CompatibilityBadge::Verified,
+            "playable" => CompatibilityBadge::Playable,
+            "requires_arm_translator" => CompatibilityBadge::RequiresArmTranslator,
+            "blocked_by_anti_cheat" => CompatibilityBadge::BlockedByAntiCheat,
+            _ => CompatibilityBadge::Unknown,
+        };
+        StoreAppDetails {
+            package_name: summary.package_name,
+            title: summary.title,
+            developer: summary.developer,
+            summary: String::new(),
+            description: String::new(),
+            version_name: String::new(),
+            version_code: 0,
+            rating: summary.rating,
+            icon_url: summary.icon_url,
+            screenshot_urls: Vec::new(),
+            download_size_bytes: None,
+            available_abis: Vec::new(),
+            source,
+            compatibility,
+        }
+    }
+
+    /// Curated featured entries shown in the Store view before running a live search query.
     pub fn placeholder_store_catalog() -> Vec<StoreAppDetails> {
         vec![
+            StoreAppDetails {
+                package_name: "org.videolan.vlc".into(),
+                title: "VLC for Android".into(),
+                developer: "Videolabs".into(),
+                summary: "Açık kaynaklı, donanım hızlandırmalı medya oynatıcı".into(),
+                description: "F-Droid üzerinden hesap gerektirmeden tek tıkla kurulabilir.".into(),
+                version_name: "3.5".into(),
+                version_code: 13_050_708,
+                rating: Some(4.8),
+                icon_url: None,
+                screenshot_urls: Vec::new(),
+                download_size_bytes: Some(45_000_000),
+                available_abis: Vec::new(),
+                source: StoreSource::FDroid,
+                compatibility: CompatibilityBadge::Verified,
+            },
             StoreAppDetails {
                 package_name: "org.fdroid.fdroid".into(),
                 title: "F-Droid".into(),
@@ -215,23 +266,6 @@ impl UiState {
                 available_abis: Vec::new(),
                 source: StoreSource::GooglePlay,
                 compatibility: CompatibilityBadge::RequiresArmTranslator,
-            },
-            StoreAppDetails {
-                package_name: "com.whatsapp".into(),
-                title: "WhatsApp Messenger".into(),
-                developer: "WhatsApp LLC".into(),
-                summary: "Uçtan uca şifreli mesajlaşma ve görüntülü arama".into(),
-                description:
-                    "Tek pencere (Single-App) modu ve masaüstü bildirim köprüsü ile uyumlu.".into(),
-                version_name: "2.26".into(),
-                version_code: 26_000,
-                rating: Some(4.4),
-                icon_url: None,
-                screenshot_urls: Vec::new(),
-                download_size_bytes: Some(85_000_000),
-                available_abis: Vec::new(),
-                source: StoreSource::GooglePlay,
-                compatibility: CompatibilityBadge::Playable,
             },
         ]
     }
@@ -266,6 +300,9 @@ mod tests {
             create_draft: CreateInstanceDraft::default(),
             viewport: ViewportState::default(),
             store_query: String::new(),
+            store_searching: false,
+            store_installing_pkg: None,
+            store_live_results: None,
             store_featured: UiState::placeholder_store_catalog(),
             last_toast: None,
         }
@@ -284,5 +321,21 @@ mod tests {
         let results = state.filtered_store_apps();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].package_name, "com.supercell.brawlstars");
+    }
+
+    #[test]
+    fn converts_daemon_store_summary_into_ui_details() {
+        let summary = StoreSearchSummary {
+            package_name: "org.videolan.vlc".into(),
+            title: "VLC".into(),
+            developer: "Videolabs".into(),
+            rating: Some(4.8),
+            icon_url: None,
+            source: "f_droid".into(),
+            compatibility: "verified".into(),
+        };
+        let detail = UiState::store_summary_to_details(summary);
+        assert_eq!(detail.source, StoreSource::FDroid);
+        assert_eq!(detail.compatibility, CompatibilityBadge::Verified);
     }
 }
