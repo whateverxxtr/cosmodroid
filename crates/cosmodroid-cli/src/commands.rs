@@ -408,7 +408,7 @@ fn make_image_manager(
     }
 }
 
-fn resolve_instance(repo: &ConfigRepository, target: &str) -> Result<InstanceConfig> {
+pub(crate) fn resolve_instance(repo: &ConfigRepository, target: &str) -> Result<InstanceConfig> {
     if let Ok(uuid) = Uuid::parse_str(target) {
         return Ok(repo.get_instance(uuid)?);
     }

@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::messages::InstalledAppInfo;
+
 /// Current UI/CLI <-> Daemon IPC protocol version.
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
 
@@ -93,10 +95,32 @@ pub enum DaemonRequest {
         package_name: String,
         source: String,
     },
+    InstallLocalApk {
+        instance_id: String,
+        package_name: String,
+        apk_paths: Vec<String>,
+        grant_permissions: bool,
+    },
+    ListGuestApps {
+        instance_id: String,
+        include_system: bool,
+    },
     LaunchApp {
         instance_id: String,
         package_name: String,
         single_window: bool,
+    },
+    StopApp {
+        instance_id: String,
+        package_name: String,
+    },
+    InjectKeyEvent {
+        instance_id: String,
+        keycode: u32,
+    },
+    SetGuestClipboard {
+        instance_id: String,
+        text: String,
     },
     SubscribeEvents,
 }
@@ -124,6 +148,9 @@ pub enum DaemonResponse {
         instance_id: String,
         /// D-Bus / `DMA-BUF` socket address that `libcosmic` attaches to for zero-copy rendering.
         display_socket: String,
+    },
+    GuestApps {
+        apps: Vec<InstalledAppInfo>,
     },
     StoreResults {
         items: Vec<StoreSearchSummary>,

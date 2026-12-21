@@ -1,0 +1,13 @@
+# Android init script for CosmoDroid Guest Agent (Phase 5 AOSP integration)
+# Install to: /system/etc/init/init.cosmodroid.rc
+
+service cosmodroid_guest_agent /system/bin/cosmodroid-guest-agent --vsock-port 5500
+    class late_start
+    user root
+    group root system sdcard_rw
+    seclabel u:r:su:s0
+    oneshot
+    disabled
+
+on property:sys.boot_completed=1
+    start cosmodroid_guest_agent

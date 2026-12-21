@@ -1,5 +1,6 @@
 //! `cosmodroid` — Command-line interface, diagnostics, image manager, and VM controller for `CosmoDroid`.
 
+mod app_commands;
 mod commands;
 
 use std::path::PathBuf;
@@ -63,6 +64,11 @@ enum Commands {
     Instance {
         #[command(subcommand)]
         action: InstanceAction,
+    },
+    #[command(about = "Manage and control Android apps inside a running VM via guest-agent")]
+    App {
+        #[command(subcommand)]
+        action: AppAction,
     },
     #[command(
         about = "List built-in Android device profiles used for VM identity & Play Store queries"
@@ -181,6 +187,66 @@ pub enum InstanceAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum AppAction {
+    #[command(about = "List installed Android apps inside an instance")]
+    List {
+        #[arg(help = "Instance UUID or exact instance name")]
+        instance: String,
+        #[arg(long, help = "Include system packages in addition to user apps")]
+        include_system: bool,
+    },
+    #[command(about = "Install local APK, Split-APK, or OBB files via Android PackageInstaller")]
+    Install {
+        #[arg(help = "Instance UUID or exact instance name")]
+        instance: String,
+        #[arg(help = "Target Android package ID (e.g. com.example.game)")]
+        package_name: String,
+        #[arg(
+            required = true,
+            help = "One or more APK/Split-APK/OBB paths accessible to guest"
+        )]
+        files: Vec<String>,
+        #[arg(long, default_value_t = true, help = "Auto-grant runtime permissions")]
+        grant_permissions: bool,
+    },
+    #[command(about = "Launch an installed Android app inside an instance")]
+    Launch {
+        #[arg(help = "Instance UUID or exact instance name")]
+        instance: String,
+        #[arg(help = "Android package ID")]
+        package_name: String,
+        #[arg(
+            long,
+            help = "Request a dedicated VirtualDisplay for single-app window mode"
+        )]
+        single_window: bool,
+    },
+    #[command(about = "Force-stop a running Android app inside an instance")]
+    Stop {
+        #[arg(help = "Instance UUID or exact instance name")]
+        instance: String,
+        #[arg(help = "Android package ID")]
+        package_name: String,
+    },
+    #[command(
+        about = "Inject an Android navigation or volume keyevent (back, home, recents, vol-up, vol-down)"
+    )]
+    Key {
+        #[arg(help = "Instance UUID or exact instance name")]
+        instance: String,
+        #[arg(help = "Key name (back, home, recents, vol-up, vol-down) or numeric keycode")]
+        key: String,
+    },
+    #[command(about = "Sync text into the Android guest clipboard")]
+    Clipboard {
+        #[arg(help = "Instance UUID or exact instance name")]
+        instance: String,
+        #[arg(help = "Clipboard text to write into Android")]
+        text: String,
+    },
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -230,6 +296,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Daemon { action } => commands::handle_daemon(action).await?,
         Commands::Image { action } => commands::handle_image(action).await?,
         Commands::Instance { action } => commands::handle_instance(action).await?,
+        Commands::App { action } => app_commands::handle_app(action).await?,
         Commands::Profiles => {
             for profile in DeviceProfile::built_in_presets() {
                 println!(

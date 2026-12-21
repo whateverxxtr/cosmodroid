@@ -1,6 +1,6 @@
 [package]
 name = "cosmodroid-daemon"
-description = "Background VM lifecycle, image download, and IPC orchestrator daemon for CosmoDroid"
+description = "Background VM lifecycle, guest-agent vsock bridge, image download, and IPC orchestrator daemon for CosmoDroid"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,11 +23,14 @@ cosmodroid-image.workspace = true
 cosmodroid-proto.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-vsock.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+zbus.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+cosmodroid-guest-agent.workspace = true
 semver.workspace = true

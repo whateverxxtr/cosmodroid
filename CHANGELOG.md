@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Phase 3 (Android Rust Guest Agent, `AF_VSOCK` Bridge & Desktop Integration)
+- Built full `cosmodroid-guest-agent` crate & standalone binary (`cosmodroid-guest-agent`) with `AndroidSystem` abstraction (`ShellAndroidSystem` for live `pm install-create/write/commit`, OBB staging, `am`, `wm`, `dumpsys`, `cmd clipboard`, `input keyevent` + `MockAndroidSystem` for local testing).
+- Added dual `AF_VSOCK` (`tokio-vsock` port `5500`) and Unix-socket server loops in `cosmodroid-guest-agent`, plus Android boot service template `android/init.cosmodroid.rc`.
+- Added `GuestClient` (`AF_VSOCK` + Unix-socket fallback) and `org.freedesktop.Notifications` COSMIC notification bridge to `cosmodroid-daemon`.
+- Wired real `ListGuestApps`, `InstallLocalApk`, `LaunchApp`, `StopApp`, `InjectKeyEvent`, and `SetGuestClipboard` RPC forwarding through `Orchestrator`.
+- Added `cosmodroid app` CLI subcommands (`list`, `install`, `launch`, `stop`, `key`, `clipboard`) and connected `libcosmic` UI's Back/Home navigation buttons to real `InjectKeyEvent` RPCs.
+
 ### Added — Phase 2 (COSMIC Native UI & QEMU D-Bus/DMA-BUF Display Bridge)
 - Built full `libcosmic` 1.0 desktop application (`cosmodroid-ui`) with automatic COSMIC live theme sync (dark/light, accent colors, density, frosted glass), `NavBar`, `HeaderBar`, and `ContextDrawer` (`About`, `QuickControls`, `CreateInstance`).
 - Added original vector app icon (`crates/cosmodroid-ui/resources/icons/cosmodroid.svg`).

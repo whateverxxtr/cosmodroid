@@ -331,6 +331,12 @@ impl cosmic::Application for CosmoDroidApp {
                     instance_id: id.to_string(),
                 },
             ),
+            Message::AndroidNavBack => {
+                self.spawn_nav_keyevent(cosmodroid_proto::keycodes::KEYCODE_BACK)
+            }
+            Message::AndroidNavHome => {
+                self.spawn_nav_keyevent(cosmodroid_proto::keycodes::KEYCODE_HOME)
+            }
             Message::InstanceActionFinished(Ok(outcome)) => {
                 self.state.last_toast = Some(outcome.message.clone());
                 self.state.viewport.status_banner = outcome.message;
@@ -432,15 +438,24 @@ impl CosmoDroidApp {
             Message::ToggleKeymapOverlay => {
                 self.state.viewport.show_keymap_overlay = !self.state.viewport.show_keymap_overlay;
             }
-            Message::AndroidNavBack | Message::AndroidNavHome => {
-                self.state.last_toast = Some(
-                    "Android navigasyon olayları Faz 3 guest-agent üzerinden iletilecek.".into(),
-                );
-            }
             Message::DismissToast => self.state.last_toast = None,
             Message::OpenUrl(url) => self.state.last_toast = Some(format!("Bağlantı: {url}")),
             _ => {}
         }
+    }
+
+    fn spawn_nav_keyevent(&mut self, keycode: u32) -> Task<cosmic::Action<Message>> {
+        let Some(id) = self.state.viewport.active_instance_id else {
+            self.state.last_toast = Some("Önce aktif bir Android örneği seçin.".into());
+            return Task::none();
+        };
+        self.spawn_instance_rpc(
+            id,
+            DaemonRequest::InjectKeyEvent {
+                instance_id: id.to_string(),
+                keycode,
+            },
+        )
     }
     fn update_title(&mut self) -> Task<cosmic::Action<Message>> {
         let section_title = self

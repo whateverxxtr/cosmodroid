@@ -16,7 +16,7 @@ pub use framing::{
 };
 pub use messages::{
     Envelope, GuestEvent, GuestRequest, GuestResponse, InstalledAppInfo, PackagePart,
-    PackagePartKind, Payload,
+    PackagePartKind, Payload, keycodes,
 };
 
 /// Current wire protocol version negotiated during `Handshake`.

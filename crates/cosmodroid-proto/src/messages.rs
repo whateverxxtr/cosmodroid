@@ -52,6 +52,15 @@ pub struct InstalledAppInfo {
     pub icon_png: Option<Vec<u8>>,
 }
 
+/// Standard Android `KeyEvent` keycodes for navigation & volume controls.
+pub mod keycodes {
+    pub const KEYCODE_HOME: u32 = 3;
+    pub const KEYCODE_BACK: u32 = 4;
+    pub const KEYCODE_VOLUME_UP: u32 = 24;
+    pub const KEYCODE_VOLUME_DOWN: u32 = 25;
+    pub const KEYCODE_APP_SWITCH: u32 = 187;
+}
+
 /// Commands sent from the Linux host daemon to `cosmodroid-guest-agent`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -87,6 +96,9 @@ pub enum GuestRequest {
     GetForegroundApp,
     SetClipboard {
         text: String,
+    },
+    InjectKeyEvent {
+        keycode: u32,
     },
     SetDisplayMode {
         width: u32,

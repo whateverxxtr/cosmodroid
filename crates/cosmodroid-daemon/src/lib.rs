@@ -1,6 +1,9 @@
 //! Background VM lifecycle, image download, and IPC orchestrator for `CosmoDroid`.
 
 pub mod client;
+pub mod guest_client;
+mod guest_ops;
+pub mod notifications;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +19,7 @@ use cosmodroid_hypervisor::{
 use cosmodroid_image::{DownloadProgress, HttpImageManager, ImageManager};
 use cosmodroid_proto::{
     DAEMON_PROTOCOL_VERSION, DaemonEnvelope, DaemonEvent, DaemonPayload, DaemonRequest,
-    DaemonResponse, InstanceSummary, ProtoError, read_typed_frame, write_typed_frame,
+    DaemonResponse, GuestRequest, InstanceSummary, ProtoError, read_typed_frame, write_typed_frame,
 };
 use thiserror::Error;
 use tokio::net::{UnixListener, UnixStream};
@@ -25,6 +28,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 pub use client::{ClientError, DaemonClient};
+pub use guest_client::{GuestClient, GuestClientError, GuestEndpoint};
 
 /// Errors produced while starting or running the daemon socket server.
 #[derive(Debug, Error)]
@@ -126,12 +130,61 @@ impl Orchestrator {
                 self.handle_download_image(&image_id).await
             }
             DaemonRequest::SubscribeEvents => DaemonResponse::Ok,
-            DaemonRequest::SearchStore { .. }
-            | DaemonRequest::InstallApp { .. }
-            | DaemonRequest::LaunchApp { .. } => DaemonResponse::Error {
-                code: "not_implemented".into(),
-                message: "Store and guest-app RPCs are scheduled for Phases 3 & 4".into(),
-            },
+            DaemonRequest::ListGuestApps {
+                instance_id,
+                include_system,
+            } => {
+                self.handle_list_guest_apps(&instance_id, include_system)
+                    .await
+            }
+            DaemonRequest::InstallLocalApk {
+                instance_id,
+                package_name,
+                apk_paths,
+                grant_permissions,
+            } => {
+                self.handle_install_local_apk(
+                    &instance_id,
+                    package_name,
+                    apk_paths,
+                    grant_permissions,
+                )
+                .await
+            }
+            DaemonRequest::LaunchApp {
+                instance_id,
+                package_name,
+                single_window,
+            } => {
+                self.handle_launch_app(&instance_id, package_name, single_window)
+                    .await
+            }
+            DaemonRequest::StopApp {
+                instance_id,
+                package_name,
+            } => {
+                self.handle_simple_guest_rpc(&instance_id, GuestRequest::StopApp { package_name })
+                    .await
+            }
+            DaemonRequest::InjectKeyEvent {
+                instance_id,
+                keycode,
+            } => {
+                self.handle_simple_guest_rpc(&instance_id, GuestRequest::InjectKeyEvent { keycode })
+                    .await
+            }
+            DaemonRequest::SetGuestClipboard { instance_id, text } => {
+                self.handle_simple_guest_rpc(&instance_id, GuestRequest::SetClipboard { text })
+                    .await
+            }
+            DaemonRequest::SearchStore { .. } | DaemonRequest::InstallApp { .. } => {
+                DaemonResponse::Error {
+                    code: "not_implemented".into(),
+                    message:
+                        "Remote Play Store / F-Droid search & download are scheduled for Phase 4"
+                            .into(),
+                }
+            }
         }
     }
 
@@ -809,6 +862,116 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         server_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn daemon_forwards_guest_agent_rpcs_end_to_end() {
+        let short_tag = &Uuid::new_v4().to_string()[..8];
+        let root = std::env::temp_dir().join(format!("cd-{short_tag}"));
+        let paths = CosmoDroidPaths::under_root(&root);
+        paths.ensure_all().unwrap();
+
+        let repo = ConfigRepository::new(paths.clone());
+        let inst = InstanceConfig::new_default("Guest Test", "aosp-15-x86_64", 10);
+        repo.save_instance(&inst).unwrap();
+
+        // Start a real cosmodroid-guest-agent server on the instance's runtime Unix socket
+        let guest_sock = paths.runtime_dir.join(format!("guest-{}.sock", inst.id));
+        let mock_android = Arc::new(cosmodroid_guest_agent::MockAndroidSystem::with_defaults());
+        let mock_handle = Arc::clone(&mock_android);
+        let (guest_stop_tx, guest_stop_rx) = watch::channel(false);
+        let guest_sock_clone = guest_sock.clone();
+        let guest_task = tokio::spawn(async move {
+            cosmodroid_guest_agent::serve_unix_socket(
+                &guest_sock_clone,
+                cosmodroid_guest_agent::AgentIdentity::default(),
+                mock_android,
+                guest_stop_rx,
+            )
+            .await
+        });
+
+        for _ in 0..40 {
+            if guest_sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(guest_sock.exists(), "guest-agent socket failed to bind");
+
+        let orch = Orchestrator::with_components(
+            paths.clone(),
+            repo,
+            Arc::new(FakeHypervisor::new()),
+            HttpImageManager::with_catalog_url(paths.clone(), "http://127.0.0.1:9/catalog.json")
+                .unwrap(),
+            test_host_report(),
+        );
+
+        let id_str = inst.id.to_string();
+
+        // 1. Install a Split-APK through Orchestrator -> GuestClient -> guest-agent
+        let install_res = orch
+            .handle_request(DaemonRequest::InstallLocalApk {
+                instance_id: id_str.clone(),
+                package_name: "com.example.cosmicgame".into(),
+                apk_paths: vec![
+                    "/mnt/cosmodroid/base.apk".into(),
+                    "/mnt/cosmodroid/split_x86_64.apk".into(),
+                ],
+                grant_permissions: true,
+            })
+            .await;
+        assert_eq!(install_res, DaemonResponse::Ok);
+
+        // 2. List installed apps and confirm the newly installed package appears
+        let DaemonResponse::GuestApps { apps } = orch
+            .handle_request(DaemonRequest::ListGuestApps {
+                instance_id: id_str.clone(),
+                include_system: false,
+            })
+            .await
+        else {
+            panic!("expected GuestApps response");
+        };
+        assert!(
+            apps.iter()
+                .any(|a| a.package_name == "com.example.cosmicgame")
+        );
+
+        // 3. Launch app, inject BACK key, sync clipboard, stop app
+        let ops = [
+            DaemonRequest::LaunchApp {
+                instance_id: id_str.clone(),
+                package_name: "com.example.cosmicgame".into(),
+                single_window: false,
+            },
+            DaemonRequest::InjectKeyEvent {
+                instance_id: id_str.clone(),
+                keycode: cosmodroid_proto::keycodes::KEYCODE_BACK,
+            },
+            DaemonRequest::SetGuestClipboard {
+                instance_id: id_str.clone(),
+                text: "copied-from-cosmic".into(),
+            },
+            DaemonRequest::StopApp {
+                instance_id: id_str,
+                package_name: "com.example.cosmicgame".into(),
+            },
+        ];
+        for op in ops {
+            assert_eq!(orch.handle_request(op).await, DaemonResponse::Ok);
+        }
+
+        assert_eq!(mock_handle.last_clipboard().await, "copied-from-cosmic");
+        assert_eq!(
+            mock_handle.recorded_key_events().await,
+            vec![cosmodroid_proto::keycodes::KEYCODE_BACK]
+        );
+
+        let _ = guest_stop_tx.send(true);
+        guest_task.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }
