@@ -1,0 +1,45 @@
+name: App / Game Compatibility Report
+description: Share how an Android app or game performs on CosmoDroid
+title: "[Compat]: <App Name> (<package.id>)"
+labels: ["compatibility"]
+body:
+  - type: input
+    id: package
+    attributes:
+      label: Android Package Name
+      placeholder: "e.g. com.miHoYo.GenshinImpact"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: rating
+    attributes:
+      label: Compatibility Status
+      options:
+        - "Verified (Runs smoothly with full controls)"
+        - "Playable (Minor graphical/input quirks)"
+        - "Requires ARM Translator Overlay"
+        - "Blocked by Anti-Cheat / Strong Play Integrity"
+        - "Crashes on Launch"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: gpu_backend
+    attributes:
+      label: GPU Acceleration Backend Used
+      options:
+        - "VirtIO-GPU Venus (Vulkan)"
+        - "gfxstream (Vulkan + GLES)"
+        - "VirtIO-GPU VirGL (OpenGL ES)"
+        - "SwiftShader (Software)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Performance Notes & Keymap Details
+      description: Mention FPS, GPU vendor/driver, Android image version, and any settings tweaks.
+    validations:
+      required: true

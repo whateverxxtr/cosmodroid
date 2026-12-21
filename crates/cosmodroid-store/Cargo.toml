@@ -1,0 +1,17 @@
+[package]
+name = "cosmodroid-store"
+description = "Multi-source Android app store engine (Google Play Protobuf API, F-Droid, local APK/XAPK) and Split-APK resolver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+cosmodroid-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

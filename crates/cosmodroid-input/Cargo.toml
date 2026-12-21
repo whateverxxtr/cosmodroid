@@ -1,0 +1,16 @@
+[package]
+name = "cosmodroid-input"
+description = "Keymapper profile schema, multi-touch mapping, FPS mouse lock, and gamepad translation for CosmoDroid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ron.workspace = true
+serde.workspace = true
+thiserror.workspace = true

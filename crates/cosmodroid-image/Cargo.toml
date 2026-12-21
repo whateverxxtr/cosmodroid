@@ -1,0 +1,23 @@
+[package]
+name = "cosmodroid-image"
+description = "On-demand Android EROFS image downloader, SHA-256 verifier, and Copy-on-Write userdata manager"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+cosmodroid-core.workspace = true
+hex.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+semver.workspace = true

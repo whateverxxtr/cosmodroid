@@ -1,0 +1,266 @@
+//! Persistent COSMIC-native `.ron` storage for global settings and multi-instance configs.
+//!
+//! All writes are performed atomically (write to a sibling `.tmp` file then rename) so a
+//! power loss or crash never leaves a half-written `config.ron` or `instance.ron`.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::error::{CoreError, Result};
+use crate::image::ImageChannel;
+use crate::instance::{GpuBackend, HypervisorKind, InstanceConfig};
+use crate::paths::CosmoDroidPaths;
+
+/// First non-reserved `virtio-vsock` Context ID (`0..=2` are reserved by the kernel/hypervisor).
+pub const FIRST_GUEST_VSOCK_CID: u32 = 3;
+
+/// Global user preferences persisted at `~/.config/cosmodroid/config.ron`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalConfig {
+    pub schema_version: u32,
+    pub default_hypervisor: HypervisorKind,
+    pub default_gpu_backend: GpuBackend,
+    pub image_channel: ImageChannel,
+    pub auto_download_image_on_first_launch: bool,
+    pub create_desktop_shortcuts_on_install: bool,
+    pub enable_eco_mode_when_unfocused: bool,
+}
+
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            default_hypervisor: HypervisorKind::Qemu,
+            default_gpu_backend: GpuBackend::Auto,
+            image_channel: ImageChannel::Stable,
+            auto_download_image_on_first_launch: true,
+            create_desktop_shortcuts_on_install: true,
+            enable_eco_mode_when_unfocused: true,
+        }
+    }
+}
+
+/// Manages global `config.ron` and per-instance `instance.ron` files under [`CosmoDroidPaths`].
+#[derive(Debug, Clone)]
+pub struct ConfigRepository {
+    paths: CosmoDroidPaths,
+}
+
+impl ConfigRepository {
+    /// Creates a repository bound to the provided XDG path layout.
+    pub const fn new(paths: CosmoDroidPaths) -> Self {
+        Self { paths }
+    }
+
+    /// Returns the underlying path layout.
+    pub const fn paths(&self) -> &CosmoDroidPaths {
+        &self.paths
+    }
+
+    /// Path to the global `config.ron` file.
+    pub fn global_config_path(&self) -> PathBuf {
+        self.paths.config_dir.join("config.ron")
+    }
+
+    /// Path to a specific instance's `instance.ron` metadata file.
+    pub fn instance_config_path(&self, id: Uuid) -> PathBuf {
+        self.paths.instance_dir(id).join("instance.ron")
+    }
+
+    /// Loads `config.ron`, returning [`GlobalConfig::default`] if it has not been created yet.
+    pub fn load_global_config(&self) -> Result<GlobalConfig> {
+        let path = self.global_config_path();
+        if !path.exists() {
+            return Ok(GlobalConfig::default());
+        }
+        read_ron(&path)
+    }
+
+    /// Atomically persists `config.ron`.
+    pub fn save_global_config(&self, config: &GlobalConfig) -> Result<()> {
+        let path = self.global_config_path();
+        write_ron_atomic(&path, config)
+    }
+
+    /// Lists all saved VM instances sorted deterministically by creation timestamp, then name.
+    pub fn list_instances(&self) -> Result<Vec<InstanceConfig>> {
+        let root = self.paths.instances_dir();
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+
+        let mut instances = Vec::new();
+        let entries = fs::read_dir(&root).map_err(|source| CoreError::Io {
+            path: root.clone(),
+            source,
+        })?;
+
+        for entry in entries {
+            let entry = entry.map_err(|source| CoreError::Io {
+                path: root.clone(),
+                source,
+            })?;
+            let config_file = entry.path().join("instance.ron");
+            if config_file.is_file() {
+                instances.push(read_ron::<InstanceConfig>(&config_file)?);
+            }
+        }
+
+        instances.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(instances)
+    }
+
+    /// Loads a single instance by UUID.
+    pub fn get_instance(&self, id: Uuid) -> Result<InstanceConfig> {
+        let path = self.instance_config_path(id);
+        if !path.exists() {
+            return Err(CoreError::NotFound(format!("instance {id}")));
+        }
+        read_ron(&path)
+    }
+
+    /// Allocates the lowest unused `virtio-vsock` Context ID (`>= 3`) across all stored instances.
+    pub fn allocate_next_vsock_cid(&self) -> Result<u32> {
+        let used: BTreeSet<u32> = self
+            .list_instances()?
+            .into_iter()
+            .map(|inst| inst.vsock_cid)
+            .collect();
+
+        let mut candidate = FIRST_GUEST_VSOCK_CID;
+        while used.contains(&candidate) {
+            candidate = candidate
+                .checked_add(1)
+                .ok_or_else(|| CoreError::InvalidConfig("exhausted vsock CID range".into()))?;
+        }
+        Ok(candidate)
+    }
+
+    /// Validates and atomically saves an [`InstanceConfig`] to disk, rejecting duplicate CIDs.
+    pub fn save_instance(&self, instance: &InstanceConfig) -> Result<()> {
+        instance.validate()?;
+
+        for existing in self.list_instances()? {
+            if existing.id != instance.id && existing.vsock_cid == instance.vsock_cid {
+                return Err(CoreError::InvalidConfig(format!(
+                    "vsock_cid {} is already assigned to instance '{}' ({})",
+                    instance.vsock_cid, existing.name, existing.id
+                )));
+            }
+        }
+
+        let path = self.instance_config_path(instance.id);
+        write_ron_atomic(&path, instance)
+    }
+
+    /// Deletes an instance directory (metadata and its local `CoW` disk) permanently.
+    pub fn delete_instance(&self, id: Uuid) -> Result<()> {
+        let dir = self.paths.instance_dir(id);
+        if !dir.exists() {
+            return Err(CoreError::NotFound(format!("instance {id}")));
+        }
+        fs::remove_dir_all(&dir).map_err(|source| CoreError::Io { path: dir, source })
+    }
+}
+
+fn read_ron<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+    let raw = fs::read_to_string(path).map_err(|source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    ron::from_str(&raw).map_err(|source| CoreError::RonParse {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn write_ron_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| CoreError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+
+    let pretty = ron::ser::PrettyConfig::new()
+        .struct_names(true)
+        .separate_tuple_members(true);
+    let encoded = ron::ser::to_string_pretty(value, pretty)?;
+
+    let tmp_path = path.with_extension("ron.tmp");
+    fs::write(&tmp_path, format!("{encoded}\n")).map_err(|source| CoreError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+    fs::rename(&tmp_path, path).map_err(|source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_repo(tag: &str) -> (PathBuf, ConfigRepository) {
+        let root = std::env::temp_dir().join(format!("cosmodroid-repo-{tag}-{}", Uuid::new_v4()));
+        let paths = CosmoDroidPaths::under_root(&root);
+        (root, ConfigRepository::new(paths))
+    }
+
+    #[test]
+    fn global_config_round_trips_atomically() {
+        let (root, repo) = temp_repo("global");
+        assert_eq!(repo.load_global_config().unwrap(), GlobalConfig::default());
+
+        let custom = GlobalConfig {
+            default_gpu_backend: GpuBackend::Venus,
+            image_channel: ImageChannel::Beta,
+            ..GlobalConfig::default()
+        };
+        repo.save_global_config(&custom).unwrap();
+
+        assert_eq!(repo.load_global_config().unwrap(), custom);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn instance_repository_allocates_unique_cids_and_prevents_collisions() {
+        let (root, repo) = temp_repo("instances");
+
+        let cid1 = repo.allocate_next_vsock_cid().unwrap();
+        assert_eq!(cid1, FIRST_GUEST_VSOCK_CID);
+        let inst1 = InstanceConfig::new_default("Gaming 1", "aosp-15", cid1);
+        repo.save_instance(&inst1).unwrap();
+
+        let cid2 = repo.allocate_next_vsock_cid().unwrap();
+        assert_eq!(cid2, FIRST_GUEST_VSOCK_CID + 1);
+        let inst2 = InstanceConfig::new_default("Gaming 2", "aosp-15", cid2);
+        repo.save_instance(&inst2).unwrap();
+
+        // Duplicate CID on a different instance must be rejected
+        let dup = InstanceConfig::new_default("Duplicate", "aosp-15", cid1);
+        assert!(repo.save_instance(&dup).is_err());
+
+        let list = repo.list_instances().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(repo.get_instance(inst1.id).unwrap(), inst1);
+
+        repo.delete_instance(inst1.id).unwrap();
+        assert_eq!(repo.list_instances().unwrap().len(), 1);
+        assert_eq!(
+            repo.allocate_next_vsock_cid().unwrap(),
+            FIRST_GUEST_VSOCK_CID
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

@@ -1,0 +1,10 @@
+# CosmoDroid udev rules — grant the active local desktop session (uaccess)
+# and kvm/render group members access to KVM, virtio-vsock, and DRI render nodes.
+#
+# Install with:
+#   sudo install -Dm644 packaging/udev/70-cosmodroid.rules /etc/udev/rules.d/70-cosmodroid.rules
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+KERNEL=="kvm", GROUP="kvm", MODE="0660", TAG+="uaccess"
+KERNEL=="vhost-vsock", GROUP="kvm", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="drm", KERNEL=="renderD*", GROUP="render", MODE="0660", TAG+="uaccess"

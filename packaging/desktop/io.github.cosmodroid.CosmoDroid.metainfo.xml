@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.cosmodroid.CosmoDroid</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>CosmoDroid</name>
+  <summary>COSMIC-native, KVM-powered Android emulator for Linux</summary>
+  <description>
+    <p>
+      CosmoDroid runs Android applications and games on Linux using full KVM hardware
+      virtualization and VirtIO-GPU acceleration (Venus Vulkan, gfxstream, and VirGL),
+      without relying on host-kernel container hacks.
+    </p>
+    <p>
+      Built natively in Rust with libcosmic, CosmoDroid automatically adapts to COSMIC
+      desktop themes (dark/light mode, accent colors, density, and frosted glass surfaces)
+      while working across modern Wayland desktops.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.cosmodroid.CosmoDroid.desktop</launchable>
+  <url type="homepage">https://github.com/cosmodroid/cosmodroid</url>
+  <url type="bugtracker">https://github.com/cosmodroid/cosmodroid/issues</url>
+  <categories>
+    <category>System</category>
+    <category>Emulator</category>
+    <category>Game</category>
+  </categories>
+  <recommends>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>gamepad</control>
+  </recommends>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-21">
+      <description>
+        <p>Phase 0 foundation release: Cargo monorepo, core models, vsock/daemon IPC protocols, and cosmodroid doctor diagnostics.</p>
+      </description>
+    </release>
+  </releases>
+</component>

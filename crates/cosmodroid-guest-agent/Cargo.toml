@@ -1,0 +1,16 @@
+[package]
+name = "cosmodroid-guest-agent"
+description = "Lightweight Rust daemon running inside the Android guest VM over virtio-vsock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cosmodroid-proto.workspace = true
+tokio.workspace = true
+tracing.workspace = true

@@ -1,0 +1,14 @@
+[Unit]
+Description=CosmoDroid Android VM Orchestrator Daemon
+Documentation=https://github.com/cosmodroid/cosmodroid
+After=graphical-session.target pipewire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cosmodroid-daemon
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=graphical-session.target

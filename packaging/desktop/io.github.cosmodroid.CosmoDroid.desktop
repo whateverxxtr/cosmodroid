@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=CosmoDroid
+GenericName=Android Emulator
+Comment=COSMIC-native, KVM-powered Android emulator with built-in app discovery
+Exec=cosmodroid-ui %U
+Icon=io.github.cosmodroid.CosmoDroid
+Terminal=false
+Categories=System;Emulator;Game;
+Keywords=Android;Emulator;KVM;COSMIC;Games;APK;
+StartupNotify=true
+StartupWMClass=io.github.cosmodroid.CosmoDroid
+MimeType=application/vnd.android.package-archive;

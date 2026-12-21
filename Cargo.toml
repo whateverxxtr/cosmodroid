@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cosmodroid-core",
+    "crates/cosmodroid-proto",
+    "crates/cosmodroid-doctor",
+    "crates/cosmodroid-hypervisor",
+    "crates/cosmodroid-image",
+    "crates/cosmodroid-store",
+    "crates/cosmodroid-input",
+    "crates/cosmodroid-guest-agent",
+    "crates/cosmodroid-ui",
+    "crates/cosmodroid-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/cosmodroid/cosmodroid"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+directories = "5"
+hex = "0.4"
+rmp-serde = "1"
+ron = "0.8"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "net", "process", "sync", "time", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+cosmodroid-core = { path = "crates/cosmodroid-core" }
+cosmodroid-proto = { path = "crates/cosmodroid-proto" }
+cosmodroid-doctor = { path = "crates/cosmodroid-doctor" }
+cosmodroid-input = { path = "crates/cosmodroid-input" }

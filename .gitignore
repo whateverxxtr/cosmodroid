@@ -1,0 +1,25 @@
+# Rust build outputs
+/target
+**/*.rs.bk
+
+# IDE & OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Local Android images, disks & downloaded APKs (never commit images or proprietary blobs)
+*.img
+*.erofs
+*.qcow2
+*.raw
+*.iso
+*.apk
+*.xapk
+*.apkm
+*.apks
+*.obb
+/images/
+/instances/
+/cache/
