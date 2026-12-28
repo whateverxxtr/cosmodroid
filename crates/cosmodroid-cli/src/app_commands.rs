@@ -24,19 +24,19 @@ pub async fn handle_app(action: AppAction) -> Result<()> {
             grant_permissions,
         } => {
             let inst = resolve_instance(&repo, &instance)?;
-            send_ok(
+            let req = DaemonRequest::InstallLocalApk {
+                instance_id: inst.id.to_string(),
+                package_name: package_name.clone(),
+                apk_paths: files,
+                grant_permissions,
+            };
+            run_ok(
                 &paths,
                 "install",
-                DaemonRequest::InstallLocalApk {
-                    instance_id: inst.id.to_string(),
-                    package_name: package_name.clone(),
-                    apk_paths: files,
-                    grant_permissions,
-                },
+                req,
+                &format!("Installed '{package_name}' into '{}'.", inst.name),
             )
-            .await?;
-            println!("Installed '{package_name}' into '{}'.", inst.name);
-            Ok(())
+            .await
         }
         AppAction::Launch {
             instance,
@@ -44,68 +44,110 @@ pub async fn handle_app(action: AppAction) -> Result<()> {
             single_window,
         } => {
             let inst = resolve_instance(&repo, &instance)?;
-            send_ok(
+            let req = DaemonRequest::LaunchApp {
+                instance_id: inst.id.to_string(),
+                package_name: package_name.clone(),
+                single_window,
+            };
+            run_ok(
                 &paths,
                 "launch",
-                DaemonRequest::LaunchApp {
-                    instance_id: inst.id.to_string(),
-                    package_name: package_name.clone(),
-                    single_window,
-                },
+                req,
+                &format!("Launched '{package_name}' inside '{}'.", inst.name),
             )
-            .await?;
-            println!("Launched '{package_name}' inside '{}'.", inst.name);
-            Ok(())
+            .await
         }
+        other => handle_app_control(&paths, &repo, other).await,
+    }
+}
+
+async fn handle_app_control(
+    paths: &CosmoDroidPaths,
+    repo: &ConfigRepository,
+    action: AppAction,
+) -> Result<()> {
+    match action {
         AppAction::Stop {
             instance,
             package_name,
         } => {
-            let inst = resolve_instance(&repo, &instance)?;
-            send_ok(
-                &paths,
+            let inst = resolve_instance(repo, &instance)?;
+            let req = DaemonRequest::StopApp {
+                instance_id: inst.id.to_string(),
+                package_name: package_name.clone(),
+            };
+            run_ok(
+                paths,
                 "stop",
-                DaemonRequest::StopApp {
-                    instance_id: inst.id.to_string(),
-                    package_name: package_name.clone(),
-                },
+                req,
+                &format!("Stopped '{package_name}' inside '{}'.", inst.name),
             )
-            .await?;
-            println!("Stopped '{package_name}' inside '{}'.", inst.name);
-            Ok(())
+            .await
+        }
+        AppAction::Uninstall {
+            instance,
+            package_name,
+        } => {
+            let inst = resolve_instance(repo, &instance)?;
+            let req = DaemonRequest::UninstallApp {
+                instance_id: inst.id.to_string(),
+                package_name: package_name.clone(),
+            };
+            let msg = format!(
+                "Uninstalled '{package_name}' from '{}' and removed desktop shortcut.",
+                inst.name
+            );
+            run_ok(paths, "uninstall", req, &msg).await
         }
         AppAction::Key { instance, key } => {
-            let inst = resolve_instance(&repo, &instance)?;
+            let inst = resolve_instance(repo, &instance)?;
             let keycode = parse_android_key(&key)?;
-            send_ok(
-                &paths,
-                "key",
-                DaemonRequest::InjectKeyEvent {
-                    instance_id: inst.id.to_string(),
-                    keycode,
-                },
-            )
-            .await?;
-            println!(
+            let req = DaemonRequest::InjectKeyEvent {
+                instance_id: inst.id.to_string(),
+                keycode,
+            };
+            let msg = format!(
                 "Sent Android key '{key}' (keycode={keycode}) to '{}'.",
                 inst.name
             );
-            Ok(())
+            run_ok(paths, "key", req, &msg).await
         }
         AppAction::Clipboard { instance, text } => {
-            let inst = resolve_instance(&repo, &instance)?;
-            send_ok(
-                &paths,
+            let inst = resolve_instance(repo, &instance)?;
+            let req = DaemonRequest::SetGuestClipboard {
+                instance_id: inst.id.to_string(),
+                text,
+            };
+            run_ok(
+                paths,
                 "clipboard",
-                DaemonRequest::SetGuestClipboard {
-                    instance_id: inst.id.to_string(),
-                    text,
-                },
+                req,
+                &format!("Synced clipboard text to '{}'.", inst.name),
             )
-            .await?;
-            println!("Synced clipboard text to '{}'.", inst.name);
+            .await
+        }
+        AppAction::List { .. } | AppAction::Install { .. } | AppAction::Launch { .. } => {
+            unreachable!("handled in handle_app")
+        }
+    }
+}
+
+async fn run_ok(
+    paths: &CosmoDroidPaths,
+    verb: &str,
+    request: DaemonRequest,
+    done_message: &str,
+) -> Result<()> {
+    let mut client = DaemonClient::connect(&paths.daemon_socket(), "cosmodroid-cli")
+        .await
+        .context("is `cosmodroid-daemon` running?")?;
+    match client.call(request).await? {
+        DaemonResponse::Ok => {
+            println!("{done_message}");
             Ok(())
         }
+        DaemonResponse::Error { code, message } => bail!("{verb} failed ({code}): {message}"),
+        other => bail!("unexpected daemon reply: {other:?}"),
     }
 }
 
@@ -139,17 +181,6 @@ async fn list_apps(
             Ok(())
         }
         DaemonResponse::Error { code, message } => bail!("list apps failed ({code}): {message}"),
-        other => bail!("unexpected daemon reply: {other:?}"),
-    }
-}
-
-async fn send_ok(paths: &CosmoDroidPaths, verb: &str, request: DaemonRequest) -> Result<()> {
-    let mut client = DaemonClient::connect(&paths.daemon_socket(), "cosmodroid-cli")
-        .await
-        .context("is `cosmodroid-daemon` running?")?;
-    match client.call(request).await? {
-        DaemonResponse::Ok => Ok(()),
-        DaemonResponse::Error { code, message } => bail!("{verb} failed ({code}): {message}"),
         other => bail!("unexpected daemon reply: {other:?}"),
     }
 }

@@ -191,7 +191,7 @@ impl Orchestrator {
         }
     }
 
-    async fn connect_guest(
+    pub(crate) async fn connect_guest(
         &self,
         instance_id: &str,
     ) -> Result<(GuestClient, Uuid), (String, String)> {

@@ -22,7 +22,9 @@ use cosmodroid_proto::{
     DAEMON_PROTOCOL_VERSION, DaemonEnvelope, DaemonEvent, DaemonPayload, DaemonRequest,
     DaemonResponse, GuestRequest, InstanceSummary, ProtoError, read_typed_frame, write_typed_frame,
 };
-use cosmodroid_store::StoreAggregator;
+use cosmodroid_store::{
+    CompatibilityDatabase, GooglePlayConfig, IconCache, PlayAuthStore, StoreAggregator,
+};
 use thiserror::Error;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -55,6 +57,8 @@ pub struct Orchestrator {
     hypervisor: Arc<dyn HypervisorBackend>,
     images: HttpImageManager,
     store: StoreAggregator,
+    icons: IconCache,
+    auth_store: PlayAuthStore,
     applications_dir: Option<PathBuf>,
     host_report: HostReport,
     started_at: Instant,
@@ -63,12 +67,27 @@ pub struct Orchestrator {
 
 impl Orchestrator {
     /// Builds a production [`Orchestrator`] using [`QemuBackend`], [`HttpImageManager`],
-    /// [`StoreAggregator`], and live host hardware diagnostics.
+    /// [`StoreAggregator`], [`IconCache`], [`PlayAuthStore`], and live host hardware diagnostics.
     pub fn new(paths: CosmoDroidPaths) -> Result<Self, DaemonError> {
         paths.ensure_all()?;
         let repo = ConfigRepository::new(paths.clone());
+        let global = repo.load_global_config().unwrap_or_default();
         let images = HttpImageManager::new(paths.clone())?;
-        let store = StoreAggregator::with_default_providers(Some(paths.store_cache_dir()))?;
+        let auth_store = PlayAuthStore::in_config_dir(&paths.config_dir);
+        let saved_session = auth_store.load().ok().flatten();
+        let compat = CompatibilityDatabase::load_from_config_dir(&paths.config_dir);
+        let play_cfg = GooglePlayConfig {
+            locale: global.store_locale,
+            country: global.store_country,
+            dispenser_url: global.play_dispenser_url,
+            ..GooglePlayConfig::default()
+        };
+        let store = StoreAggregator::with_play_config(
+            play_cfg,
+            saved_session,
+            compat,
+            Some(paths.store_cache_dir()),
+        )?;
         let host_report = run_diagnostics();
         Ok(Self::with_components(
             paths,
@@ -92,12 +111,17 @@ impl Orchestrator {
         let (events, _) = broadcast::channel(128);
         let store = StoreAggregator::new(Vec::new(), Some(paths.store_cache_dir()))
             .expect("empty store aggregator initializes cleanly");
+        let icons = IconCache::in_store_cache(&paths.store_cache_dir())
+            .expect("icon cache HTTP client initializes cleanly");
+        let auth_store = PlayAuthStore::in_config_dir(&paths.config_dir);
         Self {
             paths,
             repo,
             hypervisor,
             images,
             store,
+            icons,
+            auth_store,
             applications_dir: store_ops::default_applications_dir(),
             host_report,
             started_at: Instant::now(),
@@ -157,6 +181,12 @@ impl Orchestrator {
                 self.handle_download_image(&image_id).await
             }
             DaemonRequest::SubscribeEvents => DaemonResponse::Ok,
+            other => self.handle_guest_or_store_request(other).await,
+        }
+    }
+
+    async fn handle_guest_or_store_request(&self, request: DaemonRequest) -> DaemonResponse {
+        match request {
             DaemonRequest::ListGuestApps {
                 instance_id,
                 include_system,
@@ -178,6 +208,10 @@ impl Orchestrator {
                 )
                 .await
             }
+            DaemonRequest::UninstallApp {
+                instance_id,
+                package_name,
+            } => self.handle_uninstall_app(&instance_id, package_name).await,
             DaemonRequest::LaunchApp {
                 instance_id,
                 package_name,
@@ -207,6 +241,13 @@ impl Orchestrator {
             DaemonRequest::SearchStore { query, limit } => {
                 self.handle_search_store(&query, limit).await
             }
+            DaemonRequest::GetStoreDetails {
+                package_name,
+                source,
+            } => self.handle_get_store_details(&package_name, &source).await,
+            DaemonRequest::CheckAppUpdates { instance_id } => {
+                self.handle_check_app_updates(&instance_id).await
+            }
             DaemonRequest::InstallApp {
                 instance_id,
                 package_name,
@@ -215,6 +256,23 @@ impl Orchestrator {
                 self.handle_install_store_app(&instance_id, package_name, &source)
                     .await
             }
+            DaemonRequest::GetPlayAuthStatus => self.handle_get_play_auth_status().await,
+            DaemonRequest::AuthenticatePlayAnonymous { dispenser_url } => {
+                self.handle_authenticate_play_anonymous(dispenser_url).await
+            }
+            DaemonRequest::SetPlaySession {
+                email,
+                auth_token,
+                gsf_id,
+            } => {
+                self.handle_set_play_session(email, auth_token, gsf_id)
+                    .await
+            }
+            DaemonRequest::ClearPlaySession => self.handle_clear_play_session().await,
+            _ => DaemonResponse::Error {
+                code: "unexpected_request".into(),
+                message: "unhandled daemon request".into(),
+            },
         }
     }
 
@@ -1009,9 +1067,12 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let pkg_json = format!(
+            r#"{{"packageName":"org.videolan.vlc","title":"VLC","summary":"Open-source media player","iconUrl":"http://{addr}/icon.png","suggestedVersionCode":305,"packages":[{{"versionName":"3.5","versionCode":305,"size":12}}]}}"#
+        );
 
         tokio::spawn(async move {
-            for _ in 0..8 {
+            for _ in 0..16 {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
@@ -1020,28 +1081,26 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or_default();
 
-                let (status, ct, body): (&str, &str, &[u8]) = if first_line
+                let (status, ct, body): (&str, &str, Vec<u8>) = if first_line
                     .contains("/api/search_apps")
                 {
                     (
-                            "200 OK",
-                            "application/json",
-                            br#"{"apps":[{"name":"VLC","summary":"Open-source media player","icon":null,"url":"https://f-droid.org/en/packages/org.videolan.vlc/"}]}"#,
-                        )
+                        "200 OK",
+                        "application/json",
+                        br#"{"apps":[{"name":"VLC","summary":"Open-source media player","icon":null,"url":"https://f-droid.org/en/packages/org.videolan.vlc/"}]}"#.to_vec(),
+                    )
                 } else if first_line.contains("/api/v1/packages/org.videolan.vlc") {
-                    (
-                            "200 OK",
-                            "application/json",
-                            br#"{"packageName":"org.videolan.vlc","title":"VLC","summary":"Open-source media player","suggestedVersionCode":305,"packages":[{"versionName":"3.5","versionCode":305,"size":12}]}"#,
-                        )
+                    ("200 OK", "application/json", pkg_json.as_bytes().to_vec())
                 } else if first_line.contains("/repo/org.videolan.vlc_305.apk") {
                     (
                         "200 OK",
                         "application/vnd.android.package-archive",
-                        b"fake-vlc-apk",
+                        b"fake-vlc-apk".to_vec(),
                     )
+                } else if first_line.contains("/icon.png") {
+                    ("200 OK", "image/png", b"\x89PNG\r\n\x1a\nvlc-icon".to_vec())
                 } else {
-                    ("404 Not Found", "text/plain", b"not found")
+                    ("404 Not Found", "text/plain", b"not found".to_vec())
                 };
 
                 let head = format!(
@@ -1049,15 +1108,21 @@ mod tests {
                     body.len()
                 );
                 let _ = socket.write_all(head.as_bytes()).await;
-                let _ = socket.write_all(body).await;
+                let _ = socket.write_all(&body).await;
             }
         });
 
         format!("http://{addr}")
     }
 
-    #[tokio::test]
-    async fn daemon_searches_store_installs_app_and_creates_cosmic_shortcut() {
+    async fn setup_store_test_orchestrator() -> (
+        PathBuf,
+        PathBuf,
+        InstanceConfig,
+        Orchestrator,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<Result<(), std::io::Error>>,
+    ) {
         let short_tag = &Uuid::new_v4().to_string()[..8];
         let root = std::env::temp_dir().join(format!("cd-st-{short_tag}"));
         let paths = CosmoDroidPaths::under_root(&root);
@@ -1099,18 +1164,26 @@ mod tests {
             .unwrap(),
         );
         let store = StoreAggregator::new(vec![fdroid], Some(paths.store_cache_dir())).unwrap();
-
         let orch = Orchestrator::with_components(
             paths.clone(),
             repo,
             Arc::new(FakeHypervisor::new()),
-            HttpImageManager::with_catalog_url(paths.clone(), "http://127.0.0.1:9/catalog.json")
-                .unwrap(),
+            HttpImageManager::with_catalog_url(paths, "http://127.0.0.1:9/catalog.json").unwrap(),
             test_host_report(),
         )
         .with_store(store)
         .with_applications_dir(Some(apps_dir.clone()));
 
+        (root, apps_dir, inst, orch, guest_stop_tx, guest_task)
+    }
+
+    #[tokio::test]
+    async fn daemon_store_details_icons_updates_uninstall_and_play_auth() {
+        let (root, apps_dir, inst, orch, guest_stop_tx, guest_task) =
+            setup_store_test_orchestrator().await;
+        let id_str = inst.id.to_string();
+
+        // 1. Search + rich details (downloads & caches PNG icon + compatibility note)
         let DaemonResponse::StoreResults { items } = orch
             .handle_request(DaemonRequest::SearchStore {
                 query: "vlc".into(),
@@ -1120,41 +1193,86 @@ mod tests {
         else {
             panic!("expected StoreResults");
         };
-        assert_eq!(items.len(), 1);
         assert_eq!(items[0].package_name, "org.videolan.vlc");
-        assert_eq!(items[0].source, "f_droid");
-        assert_eq!(items[0].compatibility, "verified");
 
-        let install_res = orch
-            .handle_request(DaemonRequest::InstallApp {
-                instance_id: inst.id.to_string(),
+        let DaemonResponse::StoreDetails { details } = orch
+            .handle_request(DaemonRequest::GetStoreDetails {
                 package_name: "org.videolan.vlc".into(),
                 source: "auto".into(),
             })
-            .await;
-        assert_eq!(install_res, DaemonResponse::Ok);
-
-        // Verify the COSMIC .desktop launcher was generated automatically
-        let desktop_file = apps_dir.join(cosmodroid_core::shortcut_filename("org.videolan.vlc"));
+            .await
+        else {
+            panic!("expected StoreDetails");
+        };
         assert!(
-            desktop_file.is_file(),
-            "expected .desktop shortcut to exist"
+            details
+                .cached_icon_path
+                .as_deref()
+                .is_some_and(|p| p.contains("org.videolan.vlc.png"))
         );
+        assert!(details.compatibility_note.is_some());
+
+        // 2. One-click install creates .desktop shortcut pointing to the cached PNG icon
+        assert_eq!(
+            orch.handle_request(DaemonRequest::InstallApp {
+                instance_id: id_str.clone(),
+                package_name: "org.videolan.vlc".into(),
+                source: "auto".into(),
+            })
+            .await,
+            DaemonResponse::Ok
+        );
+        let desktop_file = apps_dir.join(cosmodroid_core::shortcut_filename("org.videolan.vlc"));
         let desktop_body = std::fs::read_to_string(&desktop_file).unwrap();
         assert!(desktop_body.contains("Name=VLC"));
-        assert!(desktop_body.contains("org.videolan.vlc"));
+        assert!(desktop_body.contains("org.videolan.vlc.png"));
 
-        // Confirm the guest agent actually registered org.videolan.vlc as installed
-        let DaemonResponse::GuestApps { apps } = orch
-            .handle_request(DaemonRequest::ListGuestApps {
-                instance_id: inst.id.to_string(),
-                include_system: false,
+        // 3. CheckAppUpdates detects v1 -> v305 upgrade
+        let DaemonResponse::AppUpdates { updates } = orch
+            .handle_request(DaemonRequest::CheckAppUpdates {
+                instance_id: id_str.clone(),
             })
             .await
         else {
-            panic!("expected GuestApps");
+            panic!("expected AppUpdates");
         };
-        assert!(apps.iter().any(|a| a.package_name == "org.videolan.vlc"));
+        assert!(
+            updates.iter().any(|u| {
+                u.package_name == "org.videolan.vlc" && u.available_version_code == 305
+            })
+        );
+
+        // 4. UninstallApp removes guest app AND deletes the .desktop shortcut
+        assert_eq!(
+            orch.handle_request(DaemonRequest::UninstallApp {
+                instance_id: id_str.clone(),
+                package_name: "org.videolan.vlc".into(),
+            })
+            .await,
+            DaemonResponse::Ok
+        );
+        assert!(!desktop_file.exists());
+
+        // 5. Play session set/status/clear lifecycle
+        let auth_set = orch
+            .handle_request(DaemonRequest::SetPlaySession {
+                email: "user@example.invalid".into(),
+                auth_token: "tok-123".into(),
+                gsf_id: "3999".into(),
+            })
+            .await;
+        assert!(matches!(
+            auth_set,
+            DaemonResponse::PlayAuthStatus {
+                authenticated: true,
+                is_anonymous: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            orch.handle_request(DaemonRequest::ClearPlaySession).await,
+            DaemonResponse::Ok
+        );
 
         let _ = guest_stop_tx.send(true);
         guest_task.await.unwrap().unwrap();

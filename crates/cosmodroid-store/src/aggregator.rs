@@ -1,8 +1,5 @@
-//! Multi-source store aggregator, metadata cache, and verified asset downloader.
-//!
-//! Coordinates concurrent search across [`GooglePlayProvider`] and [`FDroidProvider`],
-//! deduplicates listings by Android package ID, resolves downloads with automatic fallback,
-//! and streams verified `.apk` / `.obb` assets into a local staging directory.
+//! Multi-source store aggregator, metadata cache, compatibility enrichment, update checker,
+//! and verified asset downloader.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,13 +8,15 @@ use std::sync::Arc;
 use cosmodroid_core::AndroidAbi;
 use futures_util::{StreamExt, future::join_all};
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
+use crate::compat::{CompatibilityDatabase, CompatibilityEntry};
 use crate::fdroid::FDroidProvider;
-use crate::google_play::GooglePlayProvider;
+use crate::google_play::{GooglePlayConfig, GooglePlayProvider, PlayAuthSession};
 use crate::{AppStoreProvider, DownloadAsset, StoreAppDetails, StoreError, StoreSource};
 
 /// Progress update emitted while streaming a package asset from an upstream store.
@@ -30,10 +29,23 @@ pub struct AssetDownloadProgress {
     pub total_bytes: u64,
 }
 
+/// Detected available upgrade for an already installed Android package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailableAppUpdate {
+    pub package_name: String,
+    pub title: String,
+    pub installed_version_code: i64,
+    pub available_version_code: i64,
+    pub available_version_name: String,
+    pub source: StoreSource,
+}
+
 /// Multi-source store engine merging Google Play and F-Droid providers.
 #[derive(Clone)]
 pub struct StoreAggregator {
     providers: Vec<Arc<dyn AppStoreProvider>>,
+    google_play: Option<Arc<GooglePlayProvider>>,
+    compat: CompatibilityDatabase,
     http: Client,
     cache_dir: Option<PathBuf>,
 }
@@ -51,9 +63,31 @@ impl std::fmt::Debug for StoreAggregator {
 impl StoreAggregator {
     /// Creates an aggregator with default [`GooglePlayProvider`] and [`FDroidProvider`].
     pub fn with_default_providers(cache_dir: Option<PathBuf>) -> Result<Self, StoreError> {
-        let play = Arc::new(GooglePlayProvider::new()?);
+        Self::with_play_config(
+            GooglePlayConfig::default(),
+            None,
+            CompatibilityDatabase::built_in(),
+            cache_dir,
+        )
+    }
+
+    /// Creates an aggregator with custom [`GooglePlayConfig`], optional persisted
+    /// [`PlayAuthSession`], and a [`CompatibilityDatabase`].
+    pub fn with_play_config(
+        play_config: GooglePlayConfig,
+        session: Option<PlayAuthSession>,
+        compat: CompatibilityDatabase,
+        cache_dir: Option<PathBuf>,
+    ) -> Result<Self, StoreError> {
+        let play = Arc::new(GooglePlayProvider::with_config(play_config, session)?);
         let fdroid = Arc::new(FDroidProvider::new()?);
-        Self::new(vec![play, fdroid], cache_dir)
+        let mut agg = Self::new(
+            vec![Arc::clone(&play) as Arc<dyn AppStoreProvider>, fdroid],
+            cache_dir,
+        )?;
+        agg.google_play = Some(play);
+        agg.compat = compat;
+        Ok(agg)
     }
 
     /// Creates an aggregator from an explicit provider list (useful for custom mirrors or tests).
@@ -67,15 +101,38 @@ impl StoreAggregator {
             .map_err(|err| StoreError::Transport(err.to_string()))?;
         Ok(Self {
             providers,
+            google_play: None,
+            compat: CompatibilityDatabase::built_in(),
             http,
             cache_dir,
         })
     }
 
+    /// Attaches a custom [`CompatibilityDatabase`] (e.g. loaded from `compatibility.json`).
+    #[must_use]
+    pub fn with_compatibility_db(mut self, compat: CompatibilityDatabase) -> Self {
+        self.compat = compat;
+        self
+    }
+
+    /// Attaches a direct [`GooglePlayProvider`] handle for runtime auth management.
+    #[must_use]
+    pub fn with_google_play_handle(mut self, provider: Arc<GooglePlayProvider>) -> Self {
+        self.google_play = Some(provider);
+        self
+    }
+
+    /// Returns the attached [`GooglePlayProvider`] handle if configured.
+    pub fn google_play(&self) -> Option<&Arc<GooglePlayProvider>> {
+        self.google_play.as_ref()
+    }
+
+    /// Looks up detailed compatibility metadata (badge, note, recommended GPU) for a package.
+    pub fn compatibility_for(&self, package_name: &str) -> CompatibilityEntry {
+        self.compat.lookup(package_name)
+    }
+
     /// Searches all configured providers concurrently, merging and deduplicating results.
-    ///
-    /// Partial provider failures are logged and tolerated as long as at least one provider
-    /// succeeds (or returns an empty list cleanly).
     pub async fn search(
         &self,
         query: &str,
@@ -103,7 +160,8 @@ impl StoreAggregator {
             match outcome {
                 Ok(items) => {
                     any_success = true;
-                    for item in items {
+                    for mut item in items {
+                        item.compatibility = self.compat.lookup(&item.package_name).badge;
                         merge_listing(&mut merged, item);
                     }
                 }
@@ -146,11 +204,43 @@ impl StoreAggregator {
         let mut last_err = None;
         for provider in self.ordered_providers(preferred_source) {
             match provider.details(package_name).await {
-                Ok(detail) => return Ok(detail),
+                Ok(mut detail) => {
+                    detail.compatibility = self.compat.lookup(&detail.package_name).badge;
+                    return Ok(detail);
+                }
                 Err(err) => last_err = Some(err),
             }
         }
         Err(last_err.unwrap_or_else(|| StoreError::NotFound(package_name.to_string())))
+    }
+
+    /// Checks installed `(package_name, version_code)` pairs against upstream stores and
+    /// returns every package where a newer `version_code` is available.
+    pub async fn check_updates(&self, installed: &[(String, i64)]) -> Vec<AvailableAppUpdate> {
+        let futures = installed.iter().map(|(pkg, installed_vc)| {
+            let pkg = pkg.clone();
+            let installed_vc = *installed_vc;
+            async move {
+                let detail = self.details(&pkg, None).await.ok()?;
+                if detail.version_code > installed_vc {
+                    Some(AvailableAppUpdate {
+                        package_name: pkg,
+                        title: detail.title,
+                        installed_version_code: installed_vc,
+                        available_version_code: detail.version_code,
+                        available_version_name: detail.version_name,
+                        source: detail.source,
+                    })
+                } else {
+                    None
+                }
+            }
+        });
+
+        let mut updates: Vec<AvailableAppUpdate> =
+            join_all(futures).await.into_iter().flatten().collect();
+        updates.sort_by(|a, b| a.package_name.cmp(&b.package_name));
+        updates
     }
 
     /// Resolves downloadable `.apk` / `.obb` assets for `package_name`, trying the requested
@@ -330,8 +420,6 @@ fn merge_listing(map: &mut BTreeMap<String, StoreAppDetails>, incoming: StoreApp
             map.insert(incoming.package_name.clone(), incoming);
         }
         Some(existing) => {
-            // Keep F-Droid as preferred open-source download source if available, while merging
-            // richer ratings/icons/summaries from Google Play.
             if existing.rating.is_none() && incoming.rating.is_some() {
                 existing.rating = incoming.rating;
             }
@@ -378,7 +466,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         tokio::spawn(async move {
-            for _ in 0..8 {
+            for _ in 0..10 {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
@@ -392,7 +480,7 @@ mod tests {
                     write_reply(&mut socket, "200 OK", "application/json", body.as_bytes()).await;
                 } else if first_line.contains("/api/v1/packages/org.videolan.vlc") {
                     let body = format!(
-                        r#"{{"packageName":"org.videolan.vlc","suggestedVersionCode":100,"packages":[{{"versionName":"3.5","versionCode":100,"size":{},"hash":"{sha256_hex}"}}]}}"#,
+                        r#"{{"packageName":"org.videolan.vlc","title":"VLC","suggestedVersionCode":100,"packages":[{{"versionName":"3.5","versionCode":100,"size":{},"hash":"{sha256_hex}"}}]}}"#,
                         apk_bytes.len()
                     );
                     write_reply(&mut socket, "200 OK", "application/json", body.as_bytes()).await;
@@ -428,12 +516,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aggregates_sources_falls_back_to_fdroid_and_verifies_sha256() {
+    async fn aggregates_sources_checks_updates_and_verifies_sha256() {
         let payload = b"synthetic-apk-binary-content".to_vec();
         let digest = hex::encode(Sha256::digest(&payload));
         let base = spawn_mock_repo_server(payload.clone(), digest).await;
 
-        // Play provider has no auth/dispenser, so download resolution should cleanly fall back to F-Droid.
         let play = Arc::new(
             GooglePlayProvider::with_config(
                 GooglePlayConfig {
@@ -462,6 +549,10 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].package_name, "org.videolan.vlc");
         assert_eq!(results[0].source, StoreSource::FDroid);
+
+        let updates = agg.check_updates(&[("org.videolan.vlc".into(), 90)]).await;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].available_version_code, 100);
 
         let (source, assets) = agg
             .resolve_download("org.videolan.vlc", None, AndroidAbi::X86_64)

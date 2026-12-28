@@ -237,6 +237,13 @@ pub enum AppAction {
         #[arg(help = "Android package ID")]
         package_name: String,
     },
+    #[command(about = "Uninstall an Android app and remove its COSMIC .desktop shortcut")]
+    Uninstall {
+        #[arg(help = "Instance UUID or exact instance name")]
+        instance: String,
+        #[arg(help = "Android package ID")]
+        package_name: String,
+    },
     #[command(
         about = "Inject an Android navigation or volume keyevent (back, home, recents, vol-up, vol-down)"
     )]
@@ -273,6 +280,17 @@ pub enum StoreAction {
         )]
         direct: bool,
     },
+    #[command(about = "Show rich metadata, compatibility note, and ABIs for a package")]
+    Details {
+        #[arg(help = "Android package ID (e.g. org.videolan.vlc)")]
+        package_name: String,
+        #[arg(
+            long,
+            default_value = "auto",
+            help = "Preferred store source (auto, google_play, f_droid)"
+        )]
+        source: String,
+    },
     #[command(
         about = "Download, verify, and one-click install an app into an Android instance via daemon"
     )]
@@ -288,6 +306,16 @@ pub enum StoreAction {
         )]
         source: String,
     },
+    #[command(about = "Check installed user apps in an instance for upstream store updates")]
+    Updates {
+        #[arg(help = "Instance UUID or exact instance name")]
+        instance: String,
+    },
+    #[command(about = "Manage Google Play anonymous dispenser or personal FDFE sessions")]
+    Auth {
+        #[command(subcommand)]
+        action: StoreAuthAction,
+    },
     #[command(about = "Unpack a local .xapk, .apkm, or .apks Split-APK/OBB bundle")]
     Unpack {
         #[arg(help = "Path to local .xapk, .apkm, or .apks archive")]
@@ -295,6 +323,33 @@ pub enum StoreAction {
         #[arg(long, help = "Output directory for extracted APK splits and OBB files")]
         out: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StoreAuthAction {
+    #[command(about = "Show current Google Play session and token dispenser status")]
+    Status,
+    #[command(
+        about = "Acquire an anonymous Play session from an Aurora-compatible token dispenser"
+    )]
+    Anonymous {
+        #[arg(
+            long,
+            help = "Token dispenser endpoint URL (saved in config.ron if provided)"
+        )]
+        dispenser_url: Option<String>,
+    },
+    #[command(about = "Save a personal Google Play FDFE session (stored with 0600 permissions)")]
+    Login {
+        #[arg(long, help = "Google account email")]
+        email: String,
+        #[arg(long, help = "FDFE OAuth/AAS authentication token")]
+        token: String,
+        #[arg(long, help = "Google Services Framework (GSF) device ID")]
+        gsf_id: String,
+    },
+    #[command(about = "Sign out and delete the stored Google Play session file")]
+    Logout,
 }
 
 #[tokio::main]

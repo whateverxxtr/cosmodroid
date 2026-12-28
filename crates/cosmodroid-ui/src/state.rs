@@ -1,8 +1,11 @@
 //! Pure, unit-testable UI state structures shared across all `libcosmic` views.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use cosmodroid_core::{DeviceProfile, GlobalConfig, ImageManifest, InstanceConfig, Orientation};
 use cosmodroid_doctor::HostReport;
-use cosmodroid_proto::{InstanceSummary, StoreSearchSummary};
+use cosmodroid_proto::{AppUpdateInfo, InstanceSummary, StoreDetailsInfo, StoreSearchSummary};
 use cosmodroid_store::{CompatibilityBadge, StoreAppDetails, StoreSource};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -13,13 +16,9 @@ use crate::display_bridge::TransportMode;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppSection {
-    /// Installed Android apps across instances with one-click launch & first-launch image wizard.
     Library,
-    /// Native Play Store / F-Droid discovery & one-click installer (UI wired for Phase 4).
     Store,
-    /// Multi-Instance VM manager and embedded Android viewport with BlueStacks-style toolbar.
     Instances,
-    /// Live `cosmodroid-doctor` hardware diagnostics, GPU backend, and COSMIC theme settings.
     Settings,
 }
 
@@ -55,6 +54,41 @@ pub enum ContextPage {
     About,
     QuickControls,
     CreateInstance,
+    AppDetails,
+}
+
+/// Store upstream source filter tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StoreSourceFilter {
+    #[default]
+    All,
+    GooglePlay,
+    FDroid,
+}
+
+/// Store compatibility filter toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompatFilter {
+    #[default]
+    All,
+    PlayableOnly,
+}
+
+/// Live app download / `PackageInstaller` progress streamed from `cosmodroid-daemon`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallProgressUi {
+    pub package_name: String,
+    pub percent: u8,
+    pub stage: String,
+}
+
+/// Google Play session status shown in Settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlayAuthUiState {
+    pub authenticated: bool,
+    pub email: Option<String>,
+    pub is_anonymous: bool,
+    pub dispenser_url: Option<String>,
 }
 
 /// Connection health of the local `cosmodroid-daemon` Unix socket.
@@ -147,8 +181,19 @@ pub struct UiState {
     pub store_query: String,
     pub store_searching: bool,
     pub store_installing_pkg: Option<String>,
+    pub install_progress: Option<InstallProgressUi>,
+    pub store_source_filter: StoreSourceFilter,
+    pub store_compat_filter: CompatFilter,
     pub store_live_results: Option<Vec<StoreAppDetails>>,
     pub store_featured: Vec<StoreAppDetails>,
+    pub store_icon_paths: HashMap<String, PathBuf>,
+    pub selected_app_details: Option<StoreDetailsInfo>,
+    pub loading_app_details: bool,
+    pub local_apk_path_input: String,
+    pub available_updates: Vec<AppUpdateInfo>,
+    pub checking_updates: bool,
+    pub play_auth: PlayAuthUiState,
+    pub dispenser_url_draft: String,
     pub last_toast: Option<String>,
 }
 
@@ -167,21 +212,37 @@ impl UiState {
             .map_or("stopped", |s| s.state.as_str())
     }
 
-    /// Returns live store search results when present, otherwise filters curated showcase entries.
+    /// Returns store items filtered by live search (or local query), source filter, and
+    /// compatibility filter.
     pub fn filtered_store_apps(&self) -> Vec<&StoreAppDetails> {
-        if let Some(live) = &self.store_live_results {
-            return live.iter().collect();
-        }
         let q = self.store_query.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return self.store_featured.iter().collect();
-        }
-        self.store_featured
-            .iter()
-            .filter(|app| {
-                app.title.to_ascii_lowercase().contains(&q)
-                    || app.package_name.to_ascii_lowercase().contains(&q)
-                    || app.developer.to_ascii_lowercase().contains(&q)
+        let base: Vec<&StoreAppDetails> = if let Some(live) = &self.store_live_results {
+            live.iter().collect()
+        } else if q.is_empty() {
+            self.store_featured.iter().collect()
+        } else {
+            self.store_featured
+                .iter()
+                .filter(|app| {
+                    app.title.to_ascii_lowercase().contains(&q)
+                        || app.package_name.to_ascii_lowercase().contains(&q)
+                        || app.developer.to_ascii_lowercase().contains(&q)
+                })
+                .collect()
+        };
+
+        base.into_iter()
+            .filter(|app| match self.store_source_filter {
+                StoreSourceFilter::All => true,
+                StoreSourceFilter::GooglePlay => app.source == StoreSource::GooglePlay,
+                StoreSourceFilter::FDroid => app.source == StoreSource::FDroid,
+            })
+            .filter(|app| match self.store_compat_filter {
+                CompatFilter::All => true,
+                CompatFilter::PlayableOnly => matches!(
+                    app.compatibility,
+                    CompatibilityBadge::Verified | CompatibilityBadge::Playable
+                ),
             })
             .collect()
     }
@@ -201,7 +262,7 @@ impl UiState {
             package_name: summary.package_name,
             title: summary.title,
             developer: summary.developer,
-            summary: String::new(),
+            summary: summary.summary,
             description: String::new(),
             version_name: String::new(),
             version_code: 0,
@@ -302,8 +363,19 @@ mod tests {
             store_query: String::new(),
             store_searching: false,
             store_installing_pkg: None,
+            install_progress: None,
+            store_source_filter: StoreSourceFilter::All,
+            store_compat_filter: CompatFilter::All,
             store_live_results: None,
             store_featured: UiState::placeholder_store_catalog(),
+            store_icon_paths: HashMap::new(),
+            selected_app_details: None,
+            loading_app_details: false,
+            local_apk_path_input: String::new(),
+            available_updates: Vec::new(),
+            checking_updates: false,
+            play_auth: PlayAuthUiState::default(),
+            dispenser_url_draft: String::new(),
             last_toast: None,
         }
     }
@@ -315,12 +387,20 @@ mod tests {
     }
 
     #[test]
-    fn store_search_filters_by_title_and_package() {
+    fn store_search_and_source_compat_filters_narrow_results() {
         let mut state = sample_state();
-        state.store_query = "brawl".into();
+        state.store_source_filter = StoreSourceFilter::FDroid;
+        state.store_compat_filter = CompatFilter::PlayableOnly;
         let results = state.filtered_store_apps();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].package_name, "com.supercell.brawlstars");
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|a| a.source == StoreSource::FDroid));
+
+        state.store_source_filter = StoreSourceFilter::All;
+        state.store_compat_filter = CompatFilter::All;
+        state.store_query = "brawl".into();
+        let brawl = state.filtered_store_apps();
+        assert_eq!(brawl.len(), 1);
+        assert_eq!(brawl[0].package_name, "com.supercell.brawlstars");
     }
 
     #[test]
@@ -329,13 +409,16 @@ mod tests {
             package_name: "org.videolan.vlc".into(),
             title: "VLC".into(),
             developer: "Videolabs".into(),
+            summary: "Media player".into(),
             rating: Some(4.8),
             icon_url: None,
+            cached_icon_path: None,
             source: "f_droid".into(),
             compatibility: "verified".into(),
         };
         let detail = UiState::store_summary_to_details(summary);
         assert_eq!(detail.source, StoreSource::FDroid);
         assert_eq!(detail.compatibility, CompatibilityBadge::Verified);
+        assert_eq!(detail.summary, "Media player");
     }
 }

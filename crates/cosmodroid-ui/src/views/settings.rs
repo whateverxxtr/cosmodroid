@@ -1,4 +1,4 @@
-//! Settings & Live System Diagnostics (`cosmodroid-doctor`) view.
+//! Settings, Google Play Session & Region, and Live System Diagnostics (`cosmodroid-doctor`) view.
 
 use cosmic::Element;
 use cosmic::iced::{Alignment, Length};
@@ -11,7 +11,7 @@ use crate::views::{cosmic_card, h_spacer};
 
 pub fn view(state: &UiState) -> Element<'_, Message> {
     let sp = cosmic::theme::spacing();
-    let mut col = widget::column::with_capacity(6).spacing(sp.space_m);
+    let mut col = widget::column::with_capacity(8).spacing(sp.space_m);
 
     col = col.push(
         widget::row::with_capacity(3)
@@ -21,21 +21,37 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
             .align_y(Alignment::Center),
     );
 
-    // COSMIC theme bridge status card
+    col = col.push(cosmic_theme_card(state));
+    col = col.push(global_preferences_section(state));
+    col = col.push(play_store_auth_card(state));
+    col = col.push(doctor_report_card(state));
+
+    widget::scrollable(
+        widget::container(col)
+            .padding(sp.space_l)
+            .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .into()
+}
+
+fn cosmic_theme_card(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
     let theme_text = if state.host_report.cosmic_detected {
         "COSMIC masaüstü ortamı algılandı. Karanlık/aydınlık mod, vurgu rengi, köşe yarıçapı ve buzlu cam yüzeyleri libcosmic üzerinden anlık senkronize edilir."
     } else {
         "COSMIC oturumu dışı ortam algılandı. Uygulama bağımsız COSMIC temasını otomatik olarak kullanır."
     };
-    col = col.push(cosmic_card(
+    cosmic_card(
         widget::column::with_capacity(2)
             .push(widget::text::title4("COSMIC Tema Senkronizasyonu"))
             .push(widget::text::body(theme_text))
             .spacing(sp.space_xxs),
-    ));
+    )
+}
 
-    // Persistent GlobalConfig (.ron) settings section
-    let prefs = widget::settings::section()
+fn global_preferences_section(state: &UiState) -> Element<'_, Message> {
+    widget::settings::section()
         .title("Genel Tercihler (config.ron)")
         .add(
             widget::settings::item::builder("İlk açılışta Android imajını otomatik indir").control(
@@ -56,10 +72,58 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
                     widget::toggler(state.global_config.enable_eco_mode_when_unfocused)
                         .on_toggle(Message::SetEcoMode),
                 ),
-        );
-    col = col.push(prefs);
+        )
+        .into()
+}
 
-    // Live cosmodroid-doctor summary & checks
+fn play_store_auth_card(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
+    let status_line = if state.play_auth.authenticated {
+        let mode = if state.play_auth.is_anonymous {
+            "Anonim Dispenser"
+        } else {
+            "Kişisel Oturum"
+        };
+        format!(
+            "Durum: Bağlı ({mode}) — {} • Bölge: {}/{}",
+            state.play_auth.email.as_deref().unwrap_or("bilinmiyor"),
+            state.global_config.store_locale,
+            state.global_config.store_country
+        )
+    } else {
+        format!(
+            "Durum: Oturum Yok (F-Droid ve Play Store arama oturumsuz çalışır; Play APK indirme için oturum gerekir) • Bölge: {}/{}",
+            state.global_config.store_locale, state.global_config.store_country
+        )
+    };
+
+    let controls = widget::row::with_capacity(3)
+        .push(
+            widget::text_input(
+                "Anonim token dispenser URL (örn. https://auroraoss.com/api/auth)",
+                &state.dispenser_url_draft,
+            )
+            .on_input(Message::DispenserUrlChanged)
+            .width(Length::Fill),
+        )
+        .push(
+            widget::button::suggested("Anonim Giriş").on_press(Message::AuthenticatePlayAnonymous),
+        )
+        .push(widget::button::standard("Çıkış Yap").on_press(Message::LogoutPlay))
+        .spacing(sp.space_s)
+        .align_y(Alignment::Center);
+
+    cosmic_card(
+        widget::column::with_capacity(3)
+            .push(widget::text::title4("Google Play Oturumu & Mağaza Bölgesi"))
+            .push(widget::text::body(status_line))
+            .push(controls)
+            .spacing(sp.space_xs),
+    )
+}
+
+fn doctor_report_card(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
     let readiness_label = match state.host_report.readiness {
         ReadinessLevel::Ready => "HAZIR — Donanım hızlandırma tam destekleniyor",
         ReadinessLevel::ReadyWithWarnings => "UYARILARLA HAZIR — Aşağıdaki önerileri inceleyin",
@@ -94,13 +158,5 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
         doctor_col = doctor_col.push(line);
     }
 
-    col = col.push(cosmic_card(doctor_col));
-
-    widget::scrollable(
-        widget::container(col)
-            .padding(sp.space_l)
-            .width(Length::Fill),
-    )
-    .height(Length::Fill)
-    .into()
+    cosmic_card(doctor_col)
 }

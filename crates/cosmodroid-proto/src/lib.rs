@@ -8,8 +8,8 @@ pub mod framing;
 pub mod messages;
 
 pub use daemon::{
-    DAEMON_PROTOCOL_VERSION, DaemonEnvelope, DaemonEvent, DaemonPayload, DaemonRequest,
-    DaemonResponse, InstanceSummary, StoreSearchSummary,
+    AppUpdateInfo, DAEMON_PROTOCOL_VERSION, DaemonEnvelope, DaemonEvent, DaemonPayload,
+    DaemonRequest, DaemonResponse, InstanceSummary, StoreDetailsInfo, StoreSearchSummary,
 };
 pub use framing::{
     MAX_FRAME_SIZE, ProtoError, read_frame, read_typed_frame, write_frame, write_typed_frame,

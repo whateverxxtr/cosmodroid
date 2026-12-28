@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cosmodroid_proto::{
-    DAEMON_PROTOCOL_VERSION, DaemonEnvelope, DaemonPayload, DaemonRequest, DaemonResponse,
-    ProtoError, read_typed_frame, write_typed_frame,
+    DAEMON_PROTOCOL_VERSION, DaemonEnvelope, DaemonEvent, DaemonPayload, DaemonRequest,
+    DaemonResponse, ProtoError, read_typed_frame, write_typed_frame,
 };
 use thiserror::Error;
 use tokio::net::UnixStream;
@@ -87,6 +87,36 @@ impl DaemonClient {
                     // Ignore out-of-band events on a request/response turn
                 }
                 _ => return Err(ClientError::UnexpectedPayload),
+            }
+        }
+    }
+
+    /// Transitions this connection into live event-streaming mode (`DaemonRequest::SubscribeEvents`).
+    pub async fn subscribe_events(&mut self) -> Result<(), ClientError> {
+        match self.call(DaemonRequest::SubscribeEvents).await? {
+            DaemonResponse::Ok => Ok(()),
+            DaemonResponse::Error { code, message } => {
+                Err(ClientError::RemoteError { code, message })
+            }
+            _ => Err(ClientError::UnexpectedPayload),
+        }
+    }
+
+    /// Reads the next unsolicited [`DaemonEvent`] after calling [`Self::subscribe_events`].
+    ///
+    /// Returns `Ok(None)` when the daemon closes the stream cleanly.
+    pub async fn next_event(&mut self) -> Result<Option<DaemonEvent>, ClientError> {
+        loop {
+            match read_typed_frame::<_, DaemonEnvelope>(&mut self.stream).await {
+                Ok(env) => {
+                    if let DaemonPayload::Event(evt) = env.payload {
+                        return Ok(Some(evt));
+                    }
+                }
+                Err(ProtoError::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(ClientError::Proto(err)),
             }
         }
     }

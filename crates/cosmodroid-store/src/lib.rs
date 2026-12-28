@@ -3,10 +3,12 @@
 //! plus Split-APK ABI selection and compatibility badges.
 
 pub mod aggregator;
+pub mod auth;
 pub mod bundle;
 pub mod compat;
 pub mod fdroid;
 pub mod google_play;
+pub mod icon_cache;
 pub mod protobuf_wire;
 
 use async_trait::async_trait;
@@ -14,11 +16,15 @@ use cosmodroid_core::AndroidAbi;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use aggregator::{AssetDownloadProgress, StoreAggregator};
+pub use aggregator::{AssetDownloadProgress, AvailableAppUpdate, StoreAggregator};
+pub use auth::PlayAuthStore;
 pub use bundle::{UnpackedBundle, is_bundle_archive, unpack_package_bundle};
-pub use compat::{compatibility_badge_code, lookup_compatibility};
+pub use compat::{
+    CompatibilityDatabase, CompatibilityEntry, compatibility_badge_code, lookup_compatibility,
+};
 pub use fdroid::{FDroidConfig, FDroidProvider};
 pub use google_play::{GooglePlayConfig, GooglePlayProvider, PlayAuthSession};
+pub use icon_cache::{IconCache, MAX_ICON_BYTES};
 pub use protobuf_wire::{
     ExpansionFileEntry, ParsedDeliveryData, SplitDeliveryEntry, decode_delivery_response,
     encode_delivery_response_wrapper,

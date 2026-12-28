@@ -52,15 +52,19 @@ cargo run -p cosmodroid-cli -- instance create "Main Gaming" --profile asus-rog-
 cargo run -p cosmodroid-cli -- instance dry-run "Main Gaming" --gpu venus
 cargo run -p cosmodroid-cli -- instance start "Main Gaming"
 
-# Google Play & F-Droid'de uygulama arayın, tek tıkla kurun veya yerel .xapk/.apkm paketini açın:
+# Google Play & F-Droid'de uygulama arayın, detay/güncelleme/oturum yönetin, tek tıkla kurun veya .xapk açın:
 cargo run -p cosmodroid-cli -- store search "vlc"
+cargo run -p cosmodroid-cli -- store details org.videolan.vlc
 cargo run -p cosmodroid-cli -- store install "Main Gaming" org.videolan.vlc --source auto
+cargo run -p cosmodroid-cli -- store updates "Main Gaming"
+cargo run -p cosmodroid-cli -- store auth status
 cargo run -p cosmodroid-cli -- store unpack ./game.xapk
 
 # Çalışan örnekteki Android uygulamalarını guest-agent (virtio-vsock) üzerinden yönetin:
 cargo run -p cosmodroid-cli -- app list "Main Gaming"
 cargo run -p cosmodroid-cli -- app install "Main Gaming" com.example.game base.apk split_x86_64.apk
 cargo run -p cosmodroid-cli -- app launch "Main Gaming" com.example.game
+cargo run -p cosmodroid-cli -- app uninstall "Main Gaming" com.example.game
 cargo run -p cosmodroid-cli -- app key "Main Gaming" back
 cargo run -p cosmodroid-cli -- app clipboard "Main Gaming" "Selam COSMIC!"
 

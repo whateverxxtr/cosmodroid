@@ -4,6 +4,7 @@
 pub mod app;
 pub mod display_bridge;
 pub mod state;
+mod store_tasks;
 pub mod views;
 
 pub use app::CosmoDroidApp;

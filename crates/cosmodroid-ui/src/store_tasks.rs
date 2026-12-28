@@ -1,0 +1,522 @@
+//! Async store tasks, live daemon event subscription, and the `ContextPage::AppDetails`
+//! drawer for [`CosmoDroidApp`].
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use cosmic::iced::{Alignment, Length, Subscription};
+use cosmic::prelude::*;
+use cosmic::widget;
+use cosmodroid_daemon::DaemonClient;
+use cosmodroid_proto::{DaemonRequest, DaemonResponse, StoreDetailsInfo, StoreSearchSummary};
+use cosmodroid_store::{
+    CompatibilityDatabase, StoreAggregator, StoreSource, compatibility_badge_code,
+};
+use futures_util::SinkExt;
+
+use crate::app::{CosmoDroidApp, Message};
+use crate::state::{ContextPage, PlayAuthUiState};
+
+impl CosmoDroidApp {
+    /// Background `Subscription` maintaining a persistent `SubscribeEvents` stream against
+    /// `cosmodroid-daemon` (reconnecting automatically if the daemon starts/restarts).
+    pub(crate) fn daemon_events_subscription(&self) -> Subscription<Message> {
+        let socket = self.paths.daemon_socket();
+        Subscription::run_with(socket, daemon_event_stream)
+    }
+
+    pub(crate) fn app_details_drawer(&self) -> Element<'_, Message> {
+        let sp = cosmic::theme::spacing();
+        if self.state.loading_app_details {
+            return widget::text::body("Uygulama detayları yükleniyor...").into();
+        }
+        let Some(details) = &self.state.selected_app_details else {
+            return widget::text::body("Detaylarını görmek için mağazadan bir uygulama seçin.")
+                .into();
+        };
+
+        let mut col = widget::column::with_capacity(14).spacing(sp.space_s);
+        if let Some(icon_str) = &details.cached_icon_path {
+            let p = Path::new(icon_str);
+            if p.is_file() {
+                col = col.push(
+                    widget::image(widget::image::Handle::from_path(p))
+                        .width(Length::Fixed(64.0))
+                        .height(Length::Fixed(64.0)),
+                );
+            }
+        }
+
+        let size_text = details
+            .download_size_bytes
+            .map_or_else(|| "Bilinmiyor".into(), format_bytes);
+        let abis = if details.available_abis.is_empty() {
+            "x86_64, arm64-v8a".into()
+        } else {
+            details.available_abis.join(", ")
+        };
+
+        col = col
+            .push(widget::text::title3(&details.title))
+            .push(widget::text::caption(format!(
+                "{} • {}",
+                details.developer, details.package_name
+            )))
+            .push(widget::text::body(format!(
+                "Sürüm: {} (kod {}) • Boyut: {size_text}",
+                if details.version_name.is_empty() {
+                    "-"
+                } else {
+                    &details.version_name
+                },
+                details.version_code
+            )))
+            .push(widget::text::caption(format!(
+                "Kaynak: {} • ABI: {abis} • Uyumluluk: {}",
+                details.source, details.compatibility
+            )));
+
+        if let Some(note) = &details.compatibility_note {
+            col = col.push(widget::text::body(format!("Uyumluluk Notu: {note}")));
+        }
+        if let Some(gpu) = &details.recommended_gpu {
+            col = col.push(widget::text::caption(format!(
+                "Önerilen GPU Arka Ucu: {gpu}"
+            )));
+        }
+        if !details.description.is_empty() {
+            let excerpt: String = details.description.chars().take(500).collect();
+            col = col.push(widget::text::body(excerpt));
+        }
+
+        col = col.push(self.target_instance_selector());
+
+        let action_row = widget::row::with_capacity(2)
+            .push(
+                widget::button::suggested("Tek Tıkla Kur").on_press(Message::RequestInstallApp {
+                    package_name: details.package_name.clone(),
+                    source: details.source.clone(),
+                }),
+            )
+            .push(
+                widget::button::destructive("Kaldır")
+                    .on_press(Message::RequestUninstallApp(details.package_name.clone())),
+            )
+            .spacing(sp.space_s)
+            .align_y(Alignment::Center);
+
+        col = col.push(action_row);
+        col.into()
+    }
+
+    fn target_instance_selector(&self) -> Element<'_, Message> {
+        let sp = cosmic::theme::spacing();
+        let mut col = widget::column::with_capacity(self.state.instances.len() + 1)
+            .push(widget::text::caption("Hedef Android Örneği"))
+            .spacing(sp.space_xxs);
+
+        if self.state.instances.is_empty() {
+            return col
+                .push(widget::text::caption(
+                    "Henüz örnek yok — üst menüden yeni bir örnek oluşturun.",
+                ))
+                .into();
+        }
+
+        for inst in &self.state.instances {
+            let selected = self.state.viewport.active_instance_id == Some(inst.id);
+            let label = format!("{} (CID {})", inst.name, inst.vsock_cid);
+            let btn = if selected {
+                widget::button::suggested(label)
+            } else {
+                widget::button::standard(label)
+            }
+            .on_press(Message::SelectTargetInstance(inst.id));
+            col = col.push(btn);
+        }
+        col.into()
+    }
+
+    pub(crate) fn spawn_store_search(&mut self) -> Task<cosmic::Action<Message>> {
+        let query = self.state.store_query.trim().to_string();
+        if query.is_empty() {
+            self.state.store_live_results = None;
+            return Task::none();
+        }
+        self.state.store_searching = true;
+        let socket = self.paths.daemon_socket();
+        let cache_dir = self.paths.store_cache_dir();
+        let config_dir = self.paths.config_dir.clone();
+
+        Task::perform(
+            async move {
+                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui").await {
+                    match client
+                        .call(DaemonRequest::SearchStore {
+                            query: query.clone(),
+                            limit: 20,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::StoreResults { items } => return Ok(items),
+                        DaemonResponse::Error { message, .. } => return Err(message),
+                        other => return Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
+                    }
+                }
+
+                let compat = CompatibilityDatabase::load_from_config_dir(&config_dir);
+                let agg = StoreAggregator::with_default_providers(Some(cache_dir))
+                    .map_err(|e| e.to_string())?
+                    .with_compatibility_db(compat);
+                let found = agg.search(&query, 20).await.map_err(|e| e.to_string())?;
+                Ok(found
+                    .into_iter()
+                    .map(|d| StoreSearchSummary {
+                        package_name: d.package_name,
+                        title: d.title,
+                        developer: d.developer,
+                        summary: d.summary,
+                        rating: d.rating,
+                        icon_url: d.icon_url,
+                        cached_icon_path: None,
+                        source: d.source.as_code().to_string(),
+                        compatibility: compatibility_badge_code(d.compatibility).to_string(),
+                    })
+                    .collect())
+            },
+            |res| cosmic::action::app(Message::StoreSearchFinished(res)),
+        )
+    }
+
+    pub(crate) fn spawn_store_details(
+        &mut self,
+        package_name: String,
+        source: String,
+    ) -> Task<cosmic::Action<Message>> {
+        self.context_page = ContextPage::AppDetails;
+        self.set_show_context(true);
+        self.state.loading_app_details = true;
+        let socket = self.paths.daemon_socket();
+        let cache_dir = self.paths.store_cache_dir();
+        let config_dir = self.paths.config_dir.clone();
+
+        Task::perform(
+            async move {
+                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui").await {
+                    match client
+                        .call(DaemonRequest::GetStoreDetails {
+                            package_name: package_name.clone(),
+                            source: source.clone(),
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::StoreDetails { details } => return Ok(*details),
+                        DaemonResponse::Error { message, .. } => return Err(message),
+                        other => return Err(format!("beklenmeyen yanıt: {other:?}")),
+                    }
+                }
+
+                let compat = CompatibilityDatabase::load_from_config_dir(&config_dir);
+                let agg = StoreAggregator::with_default_providers(Some(cache_dir))
+                    .map_err(|e| e.to_string())?
+                    .with_compatibility_db(compat);
+                let d = agg
+                    .details(&package_name, StoreSource::from_source_hint(&source))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let entry = agg.compatibility_for(&d.package_name);
+                Ok(StoreDetailsInfo {
+                    package_name: d.package_name,
+                    title: d.title,
+                    developer: d.developer,
+                    summary: d.summary,
+                    description: d.description,
+                    version_name: d.version_name,
+                    version_code: d.version_code,
+                    rating: d.rating,
+                    icon_url: d.icon_url,
+                    cached_icon_path: None,
+                    screenshot_urls: d.screenshot_urls,
+                    download_size_bytes: d.download_size_bytes,
+                    available_abis: d
+                        .available_abis
+                        .into_iter()
+                        .map(|a| a.as_android_str().to_string())
+                        .collect(),
+                    source: d.source.as_code().to_string(),
+                    compatibility: compatibility_badge_code(entry.badge).to_string(),
+                    compatibility_note: entry.note,
+                    recommended_gpu: entry.recommended_gpu,
+                })
+            },
+            |res| cosmic::action::app(Message::AppDetailsLoaded(res.map(Box::new))),
+        )
+    }
+
+    pub(crate) fn spawn_store_install(
+        &mut self,
+        package_name: String,
+        source: String,
+    ) -> Task<cosmic::Action<Message>> {
+        let Some(instance_id) = self.resolve_target_instance_id() else {
+            self.state.last_toast = Some("Kurulum için önce bir Android örneği oluşturun.".into());
+            return Task::none();
+        };
+
+        self.state.store_installing_pkg = Some(package_name.clone());
+        self.state.last_toast = Some(format!("'{package_name}' indiriliyor ve kuruluyor..."));
+        let socket = self.paths.daemon_socket();
+        let pkg_for_reply = package_name.clone();
+
+        Task::perform(
+            async move {
+                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
+                    .await
+                    .map_err(|e| format!("cosmodroid-daemon bağlantısı yok: {e}"))?;
+                match client
+                    .call(DaemonRequest::InstallApp {
+                        instance_id: instance_id.to_string(),
+                        package_name: package_name.clone(),
+                        source,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::Ok => Ok(format!(
+                        "'{package_name}' başarıyla kuruldu ve COSMIC kısayolu eklendi."
+                    )),
+                    DaemonResponse::Error { message, .. } => Err(message),
+                    other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
+                }
+            },
+            move |result| {
+                cosmic::action::app(Message::AppInstallFinished {
+                    package_name: pkg_for_reply,
+                    result,
+                })
+            },
+        )
+    }
+
+    pub(crate) fn spawn_local_apk_install(&mut self) -> Task<cosmic::Action<Message>> {
+        let raw_path = self.state.local_apk_path_input.trim().to_string();
+        if raw_path.is_empty() {
+            self.state.last_toast = Some("Önce bir .apk/.xapk/.apkm dosya yolu girin.".into());
+            return Task::none();
+        }
+        let Some(instance_id) = self.resolve_target_instance_id() else {
+            self.state.last_toast = Some("Kurulum için önce bir Android örneği oluşturun.".into());
+            return Task::none();
+        };
+
+        let pkg_guess = Path::new(&raw_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("local.package")
+            .to_string();
+        self.state.store_installing_pkg = Some(pkg_guess.clone());
+        self.state.last_toast = Some(format!("Yerel paket kuruluyor: {raw_path}"));
+        let socket = self.paths.daemon_socket();
+        let pkg_reply = pkg_guess.clone();
+
+        Task::perform(
+            async move {
+                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
+                    .await
+                    .map_err(|e| format!("cosmodroid-daemon bağlantısı yok: {e}"))?;
+                match client
+                    .call(DaemonRequest::InstallLocalApk {
+                        instance_id: instance_id.to_string(),
+                        package_name: pkg_guess,
+                        apk_paths: vec![raw_path.clone()],
+                        grant_permissions: true,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::Ok => Ok(format!("Yerel paket başarıyla kuruldu: {raw_path}")),
+                    DaemonResponse::Error { message, .. } => Err(message),
+                    other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
+                }
+            },
+            move |result| {
+                cosmic::action::app(Message::AppInstallFinished {
+                    package_name: pkg_reply,
+                    result,
+                })
+            },
+        )
+    }
+
+    pub(crate) fn spawn_check_updates(&mut self) -> Task<cosmic::Action<Message>> {
+        let Some(instance_id) = self.resolve_target_instance_id() else {
+            self.state.last_toast =
+                Some("Güncelleme denetimi için bir Android örneği seçin.".into());
+            return Task::none();
+        };
+        self.state.checking_updates = true;
+        let socket = self.paths.daemon_socket();
+        Task::perform(
+            async move {
+                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
+                    .await
+                    .map_err(|e| format!("cosmodroid-daemon bağlantısı yok: {e}"))?;
+                match client
+                    .call(DaemonRequest::CheckAppUpdates {
+                        instance_id: instance_id.to_string(),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::AppUpdates { updates } => Ok(updates),
+                    DaemonResponse::Error { message, .. } => Err(message),
+                    other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
+                }
+            },
+            |res| cosmic::action::app(Message::UpdatesLoaded(res)),
+        )
+    }
+
+    pub(crate) fn spawn_uninstall_app(
+        &mut self,
+        package_name: String,
+    ) -> Task<cosmic::Action<Message>> {
+        let Some(instance_id) = self.resolve_target_instance_id() else {
+            self.state.last_toast = Some("Kaldırmak için bir Android örneği seçin.".into());
+            return Task::none();
+        };
+        let socket = self.paths.daemon_socket();
+        let pkg_reply = package_name.clone();
+        Task::perform(
+            async move {
+                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
+                    .await
+                    .map_err(|e| format!("cosmodroid-daemon bağlantısı yok: {e}"))?;
+                match client
+                    .call(DaemonRequest::UninstallApp {
+                        instance_id: instance_id.to_string(),
+                        package_name: package_name.clone(),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::Ok => Ok(format!(
+                        "'{package_name}' kaldırıldı ve COSMIC kısayolu silindi."
+                    )),
+                    DaemonResponse::Error { message, .. } => Err(message),
+                    other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
+                }
+            },
+            move |result| {
+                cosmic::action::app(Message::AppInstallFinished {
+                    package_name: pkg_reply,
+                    result,
+                })
+            },
+        )
+    }
+
+    pub(crate) fn spawn_play_auth_anonymous(&mut self) -> Task<cosmic::Action<Message>> {
+        let url = self.state.dispenser_url_draft.trim().to_string();
+        let dispenser_url = if url.is_empty() { None } else { Some(url) };
+        let socket = self.paths.daemon_socket();
+
+        Task::perform(
+            async move {
+                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
+                    .await
+                    .map_err(|e| format!("cosmodroid-daemon bağlantısı yok: {e}"))?;
+                match client
+                    .call(DaemonRequest::AuthenticatePlayAnonymous { dispenser_url })
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::PlayAuthStatus {
+                        authenticated,
+                        email,
+                        is_anonymous,
+                        dispenser_url,
+                    } => Ok(PlayAuthUiState {
+                        authenticated,
+                        email,
+                        is_anonymous,
+                        dispenser_url,
+                    }),
+                    DaemonResponse::Error { message, .. } => Err(message),
+                    other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
+                }
+            },
+            |res| cosmic::action::app(Message::PlayAuthUpdated(res)),
+        )
+    }
+
+    pub(crate) fn spawn_play_logout(&self) -> Task<cosmic::Action<Message>> {
+        let socket = self.paths.daemon_socket();
+        Task::perform(
+            async move {
+                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
+                    .await
+                    .map_err(|e| format!("cosmodroid-daemon bağlantısı yok: {e}"))?;
+                match client
+                    .call(DaemonRequest::ClearPlaySession)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::Ok => Ok(PlayAuthUiState::default()),
+                    DaemonResponse::Error { message, .. } => Err(message),
+                    other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
+                }
+            },
+            |res| cosmic::action::app(Message::PlayAuthUpdated(res)),
+        )
+    }
+
+    fn resolve_target_instance_id(&self) -> Option<uuid::Uuid> {
+        self.state
+            .viewport
+            .active_instance_id
+            .or_else(|| self.state.instances.first().map(|i| i.id))
+    }
+}
+
+#[allow(clippy::ptr_arg)]
+fn daemon_event_stream(
+    socket: &PathBuf,
+) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Message> + Send>> {
+    let socket = socket.clone();
+    Box::pin(cosmic::iced::stream::channel(
+        32,
+        move |mut output: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
+            loop {
+                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui-events").await
+                    && client.subscribe_events().await.is_ok()
+                {
+                    while let Ok(Some(evt)) = client.next_event().await {
+                        if output
+                            .send(Message::DaemonEventReceived(evt))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        },
+    ))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        let tenths = bytes.saturating_mul(10) / MIB;
+        format!("{}.{} MiB", tenths / 10, tenths % 10)
+    } else if bytes >= 1024 {
+        format!("{} KiB", bytes / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}

@@ -93,9 +93,19 @@ impl GooglePlayProvider {
         *self.session.write().await = Some(session);
     }
 
+    /// Clears the active [`PlayAuthSession`].
+    pub async fn clear_session(&self) {
+        *self.session.write().await = None;
+    }
+
     /// Returns a clone of the currently active [`PlayAuthSession`], if any.
     pub async fn current_session(&self) -> Option<PlayAuthSession> {
         self.session.read().await.clone()
+    }
+
+    /// Returns the configured default token dispenser URL, if any.
+    pub fn dispenser_url(&self) -> Option<&str> {
+        self.config.dispenser_url.as_deref()
     }
 
     /// Requests an anonymous session from the configured Aurora-compatible token dispenser.
@@ -105,7 +115,14 @@ impl GooglePlayProvider {
             .dispenser_url
             .as_deref()
             .ok_or(StoreError::AuthRequired(StoreSource::GooglePlay))?;
+        self.authenticate_anonymous_at(dispenser_url).await
+    }
 
+    /// Requests an anonymous session from an explicit Aurora-compatible token dispenser URL.
+    pub async fn authenticate_anonymous_at(
+        &self,
+        dispenser_url: &str,
+    ) -> Result<PlayAuthSession, StoreError> {
         let body = serde_json::json!({
             "UserReadableName": self.config.device_profile.display_name,
             "Build.MANUFACTURER": self.config.device_profile.manufacturer,

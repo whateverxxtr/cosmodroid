@@ -18,6 +18,14 @@ use crate::paths::CosmoDroidPaths;
 /// First non-reserved `virtio-vsock` Context ID (`0..=2` are reserved by the kernel/hypervisor).
 pub const FIRST_GUEST_VSOCK_CID: u32 = 3;
 
+fn default_store_locale() -> String {
+    "tr_TR".into()
+}
+
+fn default_store_country() -> String {
+    "TR".into()
+}
+
 /// Global user preferences persisted at `~/.config/cosmodroid/config.ron`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalConfig {
@@ -28,6 +36,12 @@ pub struct GlobalConfig {
     pub auto_download_image_on_first_launch: bool,
     pub create_desktop_shortcuts_on_install: bool,
     pub enable_eco_mode_when_unfocused: bool,
+    #[serde(default = "default_store_locale")]
+    pub store_locale: String,
+    #[serde(default = "default_store_country")]
+    pub store_country: String,
+    #[serde(default)]
+    pub play_dispenser_url: Option<String>,
 }
 
 impl Default for GlobalConfig {
@@ -40,6 +54,9 @@ impl Default for GlobalConfig {
             auto_download_image_on_first_launch: true,
             create_desktop_shortcuts_on_install: true,
             enable_eco_mode_when_unfocused: true,
+            store_locale: default_store_locale(),
+            store_country: default_store_country(),
+            play_dispenser_url: None,
         }
     }
 }

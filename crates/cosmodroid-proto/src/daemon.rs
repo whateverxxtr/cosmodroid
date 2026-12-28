@@ -47,10 +47,47 @@ pub struct StoreSearchSummary {
     pub package_name: String,
     pub title: String,
     pub developer: String,
+    #[serde(default)]
+    pub summary: String,
     pub rating: Option<f32>,
     pub icon_url: Option<String>,
+    #[serde(default)]
+    pub cached_icon_path: Option<String>,
     pub source: String,
     pub compatibility: String,
+}
+
+/// Rich store metadata shown inside the COSMIC app details drawer and CLI `store details`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoreDetailsInfo {
+    pub package_name: String,
+    pub title: String,
+    pub developer: String,
+    pub summary: String,
+    pub description: String,
+    pub version_name: String,
+    pub version_code: i64,
+    pub rating: Option<f32>,
+    pub icon_url: Option<String>,
+    pub cached_icon_path: Option<String>,
+    pub screenshot_urls: Vec<String>,
+    pub download_size_bytes: Option<u64>,
+    pub available_abis: Vec<String>,
+    pub source: String,
+    pub compatibility: String,
+    pub compatibility_note: Option<String>,
+    pub recommended_gpu: Option<String>,
+}
+
+/// Available upgrade reported when comparing guest apps against upstream stores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppUpdateInfo {
+    pub package_name: String,
+    pub title: String,
+    pub installed_version_code: i64,
+    pub available_version_code: i64,
+    pub available_version_name: String,
+    pub source: String,
 }
 
 /// Requests sent from the `libcosmic` UI or `cosmodroid` CLI to the local daemon.
@@ -90,6 +127,13 @@ pub enum DaemonRequest {
         query: String,
         limit: usize,
     },
+    GetStoreDetails {
+        package_name: String,
+        source: String,
+    },
+    CheckAppUpdates {
+        instance_id: String,
+    },
     InstallApp {
         instance_id: String,
         package_name: String,
@@ -100,6 +144,10 @@ pub enum DaemonRequest {
         package_name: String,
         apk_paths: Vec<String>,
         grant_permissions: bool,
+    },
+    UninstallApp {
+        instance_id: String,
+        package_name: String,
     },
     ListGuestApps {
         instance_id: String,
@@ -122,6 +170,16 @@ pub enum DaemonRequest {
         instance_id: String,
         text: String,
     },
+    GetPlayAuthStatus,
+    AuthenticatePlayAnonymous {
+        dispenser_url: Option<String>,
+    },
+    SetPlaySession {
+        email: String,
+        auth_token: String,
+        gsf_id: String,
+    },
+    ClearPlaySession,
     SubscribeEvents,
 }
 
@@ -154,6 +212,18 @@ pub enum DaemonResponse {
     },
     StoreResults {
         items: Vec<StoreSearchSummary>,
+    },
+    StoreDetails {
+        details: Box<StoreDetailsInfo>,
+    },
+    AppUpdates {
+        updates: Vec<AppUpdateInfo>,
+    },
+    PlayAuthStatus {
+        authenticated: bool,
+        email: Option<String>,
+        is_anonymous: bool,
+        dispenser_url: Option<String>,
     },
     Ok,
     Error {

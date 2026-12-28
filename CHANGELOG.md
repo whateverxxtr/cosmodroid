@@ -8,13 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added — Phase 4 (Multi-Source Store Engine, Split-APK/XAPK Unpacker & One-Click Install)
-- Added `cosmodroid-core::shortcuts` atomic COSMIC / FreeDesktop `.desktop` launcher generator (`~/.local/share/applications/cosmodroid-app-<pkg>.desktop`).
+- Added `cosmodroid-core::shortcuts` atomic COSMIC / FreeDesktop `.desktop` launcher generator (`~/.local/share/applications/cosmodroid-app-<pkg>.desktop`) with cached app icon support.
 - Built pure-Rust, zero-codegen `Protobuf` wire codec (`cosmodroid-store::protobuf_wire`) decoding Google Play `FDFE` `ResponseWrapper` / `AndroidAppDeliveryData` responses with base APKs, Split-APK ABI slices, and `OBB` expansion files.
-- Implemented `GooglePlayProvider` (`cosmodroid-store::google_play`) supporting zero-login storefront metadata/search scraping (`JSON-LD` + meta tags), Aurora-compatible anonymous token dispenser auth, personal OAuth/AAS sessions, and `DeviceProfile`-spoofed `FDFE` `/purchase` + `/delivery` resolution.
-- Implemented `FDroidProvider` (`cosmodroid-store::fdroid`) against F-Droid's open search & v1 package APIs, plus built-in `lookup_compatibility` badges (`cosmodroid-store::compat`).
-- Added zip-slip-safe `.apk`/`.xapk`/`.apkm`/`.apks` unpacker (`cosmodroid-store::bundle`) ordering base APKs first and extracting `OBB` files, plus `StoreAggregator` (`cosmodroid-store::aggregator`) with concurrent search merging, metadata caching, and SHA-256 verified download staging.
-- Wired live `DaemonRequest::SearchStore` and one-click `DaemonRequest::InstallApp` into `cosmodroid-daemon` (including automatic `.xapk`/`.apkm`/`.apks` unpacking on local installs and automatic COSMIC `.desktop` shortcut creation).
-- Added `cosmodroid store` CLI commands (`search`, `install`, `unpack`) and wired the `libcosmic` Store view (`cosmodroid-ui`) to live search and one-click installation.
+- Implemented `GooglePlayProvider` (`cosmodroid-store::google_play`) supporting zero-login storefront metadata/search scraping (`JSON-LD` + meta tags), Aurora-compatible anonymous token dispenser auth, personal OAuth/AAS sessions (`PlayAuthStore` with `0600` permissions), and `DeviceProfile`-spoofed `FDFE` `/purchase` + `/delivery` resolution.
+- Implemented `FDroidProvider` (`cosmodroid-store::fdroid`) against F-Droid's open search & v1 package APIs, extensible `CompatibilityDatabase` (`compatibility.json` overrides + notes/GPU hints), and bounded `IconCache` (`MAX_ICON_BYTES = 2 MiB`).
+- Added zip-slip-safe `.apk`/`.xapk`/`.apkm`/`.apks` unpacker (`cosmodroid-store::bundle`) ordering base APKs first and extracting `OBB` files, plus `StoreAggregator` (`cosmodroid-store::aggregator`) with concurrent search merging, metadata caching, `check_updates`, and SHA-256 verified download staging.
+- Wired live `SearchStore`, `GetStoreDetails`, `CheckAppUpdates`, `InstallApp`, `UninstallApp` (with automatic `.desktop` removal), Play auth RPCs, and `DaemonClient::subscribe_events` streaming into `cosmodroid-daemon`.
+- Added `cosmodroid store` (`search`, `details`, `install` with live progress, `updates`, `auth status|anonymous|login|logout`, `unpack`) and `cosmodroid app uninstall` CLI commands.
+- Upgraded `libcosmic` Store & Settings UI (`cosmodroid-ui`) with live `DaemonEvent` progress bars, source/compatibility filters, local `.apk`/`.xapk` installer bar, update checker, cached app icons, `ContextPage::AppDetails` drawer with instance picker, and Play Store auth controls.
 
 ### Added — Phase 3 (Android Rust Guest Agent, `AF_VSOCK` Bridge & Desktop Integration)
 - Built full `cosmodroid-guest-agent` crate & standalone binary (`cosmodroid-guest-agent`) with `AndroidSystem` abstraction (`ShellAndroidSystem` for live `pm install-create/write/commit`, OBB staging, `am`, `wm`, `dumpsys`, `cmd clipboard`, `input keyevent` + `MockAndroidSystem` for local testing).

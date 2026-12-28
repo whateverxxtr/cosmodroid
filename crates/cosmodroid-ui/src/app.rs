@@ -1,7 +1,8 @@
 //! `libcosmic` 1.0 `Application` implementation wiring COSMIC theming, `NavBar`, `HeaderBar`,
-//! `ContextDrawer`, `ConfigRepository`, and async `cosmodroid-daemon` IPC tasks.
+//! `ContextDrawer`, `ConfigRepository`, live `DaemonEvent` streaming, and async IPC tasks.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use cosmic::iced::{Alignment, Length, Subscription};
@@ -13,15 +14,18 @@ use cosmodroid_core::{
 use cosmodroid_daemon::DaemonClient;
 use cosmodroid_doctor::{HostReport, run_diagnostics};
 use cosmodroid_image::HttpImageManager;
-use cosmodroid_proto::{DaemonRequest, DaemonResponse, InstanceSummary, StoreSearchSummary};
-use cosmodroid_store::{StoreAggregator, compatibility_badge_code};
+use cosmodroid_proto::{
+    AppUpdateInfo, DaemonEvent, DaemonRequest, DaemonResponse, InstanceSummary, StoreDetailsInfo,
+    StoreSearchSummary,
+};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::display_bridge::TransportMode;
 use crate::state::{
-    AppSection, ContextPage, CreateInstanceDraft, DaemonConnectionState, ImageDownloadProgressUi,
-    UiState, ViewportState,
+    AppSection, CompatFilter, ContextPage, CreateInstanceDraft, DaemonConnectionState,
+    ImageDownloadProgressUi, InstallProgressUi, PlayAuthUiState, StoreSourceFilter, UiState,
+    ViewportState,
 };
 use crate::views;
 
@@ -54,10 +58,12 @@ pub enum Message {
     ToggleContextPage(ContextPage),
     JumpToSettings,
     OpenInstanceViewport(Uuid),
+    SelectTargetInstance(Uuid),
     RunDoctor,
     DoctorCompleted(Box<HostReport>),
     RefreshDaemon,
     DaemonPolled(Result<DaemonSnapshot, String>),
+    DaemonEventReceived(DaemonEvent),
     DownloadDefaultImage,
     ImageDownloadFinished(Result<String, String>),
     StartInstance(Uuid),
@@ -71,15 +77,31 @@ pub enum Message {
     StoreQueryChanged(String),
     SubmitStoreSearch,
     ClearStoreSearch,
+    SetSourceFilter(StoreSourceFilter),
+    SetCompatFilter(CompatFilter),
     StoreSearchFinished(Result<Vec<StoreSearchSummary>, String>),
+    OpenAppDetails {
+        package_name: String,
+        source: String,
+    },
+    AppDetailsLoaded(Result<Box<StoreDetailsInfo>, String>),
+    LocalApkInputChanged(String),
+    SubmitLocalApkInstall,
+    CheckUpdates,
+    UpdatesLoaded(Result<Vec<AppUpdateInfo>, String>),
     RequestInstallApp {
         package_name: String,
         source: String,
     },
+    RequestUninstallApp(String),
     AppInstallFinished {
         package_name: String,
         result: Result<String, String>,
     },
+    DispenserUrlChanged(String),
+    AuthenticatePlayAnonymous,
+    LogoutPlay,
+    PlayAuthUpdated(Result<PlayAuthUiState, String>),
     SetAutoDownloadImage(bool),
     SetCreateDesktopShortcuts(bool),
     SetEcoMode(bool),
@@ -100,6 +122,7 @@ pub struct DaemonSnapshot {
     pub running_instances: usize,
     pub installed_images: usize,
     pub summaries: Vec<InstanceSummary>,
+    pub play_auth: Option<PlayAuthUiState>,
 }
 
 /// Outcome of an async VM lifecycle command sent to `cosmodroid-daemon`.
@@ -114,11 +137,11 @@ pub struct InstanceActionOutcome {
 pub struct CosmoDroidApp {
     core: cosmic::Core,
     nav: nav_bar::Model,
-    context_page: ContextPage,
+    pub(crate) context_page: ContextPage,
     about: About,
     key_binds: HashMap<menu::KeyBind, MenuAction>,
-    paths: CosmoDroidPaths,
-    state: UiState,
+    pub(crate) paths: CosmoDroidPaths,
+    pub(crate) state: UiState,
 }
 
 impl cosmic::Application for CosmoDroidApp {
@@ -165,6 +188,7 @@ impl cosmic::Application for CosmoDroidApp {
 
         let repo = ConfigRepository::new(paths.clone());
         let global_config = repo.load_global_config().unwrap_or_default();
+        let dispenser_url_draft = global_config.play_dispenser_url.clone().unwrap_or_default();
         let instances = repo.list_instances().unwrap_or_default();
         let installed_images = HttpImageManager::new(paths.clone())
             .and_then(|mgr| mgr.list_installed_manifests())
@@ -189,8 +213,19 @@ impl cosmic::Application for CosmoDroidApp {
             store_query: String::new(),
             store_searching: false,
             store_installing_pkg: None,
+            install_progress: None,
+            store_source_filter: StoreSourceFilter::All,
+            store_compat_filter: CompatFilter::All,
             store_live_results: None,
             store_featured: UiState::placeholder_store_catalog(),
+            store_icon_paths: HashMap::new(),
+            selected_app_details: None,
+            loading_app_details: false,
+            local_apk_path_input: String::new(),
+            available_updates: Vec::new(),
+            checking_updates: false,
+            play_auth: PlayAuthUiState::default(),
+            dispenser_url_draft,
             last_toast: None,
         };
 
@@ -266,6 +301,11 @@ impl cosmic::Application for CosmoDroidApp {
                 Message::ToggleContextPage(ContextPage::CreateInstance),
             )
             .title("Yeni Android Örneği"),
+            ContextPage::AppDetails => widget::context_drawer(
+                self.app_details_drawer(),
+                Message::ToggleContextPage(ContextPage::AppDetails),
+            )
+            .title("Uygulama Detayları"),
         }
     }
 
@@ -307,7 +347,10 @@ impl cosmic::Application for CosmoDroidApp {
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
-        cosmic::iced::time::every(Duration::from_secs(5)).map(|_| Message::RefreshDaemon)
+        Subscription::batch([
+            cosmic::iced::time::every(Duration::from_secs(5)).map(|_| Message::RefreshDaemon),
+            self.daemon_events_subscription(),
+        ])
     }
 
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
@@ -352,10 +395,19 @@ impl cosmic::Application for CosmoDroidApp {
                 self.spawn_nav_keyevent(cosmodroid_proto::keycodes::KEYCODE_HOME)
             }
             Message::SubmitStoreSearch => self.spawn_store_search(),
+            Message::OpenAppDetails {
+                package_name,
+                source,
+            } => self.spawn_store_details(package_name, source),
             Message::RequestInstallApp {
                 package_name,
                 source,
             } => self.spawn_store_install(package_name, source),
+            Message::SubmitLocalApkInstall => self.spawn_local_apk_install(),
+            Message::CheckUpdates => self.spawn_check_updates(),
+            Message::RequestUninstallApp(pkg) => self.spawn_uninstall_app(pkg),
+            Message::AuthenticatePlayAnonymous => self.spawn_play_auth_anonymous(),
+            Message::LogoutPlay => self.spawn_play_logout(),
             Message::InstanceActionFinished(Ok(outcome)) => {
                 self.state.last_toast = Some(outcome.message.clone());
                 self.state.viewport.status_banner = outcome.message;
@@ -377,34 +429,19 @@ impl cosmic::Application for CosmoDroidApp {
 impl CosmoDroidApp {
     fn handle_sync_message(&mut self, message: Message) {
         match message {
-            Message::ToggleContextPage(page) => {
-                if self.context_page == page {
-                    self.toggle_show_context();
-                } else {
-                    self.context_page = page;
-                    self.set_show_context(true);
-                }
-            }
+            Message::ToggleContextPage(page) => self.on_toggle_context_page(page),
             Message::JumpToSettings => self.activate_section(AppSection::Settings),
             Message::OpenInstanceViewport(id) => {
                 self.state.viewport.active_instance_id = Some(id);
                 self.activate_section(AppSection::Instances);
             }
+            Message::SelectTargetInstance(id) => self.state.viewport.active_instance_id = Some(id),
             Message::DoctorCompleted(report) => {
                 self.state.host_report = *report;
                 self.state.last_toast = Some("Sistem donanım taraması güncellendi.".into());
             }
-            Message::DaemonPolled(Ok(snap)) => {
-                self.state.daemon = DaemonConnectionState::Connected {
-                    uptime_secs: snap.uptime_secs,
-                    running_instances: snap.running_instances,
-                    installed_images: snap.installed_images,
-                };
-                self.state.live_summaries = snap.summaries;
-            }
-            Message::DaemonPolled(Err(err)) => {
-                self.state.daemon = DaemonConnectionState::Offline(err);
-            }
+            Message::DaemonPolled(res) => self.on_daemon_polled(res),
+            Message::DaemonEventReceived(evt) => self.on_daemon_event(evt),
             Message::ImageDownloadFinished(res) => self.on_image_download_finished(res),
             Message::InstanceActionFinished(Err(err)) => {
                 self.state.last_toast = Some(err.clone());
@@ -419,11 +456,18 @@ impl CosmoDroidApp {
                 self.state.store_live_results = None;
                 self.state.store_searching = false;
             }
+            Message::SetSourceFilter(f) => self.state.store_source_filter = f,
+            Message::SetCompatFilter(f) => self.state.store_compat_filter = f,
             Message::StoreSearchFinished(res) => self.on_store_search_finished(res),
+            Message::AppDetailsLoaded(res) => self.on_app_details_loaded(res),
+            Message::LocalApkInputChanged(p) => self.state.local_apk_path_input = p,
+            Message::UpdatesLoaded(res) => self.on_updates_loaded(res),
             Message::AppInstallFinished {
                 package_name,
                 result,
             } => self.on_app_install_finished(&package_name, result),
+            Message::DispenserUrlChanged(u) => self.state.dispenser_url_draft = u,
+            Message::PlayAuthUpdated(res) => self.on_play_auth_updated(res),
             Message::SetAutoDownloadImage(v) => {
                 self.state.global_config.auto_download_image_on_first_launch = v;
                 self.persist_global_config();
@@ -455,6 +499,74 @@ impl CosmoDroidApp {
         }
     }
 
+    fn on_toggle_context_page(&mut self, page: ContextPage) {
+        if self.context_page == page {
+            self.toggle_show_context();
+        } else {
+            self.context_page = page;
+            self.set_show_context(true);
+        }
+    }
+
+    fn on_daemon_polled(&mut self, res: Result<DaemonSnapshot, String>) {
+        match res {
+            Ok(snap) => {
+                self.state.daemon = DaemonConnectionState::Connected {
+                    uptime_secs: snap.uptime_secs,
+                    running_instances: snap.running_instances,
+                    installed_images: snap.installed_images,
+                };
+                self.state.live_summaries = snap.summaries;
+                if let Some(auth) = snap.play_auth {
+                    self.state.play_auth = auth;
+                }
+            }
+            Err(err) => self.state.daemon = DaemonConnectionState::Offline(err),
+        }
+    }
+
+    fn on_daemon_event(&mut self, evt: DaemonEvent) {
+        match evt {
+            DaemonEvent::AppInstallProgress {
+                package_name,
+                percent,
+                stage,
+                ..
+            } => {
+                if percent >= 100 {
+                    self.state.install_progress = None;
+                } else {
+                    self.state.install_progress = Some(InstallProgressUi {
+                        package_name,
+                        percent,
+                        stage,
+                    });
+                }
+            }
+            DaemonEvent::ImageDownloadProgress {
+                image_id,
+                artifact,
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                let percent = downloaded_bytes
+                    .saturating_mul(100)
+                    .checked_div(total_bytes)
+                    .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+                self.state.download_progress = Some(ImageDownloadProgressUi {
+                    image_id,
+                    artifact: artifact.clone(),
+                    percent,
+                    status_text: format!("İndiriliyor: {artifact} (%{percent})"),
+                });
+            }
+            DaemonEvent::ForegroundPackageChanged { package_name, .. } => {
+                self.state.viewport.status_banner = format!("Ön plan uygulaması: {package_name}");
+            }
+            DaemonEvent::InstanceStateChanged { .. } | DaemonEvent::AndroidNotification { .. } => {}
+        }
+    }
+
     fn on_image_download_finished(&mut self, res: Result<String, String>) {
         self.state.download_progress = None;
         match res {
@@ -475,12 +587,16 @@ impl CosmoDroidApp {
         match res {
             Ok(items) => {
                 let count = items.len();
-                self.state.store_live_results = Some(
-                    items
-                        .into_iter()
-                        .map(UiState::store_summary_to_details)
-                        .collect(),
-                );
+                let mut details = Vec::with_capacity(count);
+                for item in items {
+                    if let Some(icon_path) = &item.cached_icon_path {
+                        self.state
+                            .store_icon_paths
+                            .insert(item.package_name.clone(), PathBuf::from(icon_path));
+                    }
+                    details.push(UiState::store_summary_to_details(item));
+                }
+                self.state.store_live_results = Some(details);
                 self.state.last_toast = Some(format!("{count} mağaza sonucu bulundu."));
             }
             Err(err) => {
@@ -489,114 +605,72 @@ impl CosmoDroidApp {
         }
     }
 
-    fn on_app_install_finished(&mut self, package_name: &str, result: Result<String, String>) {
-        if self.state.store_installing_pkg.as_deref() == Some(package_name) {
-            self.state.store_installing_pkg = None;
-        }
-        match result {
-            Ok(msg) => self.state.last_toast = Some(msg),
+    fn on_app_details_loaded(&mut self, res: Result<Box<StoreDetailsInfo>, String>) {
+        self.state.loading_app_details = false;
+        match res {
+            Ok(details) => {
+                if let Some(icon_path) = &details.cached_icon_path {
+                    self.state
+                        .store_icon_paths
+                        .insert(details.package_name.clone(), PathBuf::from(icon_path));
+                }
+                self.state.selected_app_details = Some(*details);
+            }
             Err(err) => {
-                self.state.last_toast = Some(format!("'{package_name}' kurulamadı: {err}"));
+                self.state.last_toast = Some(format!("Uygulama detayı alınamadı: {err}"));
             }
         }
     }
 
-    fn spawn_store_search(&mut self) -> Task<cosmic::Action<Message>> {
-        let query = self.state.store_query.trim().to_string();
-        if query.is_empty() {
-            self.state.store_live_results = None;
-            return Task::none();
+    fn on_updates_loaded(&mut self, res: Result<Vec<AppUpdateInfo>, String>) {
+        self.state.checking_updates = false;
+        match res {
+            Ok(updates) => {
+                let count = updates.len();
+                self.state.available_updates = updates;
+                self.state.last_toast = Some(if count == 0 {
+                    "Tüm yüklü kullanıcı uygulamaları güncel.".into()
+                } else {
+                    format!("{count} uygulama için güncelleme bulundu.")
+                });
+            }
+            Err(err) => {
+                self.state.last_toast = Some(format!("Güncelleme denetimi başarısız: {err}"));
+            }
         }
-        self.state.store_searching = true;
-        let socket = self.paths.daemon_socket();
-        let cache_dir = self.paths.store_cache_dir();
-
-        Task::perform(
-            async move {
-                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui").await {
-                    match client
-                        .call(DaemonRequest::SearchStore {
-                            query: query.clone(),
-                            limit: 20,
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?
-                    {
-                        DaemonResponse::StoreResults { items } => return Ok(items),
-                        DaemonResponse::Error { message, .. } => return Err(message),
-                        other => return Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
-                    }
-                }
-
-                // Fallback directly to upstream store providers if daemon is offline
-                let agg = StoreAggregator::with_default_providers(Some(cache_dir))
-                    .map_err(|e| e.to_string())?;
-                let found = agg.search(&query, 20).await.map_err(|e| e.to_string())?;
-                Ok(found
-                    .into_iter()
-                    .map(|d| StoreSearchSummary {
-                        package_name: d.package_name,
-                        title: d.title,
-                        developer: d.developer,
-                        rating: d.rating,
-                        icon_url: d.icon_url,
-                        source: d.source.as_code().to_string(),
-                        compatibility: compatibility_badge_code(d.compatibility).to_string(),
-                    })
-                    .collect())
-            },
-            |res| cosmic::action::app(Message::StoreSearchFinished(res)),
-        )
     }
 
-    fn spawn_store_install(
-        &mut self,
-        package_name: String,
-        source: String,
-    ) -> Task<cosmic::Action<Message>> {
-        let Some(instance_id) = self
-            .state
-            .viewport
-            .active_instance_id
-            .or_else(|| self.state.instances.first().map(|i| i.id))
-        else {
-            self.state.last_toast = Some("Kurulum için önce bir Android örneği oluşturun.".into());
-            return Task::none();
-        };
+    fn on_play_auth_updated(&mut self, res: Result<PlayAuthUiState, String>) {
+        match res {
+            Ok(status) => {
+                let msg = if status.authenticated {
+                    format!(
+                        "Google Play oturumu etkin: {}",
+                        status.email.as_deref().unwrap_or("anonim")
+                    )
+                } else {
+                    "Google Play oturumu kapatıldı.".into()
+                };
+                self.state.play_auth = status;
+                self.state.last_toast = Some(msg);
+            }
+            Err(err) => {
+                self.state.last_toast = Some(format!("Play oturum hatası: {err}"));
+            }
+        }
+    }
 
-        self.state.store_installing_pkg = Some(package_name.clone());
-        self.state.last_toast = Some(format!("'{package_name}' indiriliyor ve kuruluyor..."));
-        let socket = self.paths.daemon_socket();
-        let pkg_for_reply = package_name.clone();
-
-        Task::perform(
-            async move {
-                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
-                    .await
-                    .map_err(|e| format!("cosmodroid-daemon bağlantısı yok: {e}"))?;
-                match client
-                    .call(DaemonRequest::InstallApp {
-                        instance_id: instance_id.to_string(),
-                        package_name: package_name.clone(),
-                        source,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    DaemonResponse::Ok => Ok(format!(
-                        "'{package_name}' başarıyla kuruldu ve COSMIC kısayolu eklendi."
-                    )),
-                    DaemonResponse::Error { message, .. } => Err(message),
-                    other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
-                }
-            },
-            move |result| {
-                cosmic::action::app(Message::AppInstallFinished {
-                    package_name: pkg_for_reply,
-                    result,
-                })
-            },
-        )
+    fn on_app_install_finished(&mut self, package_name: &str, result: Result<String, String>) {
+        if self.state.store_installing_pkg.as_deref() == Some(package_name) {
+            self.state.store_installing_pkg = None;
+        }
+        self.state.install_progress = None;
+        match result {
+            Ok(msg) => self.state.last_toast = Some(msg),
+            Err(err) => {
+                self.state.last_toast = Some(format!("'{package_name}' işlemi başarısız: {err}"));
+            }
+        }
     }
 
     fn spawn_nav_keyevent(&mut self, keycode: u32) -> Task<cosmic::Action<Message>> {
@@ -612,6 +686,7 @@ impl CosmoDroidApp {
             },
         )
     }
+
     fn update_title(&mut self) -> Task<cosmic::Action<Message>> {
         let section_title = self
             .nav
@@ -717,11 +792,27 @@ impl CosmoDroidApp {
                     _ => Vec::new(),
                 };
 
+                let play_auth = match client.call(DaemonRequest::GetPlayAuthStatus).await {
+                    Ok(DaemonResponse::PlayAuthStatus {
+                        authenticated,
+                        email,
+                        is_anonymous,
+                        dispenser_url,
+                    }) => Some(PlayAuthUiState {
+                        authenticated,
+                        email,
+                        is_anonymous,
+                        dispenser_url,
+                    }),
+                    _ => None,
+                };
+
                 Ok(DaemonSnapshot {
                     uptime_secs,
                     running_instances,
                     installed_images,
                     summaries,
+                    play_auth,
                 })
             },
             |res| cosmic::action::app(Message::DaemonPolled(res)),

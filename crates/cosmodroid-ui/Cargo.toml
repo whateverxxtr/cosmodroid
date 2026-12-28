@@ -21,6 +21,7 @@ cosmodroid-doctor.workspace = true
 cosmodroid-image.workspace = true
 cosmodroid-proto.workspace = true
 cosmodroid-store.workspace = true
+futures-util.workspace = true
 libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "b126d48f19c658ee51058606ef1d65f783c9e74d", features = ["about", "tokio", "winit", "wayland", "wgpu", "dbus-config"] }
 serde.workspace = true
 thiserror.workspace = true

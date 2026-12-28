@@ -1363,6 +1363,7 @@ dependencies = [
  "cosmodroid-image",
  "cosmodroid-proto",
  "cosmodroid-store",
+ "futures-util",
  "libcosmic",
  "serde",
  "thiserror 2.0.21",
