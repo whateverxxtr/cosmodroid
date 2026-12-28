@@ -1,7 +1,9 @@
 //! On-demand Android `EROFS` image downloader, `zstd` decompressor, SHA-256 integrity verifier,
 //! and local manifest store.
 
+pub mod builder;
 pub mod downloader;
+pub mod overlay;
 
 use std::path::{Path, PathBuf};
 
@@ -11,8 +13,12 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
 
+pub use builder::{ErofsReleaseInput, build_release_bundle, import_offline_bundle};
 pub use downloader::{
     CATALOG_URL_ENV, DEFAULT_CATALOG_URL, HttpImageManager, ImageCatalog, InstalledBootFiles,
+};
+pub use overlay::{
+    OverlayInstallSpec, OverlayManager, OverlayRecord, overlay_kind_code, parse_overlay_kind,
 };
 
 /// Errors raised while fetching, decompressing, verifying, or preparing Android OS images.
@@ -52,6 +58,12 @@ pub enum ImageError {
 
     #[error("missing required image artifact: {0}")]
     MissingArtifact(PathBuf),
+
+    #[error("overlay module '{0}' is not installed")]
+    OverlayNotFound(String),
+
+    #[error("invalid overlay module configuration: {0}")]
+    InvalidOverlay(String),
 }
 
 /// Download progress notification emitted during first-launch image setup.

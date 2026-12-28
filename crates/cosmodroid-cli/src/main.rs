@@ -2,13 +2,14 @@
 
 mod app_commands;
 mod commands;
+mod overlay_commands;
 mod store_commands;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use cosmodroid_core::{APP_ID, APP_NAME, CosmoDroidPaths, DeviceProfile};
 use cosmodroid_doctor::{ReadinessLevel, format_report, run_diagnostics};
 use cosmodroid_input::KeymapProfile;
@@ -56,10 +57,17 @@ enum Commands {
         #[command(subcommand)]
         action: DaemonAction,
     },
-    #[command(about = "Download, verify, and list read-only Android EROFS base images")]
+    #[command(about = "Download, package, import, verify, and list read-only Android EROFS images")]
     Image {
         #[command(subcommand)]
         action: ImageAction,
+    },
+    #[command(
+        about = "Manage modular read-only EROFS overlays (open-source microG, optional ARM translators)"
+    )]
+    Overlay {
+        #[command(subcommand)]
+        action: OverlayAction,
     },
     #[command(about = "Create, inspect, and control multi-instance Android VMs")]
     Instance {
@@ -125,6 +133,111 @@ pub enum ImageAction {
     Verify {
         #[arg(help = "Installed image ID to verify")]
         image_id: String,
+    },
+    #[command(
+        about = "Import an Offline All-in-One EROFS image bundle directory and verify SHA-256"
+    )]
+    ImportOffline {
+        #[arg(help = "Path to bundle directory containing manifest.json and EROFS/zst files")]
+        bundle_dir: PathBuf,
+    },
+    #[command(
+        about = "Package built AOSP EROFS boot artifacts into manifest.json, catalog.json & .zst"
+    )]
+    BuildManifest(Box<BuildManifestArgs>),
+}
+
+#[derive(Debug, Args)]
+pub struct BuildManifestArgs {
+    #[arg(long, help = "Unique image identifier (e.g. aosp-15-x86_64)")]
+    pub id: String,
+    #[arg(
+        long,
+        default_value = "CosmoDroid AOSP 15 x86_64 VirtIO",
+        help = "Human-readable name"
+    )]
+    pub name: String,
+    #[arg(long, default_value = "15", help = "Android version string")]
+    pub android_version: String,
+    #[arg(long, default_value_t = 35, help = "Android API level")]
+    pub api_level: u32,
+    #[arg(long, default_value = "0.5.0", help = "Semantic release version")]
+    pub release_version: String,
+    #[arg(
+        long,
+        default_value = "stable",
+        help = "Release channel (stable, beta, nightly)"
+    )]
+    pub channel: String,
+    #[arg(long, help = "Path to built guest kernel (vmlinuz)")]
+    pub kernel: PathBuf,
+    #[arg(long, help = "Path to built initrd image (initrd.img)")]
+    pub initrd: PathBuf,
+    #[arg(long, help = "Path to read-only system.erofs image")]
+    pub system: PathBuf,
+    #[arg(long, help = "Path to read-only vendor.erofs image")]
+    pub vendor: PathBuf,
+    #[arg(
+        long,
+        default_value = "",
+        help = "Base download URL prefix for release artifacts"
+    )]
+    pub base_url: String,
+    #[arg(long, help = "Compress release artifacts with zstd (.zst)")]
+    pub compress_zstd: bool,
+    #[arg(long, default_value_t = 9, help = "zstd compression level (1..=19)")]
+    pub zstd_level: i32,
+    #[arg(
+        long,
+        help = "Output directory for manifest.json, catalog.json, and packaged files"
+    )]
+    pub out: PathBuf,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OverlayAction {
+    #[command(about = "List installed modular read-only EROFS overlays")]
+    List,
+    #[command(about = "Install a modular read-only EROFS overlay from a local file or HTTP(S) URL")]
+    Install {
+        #[arg(help = "Unique overlay identifier (e.g. microg-0.3.6)")]
+        id: String,
+        #[arg(long, help = "Human-readable overlay display name")]
+        name: Option<String>,
+        #[arg(
+            long,
+            default_value = "microg",
+            help = "Overlay kind (microg, arm_translator, google_services)"
+        )]
+        kind: String,
+        #[arg(long, default_value = "1.0.0", help = "Overlay module version")]
+        version: String,
+        #[arg(long, default_value = "", help = "Short description")]
+        description: String,
+        #[arg(long, help = "Local .erofs/.erofs.zst path or HTTP(S) URL")]
+        source: String,
+        #[arg(long, help = "Optional expected uncompressed SHA-256 hex digest")]
+        sha256: Option<String>,
+    },
+    #[command(about = "Enable an installed overlay so VMs mount it read-only on boot")]
+    Enable {
+        #[arg(help = "Overlay ID to enable")]
+        id: String,
+    },
+    #[command(about = "Disable an installed overlay without deleting it")]
+    Disable {
+        #[arg(help = "Overlay ID to disable")]
+        id: String,
+    },
+    #[command(about = "Re-verify SHA-256 integrity of an installed overlay image")]
+    Verify {
+        #[arg(help = "Overlay ID to verify")]
+        id: String,
+    },
+    #[command(about = "Permanently remove an installed overlay from disk")]
+    Remove {
+        #[arg(help = "Overlay ID to remove")]
+        id: String,
     },
 }
 
@@ -400,6 +513,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Config { action } => commands::handle_config(action)?,
         Commands::Daemon { action } => commands::handle_daemon(action).await?,
         Commands::Image { action } => commands::handle_image(action).await?,
+        Commands::Overlay { action } => overlay_commands::handle_overlay(action).await?,
         Commands::Instance { action } => commands::handle_instance(action).await?,
         Commands::App { action } => app_commands::handle_app(action).await?,
         Commands::Store { action } => store_commands::handle_store(action).await?,

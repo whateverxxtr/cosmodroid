@@ -1,0 +1,55 @@
+name: AOSP EROFS Image & Guest Agent Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_id:
+        description: "Target image identifier"
+        required: true
+        default: "aosp-15-x86_64"
+      release_version:
+        description: "Semantic release version (e.g. 0.5.0)"
+        required: true
+        default: "0.5.0"
+      channel:
+        description: "Release channel (stable, beta, nightly)"
+        required: true
+        default: "beta"
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-build-guest-agent:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate image-builder shell scripts
+        run: |
+          bash -n image-builder/scripts/package-release.sh
+          bash -n image-builder/overlays/microg/build-microg-overlay.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build cosmodroid CLI and guest-agent binaries
+        run: |
+          cargo build --release -p cosmodroid-cli -p cosmodroid-guest-agent
+
+      - name: Smoke-test EROFS manifest builder with synthetic artifacts
+        run: |
+          mkdir -p /tmp/raw-img /tmp/out-release
+          printf 'kernel' > /tmp/raw-img/vmlinuz
+          printf 'initrd' > /tmp/raw-img/initrd.img
+          printf 'system-erofs' > /tmp/raw-img/system.erofs
+          printf 'vendor-erofs' > /tmp/raw-img/vendor.erofs
+          COSMODROID_BIN="./target/release/cosmodroid" \
+            bash image-builder/scripts/package-release.sh \
+            /tmp/raw-img \
+            /tmp/out-release \
+            "${{ inputs.image_id }}" \
+            "${{ inputs.release_version }}"
+          test -f /tmp/out-release/manifest.json
+          test -f /tmp/out-release/catalog.json
+          test -f /tmp/out-release/system.erofs.zst

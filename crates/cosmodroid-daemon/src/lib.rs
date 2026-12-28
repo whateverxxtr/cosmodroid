@@ -4,6 +4,7 @@ pub mod client;
 pub mod guest_client;
 mod guest_ops;
 pub mod notifications;
+mod overlay_ops;
 mod store_ops;
 
 use std::path::{Path, PathBuf};
@@ -15,9 +16,10 @@ use cosmodroid_core::{
 };
 use cosmodroid_doctor::{HostReport, run_diagnostics};
 use cosmodroid_hypervisor::{
-    HypervisorBackend, LaunchArtifacts, QemuBackend, ensure_userdata_disk, resolve_gpu_backend,
+    HypervisorBackend, LaunchArtifacts, OverlayMount, QemuBackend, ensure_userdata_disk,
+    resolve_gpu_backend,
 };
-use cosmodroid_image::{DownloadProgress, HttpImageManager, ImageManager};
+use cosmodroid_image::{DownloadProgress, HttpImageManager, ImageManager, OverlayManager};
 use cosmodroid_proto::{
     DAEMON_PROTOCOL_VERSION, DaemonEnvelope, DaemonEvent, DaemonPayload, DaemonRequest,
     DaemonResponse, GuestRequest, InstanceSummary, ProtoError, read_typed_frame, write_typed_frame,
@@ -56,6 +58,7 @@ pub struct Orchestrator {
     repo: ConfigRepository,
     hypervisor: Arc<dyn HypervisorBackend>,
     images: HttpImageManager,
+    overlays: OverlayManager,
     store: StoreAggregator,
     icons: IconCache,
     auth_store: PlayAuthStore,
@@ -67,7 +70,8 @@ pub struct Orchestrator {
 
 impl Orchestrator {
     /// Builds a production [`Orchestrator`] using [`QemuBackend`], [`HttpImageManager`],
-    /// [`StoreAggregator`], [`IconCache`], [`PlayAuthStore`], and live host hardware diagnostics.
+    /// [`OverlayManager`], [`StoreAggregator`], [`IconCache`], [`PlayAuthStore`], and live host
+    /// hardware diagnostics.
     pub fn new(paths: CosmoDroidPaths) -> Result<Self, DaemonError> {
         paths.ensure_all()?;
         let repo = ConfigRepository::new(paths.clone());
@@ -109,6 +113,7 @@ impl Orchestrator {
         host_report: HostReport,
     ) -> Self {
         let (events, _) = broadcast::channel(128);
+        let overlays = OverlayManager::new(paths.clone()).expect("overlay manager initializes");
         let store = StoreAggregator::new(Vec::new(), Some(paths.store_cache_dir()))
             .expect("empty store aggregator initializes cleanly");
         let icons = IconCache::in_store_cache(&paths.store_cache_dir())
@@ -119,6 +124,7 @@ impl Orchestrator {
             repo,
             hypervisor,
             images,
+            overlays,
             store,
             icons,
             auth_store,
@@ -180,6 +186,34 @@ impl Orchestrator {
             DaemonRequest::DownloadImage { image_id } => {
                 self.handle_download_image(&image_id).await
             }
+            DaemonRequest::ImportOfflineImage { bundle_dir } => {
+                self.handle_import_offline_image(&bundle_dir).await
+            }
+            DaemonRequest::ListOverlays => self.handle_list_overlays(),
+            DaemonRequest::InstallOverlay {
+                id,
+                name,
+                kind,
+                version,
+                description,
+                source_path_or_url,
+                expected_sha256,
+            } => {
+                self.handle_install_overlay(
+                    id,
+                    name,
+                    kind,
+                    version,
+                    description,
+                    source_path_or_url,
+                    expected_sha256,
+                )
+                .await
+            }
+            DaemonRequest::SetOverlayEnabled { id, enabled } => {
+                self.handle_set_overlay_enabled(&id, enabled)
+            }
+            DaemonRequest::RemoveOverlay { id } => self.handle_remove_overlay(&id),
             DaemonRequest::SubscribeEvents => DaemonResponse::Ok,
             other => self.handle_guest_or_store_request(other).await,
         }
@@ -453,6 +487,13 @@ impl Orchestrator {
         );
         let qmp_socket = self.paths.runtime_dir.join(format!("qmp-{uuid}.sock"));
         let resolved_gpu = resolve_gpu_backend(config.gpu_backend, &self.host_report);
+        let overlay_erofs_mounts = self
+            .overlays
+            .enabled_overlay_mounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(rec, path)| OverlayMount { id: rec.id, path })
+            .collect();
 
         let artifacts = LaunchArtifacts {
             kernel_path: boot_files.kernel_path,
@@ -460,6 +501,7 @@ impl Orchestrator {
             system_erofs_path: boot_files.system_erofs_path,
             vendor_erofs_path: boot_files.vendor_erofs_path,
             userdata_disk_path: userdata_disk,
+            overlay_erofs_mounts,
             qmp_socket_path: qmp_socket,
             display_dbus_addr: Some(display_socket.clone()),
             virtiofs_socket_path: None,
@@ -1276,6 +1318,65 @@ mod tests {
 
         let _ = guest_stop_tx.send(true);
         guest_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn daemon_manages_modular_erofs_overlays_end_to_end() {
+        let short_tag = &Uuid::new_v4().to_string()[..8];
+        let root = std::env::temp_dir().join(format!("cd-ov-{short_tag}"));
+        let paths = CosmoDroidPaths::under_root(&root);
+        paths.ensure_all().unwrap();
+
+        let src_erofs = root.join("microg.erofs");
+        std::fs::write(&src_erofs, b"microg-readonly-erofs-stub").unwrap();
+
+        let orch = Orchestrator::with_components(
+            paths.clone(),
+            ConfigRepository::new(paths.clone()),
+            Arc::new(FakeHypervisor::new()),
+            HttpImageManager::with_catalog_url(paths, "http://127.0.0.1:9/catalog.json").unwrap(),
+            test_host_report(),
+        );
+
+        let DaemonResponse::Overlays { items } = orch
+            .handle_request(DaemonRequest::InstallOverlay {
+                id: "microg-0.3.6".into(),
+                name: "microG GmsCore".into(),
+                kind: "microg".into(),
+                version: "0.3.6".into(),
+                description: "Open-source GMS layer".into(),
+                source_path_or_url: src_erofs.display().to_string(),
+                expected_sha256: None,
+            })
+            .await
+        else {
+            panic!("expected Overlays response");
+        };
+        assert_eq!(items.len(), 1);
+        assert!(items[0].enabled);
+
+        let DaemonResponse::Overlays { items } = orch
+            .handle_request(DaemonRequest::SetOverlayEnabled {
+                id: "microg-0.3.6".into(),
+                enabled: false,
+            })
+            .await
+        else {
+            panic!("expected Overlays response");
+        };
+        assert!(!items[0].enabled);
+
+        let DaemonResponse::Overlays { items } = orch
+            .handle_request(DaemonRequest::RemoveOverlay {
+                id: "microg-0.3.6".into(),
+            })
+            .await
+        else {
+            panic!("expected Overlays response");
+        };
+        assert_eq!(items.len(), 0);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

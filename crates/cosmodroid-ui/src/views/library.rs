@@ -121,18 +121,37 @@ fn first_launch_image_card(state: &UiState) -> Element<'_, Message> {
                 f32::from(prog.percent),
             ));
     } else {
-        inner = inner.push(
-            widget::row::with_capacity(2)
-                .push(
-                    widget::button::suggested("Android 15 EROFS İmajını İndir")
-                        .on_press(Message::DownloadDefaultImage),
-                )
-                .push(
-                    widget::button::standard("Sistem Gereksinimlerini Gör")
-                        .on_press(Message::JumpToSettings),
-                )
-                .spacing(sp.space_s),
-        );
+        inner = inner
+            .push(
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::button::suggested("Android 15 EROFS İmajını İndir")
+                            .on_press(Message::DownloadDefaultImage),
+                    )
+                    .push(
+                        widget::button::standard("Sistem Gereksinimlerini Gör")
+                            .on_press(Message::JumpToSettings),
+                    )
+                    .spacing(sp.space_s),
+            )
+            .push(
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::text_input(
+                            "Veya Çevrimdışı All-in-One EROFS klasör yolu...",
+                            &state.offline_bundle_path_draft,
+                        )
+                        .on_input(Message::OfflineBundlePathChanged)
+                        .on_submit(|_| Message::SubmitImportOfflineImage)
+                        .width(Length::Fill),
+                    )
+                    .push(
+                        widget::button::standard("Çevrimdışı İçe Aktar")
+                            .on_press(Message::SubmitImportOfflineImage),
+                    )
+                    .spacing(sp.space_s)
+                    .align_y(Alignment::Center),
+            );
     }
 
     cosmic_card(inner)

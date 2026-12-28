@@ -4,13 +4,18 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use cosmodroid_core::{
-    ConfigRepository, CosmoDroidPaths, DeviceProfile, GpuBackend, ImageManifest, InstanceConfig,
+    AndroidAbi, ConfigRepository, CosmoDroidPaths, DeviceProfile, GpuBackend, ImageChannel,
+    ImageManifest, InstanceConfig,
 };
 use cosmodroid_daemon::DaemonClient;
 use cosmodroid_doctor::run_diagnostics;
-use cosmodroid_hypervisor::{LaunchArtifacts, build_qemu_args, resolve_gpu_backend};
-use cosmodroid_image::{DownloadProgress, HttpImageManager, ImageManager, verify_installed_image};
+use cosmodroid_hypervisor::{LaunchArtifacts, OverlayMount, build_qemu_args, resolve_gpu_backend};
+use cosmodroid_image::{
+    DownloadProgress, ErofsReleaseInput, HttpImageManager, ImageManager, OverlayManager,
+    build_release_bundle, import_offline_bundle, verify_installed_image,
+};
 use cosmodroid_proto::{DaemonRequest, DaemonResponse};
+use semver::Version;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -70,27 +75,7 @@ pub async fn handle_daemon(action: DaemonAction) -> Result<()> {
 pub async fn handle_image(action: ImageAction) -> Result<()> {
     let paths = CosmoDroidPaths::resolve()?;
     match action {
-        ImageAction::List => {
-            let mgr = HttpImageManager::new(paths)?;
-            let installed = mgr.list_installed_manifests()?;
-            if installed.is_empty() {
-                println!(
-                    "No Android images installed yet. Run `cosmodroid image catalog` or `cosmodroid image pull <image_id>`."
-                );
-                return Ok(());
-            }
-            for m in installed {
-                println!(
-                    "{:<24} | Android {} (API {}) | v{} | {:?} | {} MiB on disk",
-                    m.id,
-                    m.android_version,
-                    m.android_api_level,
-                    m.release_version,
-                    m.channel,
-                    m.total_disk_bytes() / (1024 * 1024)
-                );
-            }
-        }
+        ImageAction::List => list_images(paths)?,
         ImageAction::Catalog { catalog_url } => {
             let mgr = make_image_manager(paths, catalog_url)?;
             let items = mgr.fetch_catalog().await?;
@@ -128,7 +113,84 @@ pub async fn handle_image(action: ImageAction) -> Result<()> {
                 manifest.id
             );
         }
+        ImageAction::ImportOffline { bundle_dir } => {
+            paths.ensure_all()?;
+            let manifest = import_offline_bundle(&paths, &bundle_dir).await?;
+            println!(
+                "Imported offline EROFS image '{}' (Android {}, v{}) into {}.",
+                manifest.id,
+                manifest.android_version,
+                manifest.release_version,
+                paths.image_dir(&manifest.id).display()
+            );
+        }
+        ImageAction::BuildManifest(args) => build_image_manifest(*args).await?,
     }
+    Ok(())
+}
+
+fn list_images(paths: CosmoDroidPaths) -> Result<()> {
+    let mgr = HttpImageManager::new(paths)?;
+    let installed = mgr.list_installed_manifests()?;
+    if installed.is_empty() {
+        println!(
+            "No Android images installed yet. Run `cosmodroid image catalog`, `cosmodroid image pull <image_id>`, or `cosmodroid image import-offline <dir>`."
+        );
+        return Ok(());
+    }
+    for m in installed {
+        println!(
+            "{:<24} | Android {} (API {}) | v{} | {:?} | {} MiB on disk",
+            m.id,
+            m.android_version,
+            m.android_api_level,
+            m.release_version,
+            m.channel,
+            m.total_disk_bytes() / (1024 * 1024)
+        );
+    }
+    Ok(())
+}
+
+async fn build_image_manifest(args: crate::BuildManifestArgs) -> Result<()> {
+    let release_version = Version::parse(&args.release_version)
+        .with_context(|| format!("invalid semver '{}'", args.release_version))?;
+    let channel = match args.channel.to_ascii_lowercase().as_str() {
+        "stable" => ImageChannel::Stable,
+        "beta" => ImageChannel::Beta,
+        "nightly" => ImageChannel::Nightly,
+        other => bail!("unknown channel '{other}' (expected stable, beta, or nightly)"),
+    };
+
+    let manifest = build_release_bundle(
+        &ErofsReleaseInput {
+            id: args.id,
+            name: args.name,
+            android_api_level: args.api_level,
+            android_version: args.android_version,
+            release_version,
+            channel,
+            primary_abi: AndroidAbi::X86_64,
+            supports_16k_pages: true,
+            kernel_path: args.kernel,
+            initrd_path: args.initrd,
+            system_erofs_path: args.system,
+            vendor_erofs_path: args.vendor,
+            download_base_url: args.base_url,
+            compress_zstd: args.compress_zstd,
+            zstd_level: args.zstd_level,
+        },
+        &args.out,
+    )
+    .await?;
+
+    println!(
+        "Built EROFS release manifest for '{}' ({} artifacts, {} bytes compressed) at {}",
+        manifest.id,
+        manifest.artifacts.len(),
+        manifest.total_download_bytes(),
+        args.out.display()
+    );
     Ok(())
 }
 
@@ -365,12 +427,19 @@ fn print_dry_run(
 
     let img_dir = paths.image_dir(&instance.image_id);
     let inst_dir = paths.instance_dir(instance.id);
+    let overlay_erofs_mounts = OverlayManager::new(paths.clone())
+        .and_then(|mgr| mgr.enabled_overlay_mounts())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(rec, path)| OverlayMount { id: rec.id, path })
+        .collect();
     let artifacts = LaunchArtifacts {
         kernel_path: img_dir.join("vmlinuz"),
         initrd_path: img_dir.join("initrd.img"),
         system_erofs_path: img_dir.join("system.erofs"),
         vendor_erofs_path: img_dir.join("vendor.erofs"),
         userdata_disk_path: inst_dir.join("userdata.qcow2"),
+        overlay_erofs_mounts,
         qmp_socket_path: paths.runtime_dir.join(format!("qmp-{}.sock", instance.id)),
         display_dbus_addr: Some(format!(
             "unix:path={}",

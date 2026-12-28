@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Phase 5 (AOSP x86_64 `EROFS` Image Pipeline, Offline Bundle Importer & Modular Overlays)
+- Added `cosmodroid-image::overlay` (`OverlayManager`) managing modular read-only `EROFS` overlays (`microG`, optional user-installed ARM translators, optional Google Services) with local/HTTP(S) `.erofs`/`.erofs.zst` installation, SHA-256 verification, enable/disable toggling, and atomic `registry.json` persistence.
+- Added `cosmodroid-image::builder` (`build_release_bundle`, `import_offline_bundle`) producing deterministic `manifest.json`, `catalog.json`, and `zstd`-compressed release artifacts plus one-command Offline All-in-One `EROFS` bundle importing.
+- Created open-source AOSP 15/16 `x86_64` VirtIO build pipeline under `image-builder/` (`BoardConfig.mk` with 16 KB page alignment readiness, `cosmodroid_x86_64.mk` with freeform windowing & embedded `cosmodroid-guest-agent`, `fstab.cosmodroid`, `init.cosmodroid.rc`, Linux 6.12+ `cosmodroid_virtio_defconfig`, `build-microg-overlay.sh`, `package-release.sh`, `.github/workflows/image-build.yml`, and `docs/IMAGE_PIPELINE.md`).
+- Extended `cosmodroid-hypervisor` (`OverlayMount` + `build_qemu_args`) to attach enabled read-only `EROFS` overlays as `virtio-blk` drives (`/dev/block/vdd+`) and advertise `androidboot.cosmodroid.overlays=...` on the kernel command line.
+- Wired `ImportOfflineImage`, `ListOverlays`, `InstallOverlay`, `SetOverlayEnabled`, and `RemoveOverlay` IPC requests into `cosmodroid-daemon`, added `cosmodroid image build-manifest|import-offline` and `cosmodroid overlay list|install|enable|disable|verify|remove` CLI commands, and added Offline Bundle Import + Modular Overlay Manager panels in `cosmodroid-ui`.
+
 ### Added — Phase 4 (Multi-Source Store Engine, Split-APK/XAPK Unpacker & One-Click Install)
 - Added `cosmodroid-core::shortcuts` atomic COSMIC / FreeDesktop `.desktop` launcher generator (`~/.local/share/applications/cosmodroid-app-<pkg>.desktop`) with cached app icon support.
 - Built pure-Rust, zero-codegen `Protobuf` wire codec (`cosmodroid-store::protobuf_wire`) decoding Google Play `FDFE` `ResponseWrapper` / `AndroidAppDeliveryData` responses with base APKs, Split-APK ABI slices, and `OBB` expansion files.

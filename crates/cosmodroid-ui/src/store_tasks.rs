@@ -473,12 +473,190 @@ impl CosmoDroidApp {
         )
     }
 
+    pub(crate) fn spawn_import_offline_image(&mut self) -> Task<cosmic::Action<Message>> {
+        let bundle_dir = self.state.offline_bundle_path_draft.trim().to_string();
+        if bundle_dir.is_empty() {
+            self.state.last_toast = Some("Önce çevrimdışı EROFS klasör yolunu girin.".into());
+            return Task::none();
+        }
+        let socket = self.paths.daemon_socket();
+        let paths = self.paths.clone();
+
+        Task::perform(
+            async move {
+                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui").await {
+                    return match client
+                        .call(DaemonRequest::ImportOfflineImage {
+                            bundle_dir: bundle_dir.clone(),
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::Ok => {
+                            Ok("Çevrimdışı EROFS imajı doğrulandı ve kuruldu.".into())
+                        }
+                        DaemonResponse::Error { message, .. } => Err(message),
+                        other => Err(format!("beklenmeyen yanıt: {other:?}")),
+                    };
+                }
+                let manifest =
+                    cosmodroid_image::import_offline_bundle(&paths, Path::new(&bundle_dir))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                Ok(format!(
+                    "Çevrimdışı imaj '{}' doğrulandı ve kuruldu.",
+                    manifest.id
+                ))
+            },
+            |res| cosmic::action::app(Message::ImageDownloadFinished(res)),
+        )
+    }
+
+    pub(crate) fn spawn_install_overlay(&mut self) -> Task<cosmic::Action<Message>> {
+        let id = self.state.overlay_id_draft.trim().to_string();
+        let source = self.state.overlay_source_draft.trim().to_string();
+        if id.is_empty() || source.is_empty() {
+            self.state.last_toast = Some("Overlay ID ve kaynak yolu/URL gereklidir.".into());
+            return Task::none();
+        }
+        let (kind, name) = match self.state.overlay_kind_index {
+            0 => ("microg".to_string(), format!("microG ({id})")),
+            1 => ("arm_translator".to_string(), format!("ARM Çevirici ({id})")),
+            _ => (
+                "google_services".to_string(),
+                format!("Google Services ({id})"),
+            ),
+        };
+        let socket = self.paths.daemon_socket();
+        let paths = self.paths.clone();
+
+        Task::perform(
+            async move {
+                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui").await {
+                    return match client
+                        .call(DaemonRequest::InstallOverlay {
+                            id,
+                            name,
+                            kind,
+                            version: "1.0.0".into(),
+                            description: "Modüler salt-okunur EROFS eklentisi".into(),
+                            source_path_or_url: source,
+                            expected_sha256: None,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::Overlays { items } => Ok(items),
+                        DaemonResponse::Error { message, .. } => Err(message),
+                        other => Err(format!("beklenmeyen yanıt: {other:?}")),
+                    };
+                }
+                let mgr =
+                    cosmodroid_image::OverlayManager::new(paths).map_err(|e| e.to_string())?;
+                let parsed =
+                    cosmodroid_image::parse_overlay_kind(&kind).map_err(|e| e.to_string())?;
+                let spec = cosmodroid_image::OverlayInstallSpec {
+                    id,
+                    name,
+                    kind: parsed,
+                    version: "1.0.0".into(),
+                    description: "Modüler salt-okunur EROFS eklentisi".into(),
+                    expected_sha256: None,
+                    enable_on_install: true,
+                };
+                if source.starts_with("http://") || source.starts_with("https://") {
+                    mgr.install_from_url(&spec, &source)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    mgr.install_from_local_file(&spec, Path::new(&source))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                list_local_overlay_summaries(&mgr)
+            },
+            |res| cosmic::action::app(Message::OverlaysUpdated(res)),
+        )
+    }
+
+    pub(crate) fn spawn_toggle_overlay(
+        &self,
+        id: String,
+        enabled: bool,
+    ) -> Task<cosmic::Action<Message>> {
+        let socket = self.paths.daemon_socket();
+        let paths = self.paths.clone();
+        Task::perform(
+            async move {
+                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui").await {
+                    return match client
+                        .call(DaemonRequest::SetOverlayEnabled { id, enabled })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::Overlays { items } => Ok(items),
+                        DaemonResponse::Error { message, .. } => Err(message),
+                        other => Err(format!("beklenmeyen yanıt: {other:?}")),
+                    };
+                }
+                let mgr =
+                    cosmodroid_image::OverlayManager::new(paths).map_err(|e| e.to_string())?;
+                mgr.set_enabled(&id, enabled).map_err(|e| e.to_string())?;
+                list_local_overlay_summaries(&mgr)
+            },
+            |res| cosmic::action::app(Message::OverlaysUpdated(res)),
+        )
+    }
+
+    pub(crate) fn spawn_remove_overlay(&self, id: String) -> Task<cosmic::Action<Message>> {
+        let socket = self.paths.daemon_socket();
+        let paths = self.paths.clone();
+        Task::perform(
+            async move {
+                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui").await {
+                    return match client
+                        .call(DaemonRequest::RemoveOverlay { id })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::Overlays { items } => Ok(items),
+                        DaemonResponse::Error { message, .. } => Err(message),
+                        other => Err(format!("beklenmeyen yanıt: {other:?}")),
+                    };
+                }
+                let mgr =
+                    cosmodroid_image::OverlayManager::new(paths).map_err(|e| e.to_string())?;
+                mgr.remove(&id).map_err(|e| e.to_string())?;
+                list_local_overlay_summaries(&mgr)
+            },
+            |res| cosmic::action::app(Message::OverlaysUpdated(res)),
+        )
+    }
+
     fn resolve_target_instance_id(&self) -> Option<uuid::Uuid> {
         self.state
             .viewport
             .active_instance_id
             .or_else(|| self.state.instances.first().map(|i| i.id))
     }
+}
+
+pub(crate) fn list_local_overlay_summaries(
+    mgr: &cosmodroid_image::OverlayManager,
+) -> Result<Vec<cosmodroid_proto::OverlaySummary>, String> {
+    let records = mgr.list().map_err(|e| e.to_string())?;
+    Ok(records
+        .into_iter()
+        .map(|r| cosmodroid_proto::OverlaySummary {
+            id: r.id,
+            name: r.name,
+            kind: cosmodroid_image::overlay_kind_code(r.kind).to_string(),
+            version: r.version,
+            description: r.description,
+            size_bytes: r.size_bytes,
+            enabled: r.enabled,
+        })
+        .collect())
 }
 
 #[allow(clippy::ptr_arg)]

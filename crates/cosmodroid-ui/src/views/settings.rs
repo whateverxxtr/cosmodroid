@@ -23,6 +23,7 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
 
     col = col.push(cosmic_theme_card(state));
     col = col.push(global_preferences_section(state));
+    col = col.push(modular_overlays_card(state));
     col = col.push(play_store_auth_card(state));
     col = col.push(doctor_report_card(state));
 
@@ -74,6 +75,98 @@ fn global_preferences_section(state: &UiState) -> Element<'_, Message> {
                 ),
         )
         .into()
+}
+
+fn modular_overlays_card(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
+    let mut col = widget::column::with_capacity(state.installed_overlays.len() + 5)
+        .push(widget::text::title4(
+            "Modüler EROFS Eklentileri (microG & İsteğe Bağlı Çeviriciler)",
+        ))
+        .push(widget::text::caption(
+            "Salt-okunur overlay katmanları ana GPL-3.0 Android imajını değiştirmeden VM açılışında takılır.",
+        ))
+        .spacing(sp.space_xs);
+
+    if state.installed_overlays.is_empty() {
+        col = col.push(widget::text::body(
+            "Yüklü overlay yok. Açık kaynak microG veya kendi sağladığınız ARM çevirici .erofs/.zst paketini aşağıdan ekleyebilirsiniz.",
+        ));
+    } else {
+        for ov in &state.installed_overlays {
+            let id_toggle = ov.id.clone();
+            let id_remove = ov.id.clone();
+            col = col.push(
+                widget::row::with_capacity(4)
+                    .push(widget::text::body(format!(
+                        "{} ({}) • {} • v{} • {} KiB",
+                        ov.name,
+                        ov.id,
+                        ov.kind,
+                        ov.version,
+                        ov.size_bytes / 1024
+                    )))
+                    .push(h_spacer())
+                    .push(
+                        widget::toggler(ov.enabled)
+                            .on_toggle(move |v| Message::ToggleOverlay(id_toggle.clone(), v)),
+                    )
+                    .push(
+                        widget::button::destructive("Kaldır")
+                            .on_press(Message::RemoveOverlay(id_remove)),
+                    )
+                    .spacing(sp.space_s)
+                    .align_y(Alignment::Center),
+            );
+        }
+    }
+
+    let kind_row = widget::row::with_capacity(3)
+        .push(kind_btn(
+            "microG (Açık Kaynak)",
+            state.overlay_kind_index == 0,
+            0,
+        ))
+        .push(kind_btn("ARM Çevirici", state.overlay_kind_index == 1, 1))
+        .push(kind_btn(
+            "Google Services",
+            state.overlay_kind_index == 2,
+            2,
+        ))
+        .spacing(sp.space_xs);
+
+    let add_row = widget::row::with_capacity(3)
+        .push(
+            widget::text_input("Overlay ID (örn. microg-0.3.6)", &state.overlay_id_draft)
+                .on_input(Message::OverlayIdChanged)
+                .width(Length::FillPortion(2)),
+        )
+        .push(
+            widget::text_input(
+                "Yerel .erofs/.zst yolu veya HTTP(S) URL...",
+                &state.overlay_source_draft,
+            )
+            .on_input(Message::OverlaySourceChanged)
+            .width(Length::FillPortion(4)),
+        )
+        .push(widget::button::suggested("Overlay Ekle").on_press(Message::SubmitInstallOverlay))
+        .spacing(sp.space_s)
+        .align_y(Alignment::Center);
+
+    col = col.push(kind_row).push(add_row);
+    cosmic_card(col)
+}
+
+fn kind_btn(label: &str, selected: bool, idx: usize) -> Element<'_, Message> {
+    if selected {
+        widget::button::suggested(label)
+            .on_press(Message::OverlayKindSelected(idx))
+            .into()
+    } else {
+        widget::button::standard(label)
+            .on_press(Message::OverlayKindSelected(idx))
+            .into()
+    }
 }
 
 fn play_store_auth_card(state: &UiState) -> Element<'_, Message> {

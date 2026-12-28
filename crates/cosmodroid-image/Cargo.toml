@@ -12,10 +12,12 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 cosmodroid-core.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 reqwest.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -25,6 +27,4 @@ tracing.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
-semver.workspace = true
 uuid.workspace = true

@@ -1,0 +1,347 @@
+//! Deterministic `EROFS` release manifest builder (`manifest.json` + `catalog.json`) and
+//! Offline All-in-One bundle importer.
+//!
+//! Powers both the automated AOSP 15/16 `x86_64` `EROFS` release pipeline (`image-builder/`)
+//! and offline portable `CosmoDroid` image imports.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use cosmodroid_core::{
+    AndroidAbi, ArtifactRole, CosmoDroidPaths, ImageArtifact, ImageChannel, ImageManifest,
+};
+use semver::Version;
+
+use crate::downloader::ImageCatalog;
+use crate::{ImageError, compute_sha256_file, verify_installed_image};
+
+/// Input parameters describing a locally built AOSP `x86_64` `EROFS` image set.
+#[derive(Debug, Clone)]
+pub struct ErofsReleaseInput {
+    pub id: String,
+    pub name: String,
+    pub android_api_level: u32,
+    pub android_version: String,
+    pub release_version: Version,
+    pub channel: ImageChannel,
+    pub primary_abi: AndroidAbi,
+    pub supports_16k_pages: bool,
+    pub kernel_path: PathBuf,
+    pub initrd_path: PathBuf,
+    pub system_erofs_path: PathBuf,
+    pub vendor_erofs_path: PathBuf,
+    /// Base download URL prefix written into `manifest.json` (e.g. GitHub Releases URL).
+    pub download_base_url: String,
+    /// When `true`, compresses each artifact into `<filename>.zst` inside `output_dir`.
+    pub compress_zstd: bool,
+    /// `zstd` compression level (`1..=19`, recommended `3` for dev, `15..=19` for releases).
+    pub zstd_level: i32,
+}
+
+/// Packages built boot/EROFS files into `output_dir`, computes uncompressed `SHA-256` digests,
+/// optionally compresses with `zstd`, and writes `manifest.json` + `catalog.json`.
+pub async fn build_release_bundle(
+    input: &ErofsReleaseInput,
+    output_dir: &Path,
+) -> Result<ImageManifest, ImageError> {
+    tokio::fs::create_dir_all(output_dir)
+        .await
+        .map_err(|source| ImageError::Io {
+            path: output_dir.to_path_buf(),
+            source,
+        })?;
+
+    let specs = [
+        (ArtifactRole::BootKernel, "vmlinuz", &input.kernel_path),
+        (ArtifactRole::Initrd, "initrd.img", &input.initrd_path),
+        (
+            ArtifactRole::SystemErofs,
+            "system.erofs",
+            &input.system_erofs_path,
+        ),
+        (
+            ArtifactRole::VendorErofs,
+            "vendor.erofs",
+            &input.vendor_erofs_path,
+        ),
+    ];
+
+    let base_url = input.download_base_url.trim_end_matches('/');
+    let mut artifacts = Vec::with_capacity(specs.len());
+
+    for (role, filename, src_path) in specs {
+        if !src_path.is_file() {
+            return Err(ImageError::MissingArtifact(src_path.clone()));
+        }
+
+        let sha256 = compute_sha256_file(src_path).await?;
+        let uncompressed_bytes = tokio::fs::metadata(src_path)
+            .await
+            .map_err(|source| ImageError::Io {
+                path: src_path.clone(),
+                source,
+            })?
+            .len();
+
+        let (remote_name, compressed_bytes) = if input.compress_zstd {
+            let zst_name = format!("{filename}.zst");
+            let dst = output_dir.join(&zst_name);
+            let src_owned = src_path.clone();
+            let dst_owned = dst.clone();
+            let level = input.zstd_level.clamp(1, 19);
+            let size = tokio::task::spawn_blocking(move || {
+                compress_file_zstd(&src_owned, &dst_owned, level)
+            })
+            .await
+            .map_err(|err| ImageError::Decompress {
+                path: dst.clone(),
+                reason: err.to_string(),
+            })??;
+            (zst_name, size)
+        } else {
+            let dst = output_dir.join(filename);
+            if dst != *src_path {
+                tokio::fs::copy(src_path, &dst)
+                    .await
+                    .map_err(|source| ImageError::Io { path: dst, source })?;
+            }
+            (filename.to_string(), uncompressed_bytes)
+        };
+
+        let download_url = if base_url.is_empty() {
+            remote_name
+        } else {
+            format!("{base_url}/{remote_name}")
+        };
+
+        artifacts.push(ImageArtifact {
+            role,
+            filename: filename.to_string(),
+            download_url,
+            sha256,
+            compressed_bytes,
+            uncompressed_bytes,
+        });
+    }
+
+    let manifest = ImageManifest {
+        id: input.id.clone(),
+        name: input.name.clone(),
+        android_api_level: input.android_api_level,
+        android_version: input.android_version.clone(),
+        release_version: input.release_version.clone(),
+        channel: input.channel,
+        primary_abi: input.primary_abi,
+        supports_16k_pages: input.supports_16k_pages,
+        published_at: Utc::now(),
+        artifacts,
+    };
+
+    write_json_atomic(&output_dir.join("manifest.json"), &manifest)?;
+    let catalog = ImageCatalog {
+        schema_version: 1,
+        images: vec![manifest.clone()],
+    };
+    write_json_atomic(&output_dir.join("catalog.json"), &catalog)?;
+
+    Ok(manifest)
+}
+
+/// Imports an **Offline All-in-One `EROFS` Bundle** directory (`manifest.json` + either raw or
+/// `.zst` artifacts) into `paths.image_dir(&manifest.id)` and verifies every `SHA-256` digest.
+pub async fn import_offline_bundle(
+    paths: &CosmoDroidPaths,
+    bundle_dir: &Path,
+) -> Result<ImageManifest, ImageError> {
+    let manifest_path = bundle_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Err(ImageError::MissingArtifact(manifest_path));
+    }
+
+    let raw = tokio::fs::read_to_string(&manifest_path)
+        .await
+        .map_err(|source| ImageError::Io {
+            path: manifest_path.clone(),
+            source,
+        })?;
+    let manifest: ImageManifest =
+        serde_json::from_str(&raw).map_err(|err| ImageError::ManifestParse {
+            path: manifest_path,
+            reason: err.to_string(),
+        })?;
+
+    let target_dir = paths.image_dir(&manifest.id);
+    tokio::fs::create_dir_all(&target_dir)
+        .await
+        .map_err(|source| ImageError::Io {
+            path: target_dir.clone(),
+            source,
+        })?;
+
+    for artifact in &manifest.artifacts {
+        let raw_candidate = bundle_dir.join(&artifact.filename);
+        let zst_candidate = bundle_dir.join(format!("{}.zst", artifact.filename));
+        let dst = target_dir.join(&artifact.filename);
+
+        if raw_candidate.is_file() {
+            tokio::fs::copy(&raw_candidate, &dst)
+                .await
+                .map_err(|source| ImageError::Io { path: dst, source })?;
+        } else if zst_candidate.is_file() {
+            let src = zst_candidate.clone();
+            let dst_clone = dst.clone();
+            tokio::task::spawn_blocking(move || decompress_file_zstd(&src, &dst_clone))
+                .await
+                .map_err(|err| ImageError::Decompress {
+                    path: zst_candidate,
+                    reason: err.to_string(),
+                })??;
+        } else {
+            return Err(ImageError::MissingArtifact(raw_candidate));
+        }
+    }
+
+    verify_installed_image(paths, &manifest).await?;
+    write_json_atomic(&target_dir.join("manifest.json"), &manifest)?;
+    Ok(manifest)
+}
+
+fn compress_file_zstd(src: &Path, dst: &Path, level: i32) -> Result<u64, ImageError> {
+    let mut input = fs::File::open(src).map_err(|source| ImageError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    let output = fs::File::create(dst).map_err(|source| ImageError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+    let mut encoder =
+        zstd::stream::write::Encoder::new(output, level).map_err(|err| ImageError::Decompress {
+            path: dst.to_path_buf(),
+            reason: err.to_string(),
+        })?;
+    io::copy(&mut input, &mut encoder).map_err(|err| ImageError::Decompress {
+        path: dst.to_path_buf(),
+        reason: err.to_string(),
+    })?;
+    encoder.finish().map_err(|err| ImageError::Decompress {
+        path: dst.to_path_buf(),
+        reason: err.to_string(),
+    })?;
+    let len = fs::metadata(dst)
+        .map_err(|source| ImageError::Io {
+            path: dst.to_path_buf(),
+            source,
+        })?
+        .len();
+    Ok(len)
+}
+
+fn decompress_file_zstd(src: &Path, dst: &Path) -> Result<(), ImageError> {
+    let input = fs::File::open(src).map_err(|source| ImageError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    let mut decoder =
+        zstd::stream::read::Decoder::new(input).map_err(|err| ImageError::Decompress {
+            path: src.to_path_buf(),
+            reason: err.to_string(),
+        })?;
+    let mut output = fs::File::create(dst).map_err(|source| ImageError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+    io::copy(&mut decoder, &mut output).map_err(|err| ImageError::Decompress {
+        path: src.to_path_buf(),
+        reason: err.to_string(),
+    })?;
+    Ok(())
+}
+
+fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), ImageError> {
+    let body = serde_json::to_vec_pretty(value).map_err(|err| ImageError::ManifestParse {
+        path: path.to_path_buf(),
+        reason: err.to_string(),
+    })?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, body).map_err(|source| ImageError::Io {
+        path: tmp.clone(),
+        source,
+    })?;
+    fs::rename(&tmp, path).map_err(|source| ImageError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HttpImageManager;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn builds_zstd_release_bundle_and_imports_offline_with_sha256_check() {
+        let root = std::env::temp_dir().join(format!("cd-bld-{}", Uuid::new_v4()));
+        let raw_dir = root.join("raw");
+        let dist_dir = root.join("dist");
+        tokio::fs::create_dir_all(&raw_dir).await.unwrap();
+
+        let kernel = raw_dir.join("vmlinuz");
+        let initrd = raw_dir.join("initrd.img");
+        let system = raw_dir.join("system.erofs");
+        let vendor = raw_dir.join("vendor.erofs");
+        tokio::fs::write(&kernel, b"fake-linux-6.12-virtio-kernel")
+            .await
+            .unwrap();
+        tokio::fs::write(&initrd, b"fake-initrd-erofs-mounter")
+            .await
+            .unwrap();
+        tokio::fs::write(&system, vec![0x42u8; 4096]).await.unwrap();
+        tokio::fs::write(&vendor, vec![0x24u8; 2048]).await.unwrap();
+
+        let manifest = build_release_bundle(
+            &ErofsReleaseInput {
+                id: "aosp-15-x86_64".into(),
+                name: "CosmoDroid AOSP 15 x86_64 VirtIO".into(),
+                android_api_level: 35,
+                android_version: "15".into(),
+                release_version: Version::new(0, 5, 0),
+                channel: ImageChannel::Stable,
+                primary_abi: AndroidAbi::X86_64,
+                supports_16k_pages: true,
+                kernel_path: kernel,
+                initrd_path: initrd,
+                system_erofs_path: system,
+                vendor_erofs_path: vendor,
+                download_base_url: "https://example.invalid/releases/v0.5.0".into(),
+                compress_zstd: true,
+                zstd_level: 3,
+            },
+            &dist_dir,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(manifest.artifacts.len(), 4);
+        assert!(dist_dir.join("manifest.json").is_file());
+        assert!(dist_dir.join("catalog.json").is_file());
+        assert!(dist_dir.join("system.erofs.zst").is_file());
+
+        // Import as an Offline All-in-One bundle and confirm boot files resolve cleanly
+        let paths = CosmoDroidPaths::under_root(root.join("installed"));
+        paths.ensure_all().unwrap();
+        let imported = import_offline_bundle(&paths, &dist_dir).await.unwrap();
+        assert_eq!(imported.id, "aosp-15-x86_64");
+
+        let mgr = HttpImageManager::new(paths).unwrap();
+        let boot = mgr.resolve_boot_files("aosp-15-x86_64").unwrap();
+        assert!(boot.system_erofs_path.is_file());
+        assert!(boot.vendor_erofs_path.is_file());
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+}

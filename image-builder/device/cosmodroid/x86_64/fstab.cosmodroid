@@ -1,0 +1,8 @@
+# CosmoDroid KVM/VirtIO Android Guest fstab
+# Shared read-only EROFS partitions + per-instance CoW qcow2 userdata + virtio-fs host share
+#
+# <src>              <mnt_point>      <type>    <mnt_flags>                                 <fs_mgr_flags>
+/dev/block/vda       /system          erofs     ro                                          wait,first_stage_mount
+/dev/block/vdb       /vendor          erofs     ro                                          wait,first_stage_mount
+/dev/block/vdc       /data            f2fs      noatime,nosuid,nodev,discard,inlinecrypt    wait,check,formattable
+cosmodroid_share     /mnt/cosmodroid  virtiofs  rw,nosuid,nodev,noexec                      wait,nofail

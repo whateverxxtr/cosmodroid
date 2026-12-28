@@ -256,6 +256,14 @@ fn verify_launch_files(artifacts: &LaunchArtifacts) -> Result<(), HypervisorErro
             });
         }
     }
+    for overlay in &artifacts.overlay_erofs_mounts {
+        if !overlay.path.is_file() {
+            return Err(HypervisorError::MissingArtifact {
+                role: format!("overlay:{}", overlay.id),
+                path: overlay.path.clone(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -268,6 +276,20 @@ pub fn build_qemu_args(
     config
         .validate()
         .map_err(|e| HypervisorError::InvalidConfig(e.to_string()))?;
+
+    let mut cmdline = format!(
+        "console=ttyS0 androidboot.hardware=cosmodroid androidboot.selinux=permissive cosmodroid.dpi={} cosmodroid.width={} cosmodroid.height={}",
+        config.display.dpi, config.display.width, config.display.height
+    );
+    if !artifacts.overlay_erofs_mounts.is_empty() {
+        let ids: Vec<&str> = artifacts
+            .overlay_erofs_mounts
+            .iter()
+            .map(|o| o.id.as_str())
+            .collect();
+        cmdline.push_str(" androidboot.cosmodroid.overlays=");
+        cmdline.push_str(&ids.join(","));
+    }
 
     let mut args = vec![
         "-name".into(),
@@ -290,10 +312,7 @@ pub fn build_qemu_args(
         "-initrd".into(),
         artifacts.initrd_path.display().to_string(),
         "-append".into(),
-        format!(
-            "console=ttyS0 androidboot.hardware=cosmodroid androidboot.selinux=permissive cosmodroid.dpi={} cosmodroid.width={} cosmodroid.height={}",
-            config.display.dpi, config.display.width, config.display.height
-        ),
+        cmdline,
         "-drive".into(),
         format!(
             "file={},format=raw,if=virtio,readonly=on",
@@ -309,6 +328,17 @@ pub fn build_qemu_args(
             "file={},format=qcow2,if=virtio,discard=unmap",
             artifacts.userdata_disk_path.display()
         ),
+    ];
+
+    for overlay in &artifacts.overlay_erofs_mounts {
+        args.push("-drive".into());
+        args.push(format!(
+            "file={},format=raw,if=virtio,readonly=on",
+            overlay.path.display()
+        ));
+    }
+
+    args.extend([
         "-device".into(),
         format!("vhost-vsock-pci,guest-cid={}", config.vsock_cid),
         "-device".into(),
@@ -321,7 +351,7 @@ pub fn build_qemu_args(
             artifacts.qmp_socket_path.display()
         ),
         "-nodefaults".into(),
-    ];
+    ]);
 
     push_gpu_and_display_args(&mut args, config, artifacts);
     push_audio_net_fs_args(&mut args, config, artifacts);
@@ -414,6 +444,7 @@ mod tests {
             system_erofs_path: PathBuf::from("/images/system.erofs"),
             vendor_erofs_path: PathBuf::from("/images/vendor.erofs"),
             userdata_disk_path: PathBuf::from("/instances/1/userdata.qcow2"),
+            overlay_erofs_mounts: Vec::new(),
             qmp_socket_path: PathBuf::from("/run/cosmodroid/qmp-1.sock"),
             display_dbus_addr: Some("unix:path=/run/cosmodroid/display-1.sock".into()),
             virtiofs_socket_path: Some(PathBuf::from("/run/cosmodroid/fs-1.sock")),
@@ -435,6 +466,32 @@ mod tests {
         assert!(joined.contains("pipewire,id=snd0"));
         assert!(joined.contains("vhost-user-fs-pci,chardev=charfs0,tag=cosmodroid_share"));
         assert!(joined.contains("dbus,addr=unix:path=/run/cosmodroid/display-1.sock,gl=on"));
+    }
+
+    #[test]
+    fn qemu_args_attach_readonly_erofs_overlays_and_cmdline_list() {
+        let cfg = InstanceConfig::new_default("MicroG Gaming", "aosp-15", 14);
+        let mut artifacts = sample_artifacts(GpuBackend::Venus);
+        artifacts.overlay_erofs_mounts = vec![
+            crate::OverlayMount {
+                id: "microg-0.3.6".into(),
+                path: PathBuf::from("/overlays/microg-0.3.6.erofs"),
+            },
+            crate::OverlayMount {
+                id: "arm-translator".into(),
+                path: PathBuf::from("/overlays/arm-translator.erofs"),
+            },
+        ];
+
+        let args = build_qemu_args(&cfg, &artifacts).unwrap();
+        let joined = args.join(" ");
+        assert!(joined.contains("androidboot.cosmodroid.overlays=microg-0.3.6,arm-translator"));
+        assert!(
+            joined.contains("file=/overlays/microg-0.3.6.erofs,format=raw,if=virtio,readonly=on")
+        );
+        assert!(
+            joined.contains("file=/overlays/arm-translator.erofs,format=raw,if=virtio,readonly=on")
+        );
     }
 
     #[test]

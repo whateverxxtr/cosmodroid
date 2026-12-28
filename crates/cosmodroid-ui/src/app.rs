@@ -13,10 +13,10 @@ use cosmodroid_core::{
 };
 use cosmodroid_daemon::DaemonClient;
 use cosmodroid_doctor::{HostReport, run_diagnostics};
-use cosmodroid_image::HttpImageManager;
+use cosmodroid_image::{HttpImageManager, OverlayManager};
 use cosmodroid_proto::{
-    AppUpdateInfo, DaemonEvent, DaemonRequest, DaemonResponse, InstanceSummary, StoreDetailsInfo,
-    StoreSearchSummary,
+    AppUpdateInfo, DaemonEvent, DaemonRequest, DaemonResponse, InstanceSummary, OverlaySummary,
+    StoreDetailsInfo, StoreSearchSummary,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -65,7 +65,16 @@ pub enum Message {
     DaemonPolled(Result<DaemonSnapshot, String>),
     DaemonEventReceived(DaemonEvent),
     DownloadDefaultImage,
+    OfflineBundlePathChanged(String),
+    SubmitImportOfflineImage,
     ImageDownloadFinished(Result<String, String>),
+    OverlayIdChanged(String),
+    OverlaySourceChanged(String),
+    OverlayKindSelected(usize),
+    SubmitInstallOverlay,
+    ToggleOverlay(String, bool),
+    RemoveOverlay(String),
+    OverlaysUpdated(Result<Vec<OverlaySummary>, String>),
     StartInstance(Uuid),
     StopInstance(Uuid),
     PauseInstance(Uuid),
@@ -193,6 +202,10 @@ impl cosmic::Application for CosmoDroidApp {
         let installed_images = HttpImageManager::new(paths.clone())
             .and_then(|mgr| mgr.list_installed_manifests())
             .unwrap_or_default();
+        let installed_overlays = OverlayManager::new(paths.clone())
+            .ok()
+            .and_then(|mgr| crate::store_tasks::list_local_overlay_summaries(&mgr).ok())
+            .unwrap_or_default();
         let host_report = run_diagnostics();
 
         let active_instance_id = instances.first().map(|i| i.id);
@@ -226,6 +239,11 @@ impl cosmic::Application for CosmoDroidApp {
             checking_updates: false,
             play_auth: PlayAuthUiState::default(),
             dispenser_url_draft,
+            installed_overlays,
+            overlay_id_draft: String::new(),
+            overlay_source_draft: String::new(),
+            overlay_kind_index: 0,
+            offline_bundle_path_draft: String::new(),
             last_toast: None,
         };
 
@@ -364,6 +382,10 @@ impl cosmic::Application for CosmoDroidApp {
             ),
             Message::RefreshDaemon => self.spawn_daemon_poll(),
             Message::DownloadDefaultImage => self.spawn_image_download(),
+            Message::SubmitImportOfflineImage => self.spawn_import_offline_image(),
+            Message::SubmitInstallOverlay => self.spawn_install_overlay(),
+            Message::ToggleOverlay(id, enabled) => self.spawn_toggle_overlay(id, enabled),
+            Message::RemoveOverlay(id) => self.spawn_remove_overlay(id),
             Message::StartInstance(id) => self.spawn_instance_rpc(
                 id,
                 DaemonRequest::StartInstance {
@@ -443,6 +465,11 @@ impl CosmoDroidApp {
             Message::DaemonPolled(res) => self.on_daemon_polled(res),
             Message::DaemonEventReceived(evt) => self.on_daemon_event(evt),
             Message::ImageDownloadFinished(res) => self.on_image_download_finished(res),
+            Message::OfflineBundlePathChanged(p) => self.state.offline_bundle_path_draft = p,
+            Message::OverlayIdChanged(id) => self.state.overlay_id_draft = id,
+            Message::OverlaySourceChanged(src) => self.state.overlay_source_draft = src,
+            Message::OverlayKindSelected(idx) => self.state.overlay_kind_index = idx,
+            Message::OverlaysUpdated(res) => self.on_overlays_updated(res),
             Message::InstanceActionFinished(Err(err)) => {
                 self.state.last_toast = Some(err.clone());
                 self.state.viewport.status_banner = err;
@@ -496,6 +523,23 @@ impl CosmoDroidApp {
             Message::DismissToast => self.state.last_toast = None,
             Message::OpenUrl(url) => self.state.last_toast = Some(format!("Bağlantı: {url}")),
             _ => {}
+        }
+    }
+
+    fn on_overlays_updated(&mut self, res: Result<Vec<OverlaySummary>, String>) {
+        match res {
+            Ok(items) => {
+                let count = items.len();
+                self.state.installed_overlays = items;
+                self.state.overlay_id_draft.clear();
+                self.state.overlay_source_draft.clear();
+                self.state.last_toast = Some(format!(
+                    "Modüler overlay listesi güncellendi ({count} kayıt)."
+                ));
+            }
+            Err(err) => {
+                self.state.last_toast = Some(format!("Overlay işlemi başarısız: {err}"));
+            }
         }
     }
 

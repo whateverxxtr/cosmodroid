@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use cosmodroid_core::{DeviceProfile, GlobalConfig, ImageManifest, InstanceConfig, Orientation};
 use cosmodroid_doctor::HostReport;
-use cosmodroid_proto::{AppUpdateInfo, InstanceSummary, StoreDetailsInfo, StoreSearchSummary};
+use cosmodroid_proto::{
+    AppUpdateInfo, InstanceSummary, OverlaySummary, StoreDetailsInfo, StoreSearchSummary,
+};
 use cosmodroid_store::{CompatibilityBadge, StoreAppDetails, StoreSource};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -194,6 +196,11 @@ pub struct UiState {
     pub checking_updates: bool,
     pub play_auth: PlayAuthUiState,
     pub dispenser_url_draft: String,
+    pub installed_overlays: Vec<OverlaySummary>,
+    pub overlay_id_draft: String,
+    pub overlay_source_draft: String,
+    pub overlay_kind_index: usize,
+    pub offline_bundle_path_draft: String,
     pub last_toast: Option<String>,
 }
 
@@ -376,6 +383,11 @@ mod tests {
             checking_updates: false,
             play_auth: PlayAuthUiState::default(),
             dispenser_url_draft: String::new(),
+            installed_overlays: Vec::new(),
+            overlay_id_draft: String::new(),
+            overlay_source_draft: String::new(),
+            overlay_kind_index: 0,
+            offline_bundle_path_draft: String::new(),
             last_toast: None,
         }
     }

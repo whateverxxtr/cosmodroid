@@ -1213,6 +1213,7 @@ dependencies = [
  "cosmodroid-proto",
  "cosmodroid-store",
  "ron 0.8.1",
+ "semver",
  "serde_json",
  "tokio",
  "tracing-subscriber",

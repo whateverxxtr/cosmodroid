@@ -90,6 +90,18 @@ pub struct AppUpdateInfo {
     pub source: String,
 }
 
+/// Summary of an installed read-only modular `EROFS` overlay (`microG`, ARM translator, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlaySummary {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub version: String,
+    pub description: String,
+    pub size_bytes: u64,
+    pub enabled: bool,
+}
+
 /// Requests sent from the `libcosmic` UI or `cosmodroid` CLI to the local daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -122,6 +134,26 @@ pub enum DaemonRequest {
     },
     DownloadImage {
         image_id: String,
+    },
+    ImportOfflineImage {
+        bundle_dir: String,
+    },
+    ListOverlays,
+    InstallOverlay {
+        id: String,
+        name: String,
+        kind: String,
+        version: String,
+        description: String,
+        source_path_or_url: String,
+        expected_sha256: Option<String>,
+    },
+    SetOverlayEnabled {
+        id: String,
+        enabled: bool,
+    },
+    RemoveOverlay {
+        id: String,
     },
     SearchStore {
         query: String,
@@ -224,6 +256,9 @@ pub enum DaemonResponse {
         email: Option<String>,
         is_anonymous: bool,
         dispenser_url: Option<String>,
+    },
+    Overlays {
+        items: Vec<OverlaySummary>,
     },
     Ok,
     Error {

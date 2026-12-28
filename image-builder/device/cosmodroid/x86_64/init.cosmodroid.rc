@@ -1,0 +1,36 @@
+# CosmoDroid AOSP Guest Init Script
+# Mounts modular read-only EROFS overlays (/dev/block/vdd..vdz) and launches
+# the static Rust cosmodroid-guest-agent over AF_VSOCK (port 5500).
+
+on early-init
+    mkdir /mnt/cosmodroid 0770 root system
+    mkdir /mnt/cosmodroid/overlays 0755 root system
+
+on fs
+    mount_all /vendor/etc/fstab.cosmodroid --early
+
+on late-fs
+    mount_all /vendor/etc/fstab.cosmodroid --late
+    # Mount optional modular read-only EROFS overlays (microG, user ARM translator, etc.)
+    exec - root root -- /vendor/bin/sh -c '
+        idx=0
+        for dev in /dev/block/vdd /dev/block/vde /dev/block/vdf /dev/block/vdg; do
+            if [ -b "$dev" ]; then
+                mnt="/mnt/cosmodroid/overlays/slot_${idx}"
+                mkdir -p "$mnt"
+                mount -t erofs -o ro "$dev" "$mnt" || true
+                idx=$((idx + 1))
+            fi
+        done
+    '
+
+on property:sys.boot_completed=1
+    start cosmodroid_guest_agent
+
+service cosmodroid_guest_agent /vendor/bin/cosmodroid-guest-agent --port 5500
+    class late_start
+    user root
+    group root system inet
+    seclabel u:r:su:s0
+    oneshot
+    disabled

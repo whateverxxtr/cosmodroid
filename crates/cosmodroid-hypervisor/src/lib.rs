@@ -55,6 +55,13 @@ pub enum HypervisorError {
     Io(#[from] std::io::Error),
 }
 
+/// Single read-only modular `EROFS` overlay image mounted into the Android VM (`/dev/block/vd*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayMount {
+    pub id: String,
+    pub path: PathBuf,
+}
+
 /// Resolved host-side disk and socket paths required to boot an Android VM instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchArtifacts {
@@ -63,6 +70,8 @@ pub struct LaunchArtifacts {
     pub system_erofs_path: PathBuf,
     pub vendor_erofs_path: PathBuf,
     pub userdata_disk_path: PathBuf,
+    /// Optional read-only `EROFS` overlay modules (`microG`, ARM translator, etc.).
+    pub overlay_erofs_mounts: Vec<OverlayMount>,
     pub qmp_socket_path: PathBuf,
     pub display_dbus_addr: Option<String>,
     pub virtiofs_socket_path: Option<PathBuf>,
