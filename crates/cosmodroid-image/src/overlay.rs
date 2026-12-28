@@ -29,7 +29,28 @@ pub struct OverlayRecord {
     pub sha256: String,
     pub size_bytes: u64,
     pub enabled: bool,
+    /// Optional minimum Android API level required by this overlay (inclusive).
+    #[serde(default)]
+    pub min_api: Option<u32>,
+    /// Optional maximum Android API level supported by this overlay (inclusive).
+    #[serde(default)]
+    pub max_api: Option<u32>,
     pub installed_at: DateTime<Utc>,
+}
+
+impl OverlayRecord {
+    /// Returns `true` when this overlay is compatible with `android_api_level`.
+    pub const fn is_compatible_with_api(&self, android_api_level: u32) -> bool {
+        let meets_min = match self.min_api {
+            Some(min) => android_api_level >= min,
+            None => true,
+        };
+        let meets_max = match self.max_api {
+            Some(max) => android_api_level <= max,
+            None => true,
+        };
+        meets_min && meets_max
+    }
 }
 
 /// On-disk registry stored at `<overlays_dir>/registry.json`.
@@ -50,6 +71,8 @@ pub struct OverlayInstallSpec {
     pub description: String,
     pub expected_sha256: Option<String>,
     pub enable_on_install: bool,
+    pub min_api: Option<u32>,
+    pub max_api: Option<u32>,
 }
 
 /// Manages modular read-only overlay images under [`CosmoDroidPaths::overlays_dir`].
@@ -103,6 +126,24 @@ impl OverlayManager {
         Ok(mounts)
     }
 
+    /// Returns enabled overlays compatible with `android_api_level` and not excluded in
+    /// `disabled_ids` for a specific VM instance.
+    pub fn compatible_overlays_for(
+        &self,
+        android_api_level: u32,
+        disabled_ids: &[String],
+    ) -> Result<Vec<(OverlayRecord, PathBuf)>, ImageError> {
+        let mut mounts = Vec::new();
+        for (rec, path) in self.enabled_overlay_mounts()? {
+            if rec.is_compatible_with_api(android_api_level)
+                && !disabled_ids.iter().any(|id| id == &rec.id)
+            {
+                mounts.push((rec, path));
+            }
+        }
+        Ok(mounts)
+    }
+
     /// Installs a read-only overlay image from a local `.erofs`, `.img`, or `.erofs.zst` file.
     pub async fn install_from_local_file(
         &self,
@@ -110,6 +151,7 @@ impl OverlayManager {
         source_path: &Path,
     ) -> Result<OverlayRecord, ImageError> {
         validate_overlay_id(&spec.id)?;
+        validate_api_range(spec.min_api, spec.max_api)?;
         if !source_path.is_file() {
             return Err(ImageError::MissingArtifact(source_path.to_path_buf()));
         }
@@ -158,6 +200,7 @@ impl OverlayManager {
         url: &str,
     ) -> Result<OverlayRecord, ImageError> {
         validate_overlay_id(&spec.id)?;
+        validate_api_range(spec.min_api, spec.max_api)?;
         let target_dir = self.paths.overlays_dir().join(&spec.id);
         tokio::fs::create_dir_all(&target_dir)
             .await
@@ -253,6 +296,22 @@ impl OverlayManager {
         let Some(rec) = reg.overlays.iter().find(|o| o.id == id) else {
             return Err(ImageError::OverlayNotFound(id.to_string()));
         };
+        self.verify_record(rec).await
+    }
+
+    /// Re-verifies the `SHA-256` checksum of every installed overlay image on disk,
+    /// returning the sorted list of verified overlay IDs.
+    pub async fn verify_all(&self) -> Result<Vec<String>, ImageError> {
+        let items = self.list()?;
+        let mut verified = Vec::with_capacity(items.len());
+        for rec in &items {
+            self.verify_record(rec).await?;
+            verified.push(rec.id.clone());
+        }
+        Ok(verified)
+    }
+
+    async fn verify_record(&self, rec: &OverlayRecord) -> Result<(), ImageError> {
         let path = self.overlay_file_path(rec);
         if !path.is_file() {
             return Err(ImageError::MissingArtifact(path));
@@ -328,6 +387,8 @@ impl OverlayManager {
             sha256: actual_sha,
             size_bytes,
             enabled: spec.enable_on_install,
+            min_api: spec.min_api,
+            max_api: spec.max_api,
             installed_at: Utc::now(),
         };
 
@@ -413,6 +474,17 @@ fn validate_overlay_id(id: &str) -> Result<(), ImageError> {
     Ok(())
 }
 
+fn validate_api_range(min_api: Option<u32>, max_api: Option<u32>) -> Result<(), ImageError> {
+    if let (Some(min), Some(max)) = (min_api, max_api)
+        && min > max
+    {
+        return Err(ImageError::InvalidOverlay(format!(
+            "min_api ({min}) cannot exceed max_api ({max})"
+        )));
+    }
+    Ok(())
+}
+
 fn overlay_sort_key(rec: &OverlayRecord) -> (u8, &str) {
     let rank = match rec.kind {
         OverlayModuleKind::MicroG => 0,
@@ -468,13 +540,18 @@ mod tests {
             description: "Open-source GMS implementation".into(),
             expected_sha256: None,
             enable_on_install: true,
+            min_api: Some(34),
+            max_api: Some(36),
         };
 
         let installed = mgr.install_from_local_file(&spec, &src_zst).await.unwrap();
         assert_eq!(installed.size_bytes, raw_payload.len() as u64);
         assert!(installed.enabled);
+        assert_eq!(installed.min_api, Some(34));
+        assert_eq!(installed.max_api, Some(36));
 
         mgr.verify("microg-core").await.unwrap();
+        assert_eq!(mgr.verify_all().await.unwrap(), vec!["microg-core"]);
         assert_eq!(mgr.enabled_overlay_mounts().unwrap().len(), 1);
 
         let disabled = mgr.set_enabled("microg-core", false).unwrap();
@@ -483,6 +560,86 @@ mod tests {
 
         assert!(mgr.remove("microg-core").unwrap());
         assert_eq!(mgr.list().unwrap().len(), 0);
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn filters_overlays_by_api_level_and_instance_exclusions() {
+        let root = std::env::temp_dir().join(format!("cd-ovl-api-{}", Uuid::new_v4()));
+        let paths = CosmoDroidPaths::under_root(&root);
+        paths.ensure_all().unwrap();
+
+        let raw = root.join("layer.erofs");
+        tokio::fs::write(&raw, b"erofs-overlay-bytes")
+            .await
+            .unwrap();
+        let mgr = OverlayManager::new(paths).unwrap();
+
+        mgr.install_from_local_file(
+            &OverlayInstallSpec {
+                id: "microg-api35".into(),
+                name: "microG A15+".into(),
+                kind: OverlayModuleKind::MicroG,
+                version: "0.3.6".into(),
+                description: "Android 15+ microG".into(),
+                expected_sha256: None,
+                enable_on_install: true,
+                min_api: Some(35),
+                max_api: Some(36),
+            },
+            &raw,
+        )
+        .await
+        .unwrap();
+
+        mgr.install_from_local_file(
+            &OverlayInstallSpec {
+                id: "arm-legacy".into(),
+                name: "Legacy Translator".into(),
+                kind: OverlayModuleKind::ArmTranslator,
+                version: "1.0".into(),
+                description: "Android 14 only".into(),
+                expected_sha256: None,
+                enable_on_install: true,
+                min_api: Some(34),
+                max_api: Some(34),
+            },
+            &raw,
+        )
+        .await
+        .unwrap();
+
+        // Android 15 (API 35) only mounts microg-api35
+        let api35 = mgr.compatible_overlays_for(35, &[]).unwrap();
+        assert_eq!(api35.len(), 1);
+        assert_eq!(api35[0].0.id, "microg-api35");
+
+        // Per-instance disable list excludes microg-api35
+        let excluded = mgr
+            .compatible_overlays_for(35, &["microg-api35".to_string()])
+            .unwrap();
+        assert_eq!(excluded.len(), 0);
+
+        // Inverted range is rejected
+        let bad = mgr
+            .install_from_local_file(
+                &OverlayInstallSpec {
+                    id: "bad-range".into(),
+                    name: "Bad".into(),
+                    kind: OverlayModuleKind::MicroG,
+                    version: "1.0".into(),
+                    description: "bad".into(),
+                    expected_sha256: None,
+                    enable_on_install: true,
+                    min_api: Some(36),
+                    max_api: Some(34),
+                },
+                &raw,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bad, ImageError::InvalidOverlay(_)));
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

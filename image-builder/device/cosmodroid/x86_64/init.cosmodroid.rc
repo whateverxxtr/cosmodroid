@@ -11,18 +11,8 @@ on fs
 
 on late-fs
     mount_all /vendor/etc/fstab.cosmodroid --late
-    # Mount optional modular read-only EROFS overlays (microG, user ARM translator, etc.)
-    exec - root root -- /vendor/bin/sh -c '
-        idx=0
-        for dev in /dev/block/vdd /dev/block/vde /dev/block/vdf /dev/block/vdg; do
-            if [ -b "$dev" ]; then
-                mnt="/mnt/cosmodroid/overlays/slot_${idx}"
-                mkdir -p "$mnt"
-                mount -t erofs -o ro "$dev" "$mnt" || true
-                idx=$((idx + 1))
-            fi
-        done
-    '
+    # Mount modular read-only EROFS overlays, merge overlayfs lowerdirs, and apply DeviceProfile props
+    exec - root root -- /vendor/bin/sh /vendor/bin/cosmodroid-mount-overlays.sh
 
 on property:sys.boot_completed=1
     start cosmodroid_guest_agent

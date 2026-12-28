@@ -38,8 +38,10 @@ async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 directories = "5"
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "rand_core"] }
 futures-util = "0.3"
 hex = "0.4"
+rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 rmp-serde = "1"
 ron = "0.8"

@@ -168,6 +168,18 @@ impl Orchestrator {
                 image_id,
                 device_profile_id,
             } => self.handle_create_instance(name, image_id, &device_profile_id),
+            DaemonRequest::CloneInstance {
+                source_id,
+                new_name,
+            } => self.handle_clone_instance(&source_id, new_name).await,
+            DaemonRequest::ResetInstance { instance_id } => {
+                self.handle_reset_instance(&instance_id).await
+            }
+            DaemonRequest::SetInstanceOverlayDisabled {
+                instance_id,
+                overlay_id,
+                disabled,
+            } => self.handle_set_instance_overlay_disabled(&instance_id, &overlay_id, disabled),
             DaemonRequest::DeleteInstance { instance_id } => {
                 self.handle_delete_instance(&instance_id).await
             }
@@ -183,11 +195,34 @@ impl Orchestrator {
             DaemonRequest::ResumeInstance { instance_id } => {
                 self.handle_resume_instance(&instance_id).await
             }
+            DaemonRequest::SubscribeEvents => DaemonResponse::Ok,
+            other => self.handle_image_overlay_or_guest_request(other).await,
+        }
+    }
+
+    async fn handle_image_overlay_or_guest_request(
+        &self,
+        request: DaemonRequest,
+    ) -> DaemonResponse {
+        match request {
             DaemonRequest::DownloadImage { image_id } => {
                 self.handle_download_image(&image_id).await
             }
+            DaemonRequest::CheckImageUpdates { channel } => {
+                self.handle_check_image_updates(channel.as_deref()).await
+            }
+            DaemonRequest::RemoveImage { image_id } => self.handle_remove_image(&image_id),
+            DaemonRequest::PruneImages => self.handle_prune_images(),
             DaemonRequest::ImportOfflineImage { bundle_dir } => {
                 self.handle_import_offline_image(&bundle_dir).await
+            }
+            DaemonRequest::ExportOfflineImage {
+                image_id,
+                out_dir,
+                compress_zstd,
+            } => {
+                self.handle_export_offline_image(&image_id, &out_dir, compress_zstd)
+                    .await
             }
             DaemonRequest::ListOverlays => self.handle_list_overlays(),
             DaemonRequest::InstallOverlay {
@@ -198,6 +233,8 @@ impl Orchestrator {
                 description,
                 source_path_or_url,
                 expected_sha256,
+                min_api,
+                max_api,
             } => {
                 self.handle_install_overlay(
                     id,
@@ -207,6 +244,8 @@ impl Orchestrator {
                     description,
                     source_path_or_url,
                     expected_sha256,
+                    min_api,
+                    max_api,
                 )
                 .await
             }
@@ -214,7 +253,6 @@ impl Orchestrator {
                 self.handle_set_overlay_enabled(&id, enabled)
             }
             DaemonRequest::RemoveOverlay { id } => self.handle_remove_overlay(&id),
-            DaemonRequest::SubscribeEvents => DaemonResponse::Ok,
             other => self.handle_guest_or_store_request(other).await,
         }
     }
@@ -487,9 +525,13 @@ impl Orchestrator {
         );
         let qmp_socket = self.paths.runtime_dir.join(format!("qmp-{uuid}.sock"));
         let resolved_gpu = resolve_gpu_backend(config.gpu_backend, &self.host_report);
+        let api_level = self
+            .images
+            .load_installed_manifest(&config.image_id)
+            .map_or(config.device_profile.sdk_version, |m| m.android_api_level);
         let overlay_erofs_mounts = self
             .overlays
-            .enabled_overlay_mounts()
+            .compatible_overlays_for(api_level, &config.disabled_overlays)
             .unwrap_or_default()
             .into_iter()
             .map(|(rec, path)| OverlayMount { id: rec.id, path })
@@ -1348,6 +1390,8 @@ mod tests {
                 description: "Open-source GMS layer".into(),
                 source_path_or_url: src_erofs.display().to_string(),
                 expected_sha256: None,
+                min_api: Some(34),
+                max_api: Some(36),
             })
             .await
         else {
@@ -1355,6 +1399,7 @@ mod tests {
         };
         assert_eq!(items.len(), 1);
         assert!(items[0].enabled);
+        assert_eq!(items[0].min_api, Some(34));
 
         let DaemonResponse::Overlays { items } = orch
             .handle_request(DaemonRequest::SetOverlayEnabled {
@@ -1376,6 +1421,127 @@ mod tests {
             panic!("expected Overlays response");
         };
         assert_eq!(items.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_stub_image_manifest(paths: &CosmoDroidPaths, img_id: &str) {
+        let dir = paths.image_dir(img_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = ImageManifest {
+            id: img_id.into(),
+            name: format!("Image {img_id}"),
+            android_api_level: 35,
+            android_version: "15".into(),
+            release_version: Version::new(0, 5, 0),
+            channel: ImageChannel::Stable,
+            primary_abi: AndroidAbi::X86_64,
+            supports_16k_pages: true,
+            published_at: Utc::now(),
+            artifacts: Vec::new(),
+        };
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_clones_resets_prunes_images_and_toggles_instance_overlays() {
+        let short_tag = &Uuid::new_v4().to_string()[..8];
+        let root = std::env::temp_dir().join(format!("cd-p5-{short_tag}"));
+        let paths = CosmoDroidPaths::under_root(&root);
+        paths.ensure_all().unwrap();
+
+        write_stub_image_manifest(&paths, "aosp-15-used");
+        write_stub_image_manifest(&paths, "aosp-14-orphan");
+
+        let orch = Orchestrator::with_components(
+            paths.clone(),
+            ConfigRepository::new(paths.clone()),
+            Arc::new(FakeHypervisor::new()),
+            HttpImageManager::with_catalog_url(paths.clone(), "http://127.0.0.1:9/catalog.json")
+                .unwrap(),
+            test_host_report(),
+        );
+
+        let DaemonResponse::InstanceCreated { summary: src } = orch
+            .handle_request(DaemonRequest::CreateInstance {
+                name: "Primary".into(),
+                image_id: "aosp-15-used".into(),
+                device_profile_id: "asus-rog-phone-9".into(),
+            })
+            .await
+        else {
+            panic!("expected InstanceCreated");
+        };
+        let src_uuid = Uuid::parse_str(&src.id).unwrap();
+        let src_disk = paths.instance_dir(src_uuid).join("userdata.qcow2");
+        std::fs::write(&src_disk, b"fake-qcow2-userdata").unwrap();
+
+        // Clone instance (copies userdata disk & allocates new vsock CID)
+        let DaemonResponse::InstanceCreated { summary: cloned } = orch
+            .handle_request(DaemonRequest::CloneInstance {
+                source_id: src.id.clone(),
+                new_name: "Clone A".into(),
+            })
+            .await
+        else {
+            panic!("expected InstanceCreated on clone");
+        };
+        assert_ne!(cloned.id, src.id);
+        assert_ne!(cloned.vsock_cid, src.vsock_cid);
+        let cloned_uuid = Uuid::parse_str(&cloned.id).unwrap();
+        assert!(
+            paths
+                .instance_dir(cloned_uuid)
+                .join("userdata.qcow2")
+                .is_file()
+        );
+
+        // Factory reset removes userdata.qcow2 cleanly
+        assert_eq!(
+            orch.handle_request(DaemonRequest::ResetInstance {
+                instance_id: cloned.id.clone(),
+            })
+            .await,
+            DaemonResponse::Ok
+        );
+        assert!(
+            !paths
+                .instance_dir(cloned_uuid)
+                .join("userdata.qcow2")
+                .exists()
+        );
+
+        // Per-instance overlay disable persists on InstanceConfig
+        assert_eq!(
+            orch.handle_request(DaemonRequest::SetInstanceOverlayDisabled {
+                instance_id: src.id.clone(),
+                overlay_id: "microg-core".into(),
+                disabled: true,
+            })
+            .await,
+            DaemonResponse::Ok
+        );
+        let updated = orch.repo.get_instance(src_uuid).unwrap();
+        assert_eq!(updated.disabled_overlays, vec!["microg-core"]);
+
+        // Removing an in-use image is refused; pruning removes only the orphan image
+        let remove_err = orch
+            .handle_request(DaemonRequest::RemoveImage {
+                image_id: "aosp-15-used".into(),
+            })
+            .await;
+        assert!(matches!(remove_err, DaemonResponse::Error { code, .. } if code == "image_in_use"));
+
+        let DaemonResponse::PrunedImages { removed_ids } =
+            orch.handle_request(DaemonRequest::PruneImages).await
+        else {
+            panic!("expected PrunedImages");
+        };
+        assert_eq!(removed_ids, vec!["aosp-14-orphan"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -4,6 +4,7 @@
 pub mod builder;
 pub mod downloader;
 pub mod overlay;
+pub mod signing;
 
 use std::path::{Path, PathBuf};
 
@@ -13,12 +14,20 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
 
-pub use builder::{ErofsReleaseInput, build_release_bundle, import_offline_bundle};
+pub use builder::{
+    ErofsReleaseInput, build_release_bundle, export_offline_bundle, import_offline_bundle,
+    import_offline_bundle_verified,
+};
 pub use downloader::{
-    CATALOG_URL_ENV, DEFAULT_CATALOG_URL, HttpImageManager, ImageCatalog, InstalledBootFiles,
+    CATALOG_URL_ENV, DEFAULT_CATALOG_URL, HttpImageManager, ImageCatalog, ImageUpdateInfo,
+    InstalledBootFiles,
 };
 pub use overlay::{
     OverlayInstallSpec, OverlayManager, OverlayRecord, overlay_kind_code, parse_overlay_kind,
+};
+pub use signing::{
+    SigningKeypairHex, generate_signing_keypair, sign_manifest_bytes, sign_manifest_file,
+    signature_path_for, verify_manifest_file, verify_manifest_signature, write_keypair_files,
 };
 
 /// Errors raised while fetching, decompressing, verifying, or preparing Android OS images.
@@ -50,6 +59,12 @@ pub enum ImageError {
     #[error("image '{0}' is not installed locally")]
     ImageNotInstalled(String),
 
+    #[error("image '{image_id}' is still referenced by VM instance(s): {instances:?}")]
+    ImageInUse {
+        image_id: String,
+        instances: Vec<String>,
+    },
+
     #[error("image '{image_id}' manifest is missing required artifact role {missing_role}")]
     IncompleteManifest {
         image_id: String,
@@ -64,6 +79,9 @@ pub enum ImageError {
 
     #[error("invalid overlay module configuration: {0}")]
     InvalidOverlay(String),
+
+    #[error("Ed25519 manifest signature verification failed: {0}")]
+    SignatureInvalid(String),
 }
 
 /// Download progress notification emitted during first-launch image setup.

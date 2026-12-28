@@ -39,6 +39,27 @@ pub enum ImageChannel {
     Nightly,
 }
 
+impl ImageChannel {
+    /// Returns the canonical lowercase channel slug (`stable`, `beta`, or `nightly`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+            Self::Nightly => "nightly",
+        }
+    }
+
+    /// Parses a channel name case-insensitively.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "stable" => Some(Self::Stable),
+            "beta" => Some(Self::Beta),
+            "nightly" => Some(Self::Nightly),
+            _ => None,
+        }
+    }
+}
+
 /// Functional role of each file in a downloadable `EROFS` Android image bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

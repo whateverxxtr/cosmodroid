@@ -43,17 +43,23 @@ cargo run -p cosmodroid-cli -- daemon status
 # COSMIC native masaüstü arayüzünü (libcosmic) başlatın:
 cargo run -p cosmodroid-ui
 
-# Android EROFS imajlarını listeleyin, çekin (HTTP + zstd + SHA-256), çevrimdışı içe aktarın veya doğrulayın:
+# Android EROFS imajlarını listeleyin, çekin, Ed25519 ile doğrulayın, güncelleme denetleyin veya USB paketi dışa aktarın:
 cargo run -p cosmodroid-cli -- image list
+cargo run -p cosmodroid-cli -- image updates --channel stable
 cargo run -p cosmodroid-cli -- image pull aosp-15-x86_64
-cargo run -p cosmodroid-cli -- image import-offline ./cosmodroid-offline-bundle/
+cargo run -p cosmodroid-cli -- image import-offline ./cosmodroid-offline-bundle/ --public-key ./cosmodroid-release.pub
+cargo run -p cosmodroid-cli -- image export-offline aosp-15-x86_64 --out ./usb-bundle --compress-zstd
+cargo run -p cosmodroid-cli -- image prune
 
 # Modüler salt-okunur EROFS eklentilerini (açık kaynak microG veya kullanıcı ARM çeviricisi) yönetin:
-cargo run -p cosmodroid-cli -- overlay install microg-0.3.6 --kind microg --source ./microg.erofs.zst
+cargo run -p cosmodroid-cli -- overlay install microg-0.3.6 --kind microg --min-api 34 --max-api 36 --source ./microg.erofs.zst
 cargo run -p cosmodroid-cli -- overlay list
+cargo run -p cosmodroid-cli -- overlay verify --all
 
-# Çoklu Android VM örneği oluşturun, QEMU komutunu önizleyin ve yaşam döngüsünü yönetin:
+# Çoklu Android VM örneği oluşturun, CoW klonlayın, fabrika sıfırlayın veya QEMU komutunu önizleyin:
 cargo run -p cosmodroid-cli -- instance create "Main Gaming" --profile asus-rog-phone-9
+cargo run -p cosmodroid-cli -- instance clone "Main Gaming" "Second Account"
+cargo run -p cosmodroid-cli -- instance reset "Second Account"
 cargo run -p cosmodroid-cli -- instance dry-run "Main Gaming" --gpu venus
 cargo run -p cosmodroid-cli -- instance start "Main Gaming"
 

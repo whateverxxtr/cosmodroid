@@ -113,10 +113,17 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
             content = content.push(widget::text::caption(format!("D-Bus GL Soketi: {sock}")));
         }
 
-        let controls = widget::row::with_capacity(4)
+        let controls = widget::row::with_capacity(6)
             .push(widget::button::suggested("Başlat").on_press(Message::StartInstance(inst.id)))
             .push(widget::button::standard("Duraklat").on_press(Message::PauseInstance(inst.id)))
             .push(widget::button::standard("Devam Et").on_press(Message::ResumeInstance(inst.id)))
+            .push(
+                widget::button::standard("Klonla (CoW)").on_press(Message::CloneInstance(inst.id)),
+            )
+            .push(
+                widget::button::standard("Fabrika Sıfırla")
+                    .on_press(Message::ResetInstance(inst.id)),
+            )
             .push(widget::button::destructive("Durdur").on_press(Message::StopInstance(inst.id)))
             .spacing(sp.space_xs);
         content = content.push(controls);

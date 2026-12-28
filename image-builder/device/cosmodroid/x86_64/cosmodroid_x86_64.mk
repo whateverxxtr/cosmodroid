@@ -18,7 +18,8 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.software.vulkan.deqp.level-2024-03-01.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.vulkan.deqp.level.xml \
     frameworks/native/data/etc/android.hardware.vulkan.version-1_3.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.version.xml \
     $(LOCAL_PATH)/fstab.cosmodroid:$(TARGET_COPY_OUT_VENDOR)/etc/fstab.cosmodroid \
-    $(LOCAL_PATH)/init.cosmodroid.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.cosmodroid.rc
+    $(LOCAL_PATH)/init.cosmodroid.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.cosmodroid.rc \
+    $(LOCAL_PATH)/scripts/cosmodroid-mount-overlays.sh:$(TARGET_COPY_OUT_VENDOR)/bin/cosmodroid-mount-overlays.sh
 
 # Embed static Rust guest agent (built from crates/cosmodroid-guest-agent)
 PRODUCT_COPY_FILES += \

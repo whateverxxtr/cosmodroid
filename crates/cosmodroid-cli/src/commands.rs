@@ -1,18 +1,24 @@
 //! Command implementations for `config`, `instance`, `image`, and `daemon` subcommands.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use chrono::Utc;
 use cosmodroid_core::{
     AndroidAbi, ConfigRepository, CosmoDroidPaths, DeviceProfile, GpuBackend, ImageChannel,
     ImageManifest, InstanceConfig,
 };
 use cosmodroid_daemon::DaemonClient;
 use cosmodroid_doctor::run_diagnostics;
-use cosmodroid_hypervisor::{LaunchArtifacts, OverlayMount, build_qemu_args, resolve_gpu_backend};
+use cosmodroid_hypervisor::{
+    LaunchArtifacts, OverlayMount, build_qemu_args, clone_userdata_cow, resolve_gpu_backend,
+};
 use cosmodroid_image::{
     DownloadProgress, ErofsReleaseInput, HttpImageManager, ImageManager, OverlayManager,
-    build_release_bundle, import_offline_bundle, verify_installed_image,
+    build_release_bundle, export_offline_bundle, generate_signing_keypair,
+    import_offline_bundle_verified, sign_manifest_file, verify_installed_image,
+    verify_manifest_file, write_keypair_files,
 };
 use cosmodroid_proto::{DaemonRequest, DaemonResponse};
 use semver::Version;
@@ -76,20 +82,14 @@ pub async fn handle_image(action: ImageAction) -> Result<()> {
     let paths = CosmoDroidPaths::resolve()?;
     match action {
         ImageAction::List => list_images(paths)?,
-        ImageAction::Catalog { catalog_url } => {
-            let mgr = make_image_manager(paths, catalog_url)?;
-            let items = mgr.fetch_catalog().await?;
-            for m in items {
-                println!(
-                    "{:<24} | Android {} (API {}) | {:?} | ~{} MiB download",
-                    m.id,
-                    m.android_version,
-                    m.android_api_level,
-                    m.channel,
-                    m.total_download_bytes() / (1024 * 1024)
-                );
-            }
-        }
+        ImageAction::Catalog {
+            catalog_url,
+            channel,
+        } => show_image_catalog(paths, catalog_url, channel.as_deref()).await?,
+        ImageAction::Updates {
+            channel,
+            catalog_url,
+        } => check_image_updates_cli(paths, channel.as_deref(), catalog_url).await?,
         ImageAction::Pull {
             image_id,
             catalog_url,
@@ -103,19 +103,27 @@ pub async fn handle_image(action: ImageAction) -> Result<()> {
             )
             .await?;
         }
-        ImageAction::Verify { image_id } => {
-            let mgr = HttpImageManager::new(paths.clone())?;
-            let manifest = mgr.load_installed_manifest(&image_id)?;
-            verify_installed_image(&paths, &manifest).await?;
-            println!(
-                "OK: all {} artifacts for '{}' passed SHA-256 verification.",
-                manifest.artifacts.len(),
-                manifest.id
-            );
+        ImageAction::Verify {
+            image_id,
+            public_key,
+        } => verify_image_cli(&paths, &image_id, public_key.as_deref()).await?,
+        ImageAction::Remove { image_id } => remove_image_cli(&paths, &image_id)?,
+        ImageAction::Prune => prune_images_cli(&paths)?,
+        ImageAction::Keygen { out_dir } => {
+            let pair = generate_signing_keypair();
+            let (priv_path, pub_path) = write_keypair_files(&out_dir, &pair)?;
+            println!("Generated Ed25519 release signing keypair:");
+            println!("  private key (0600) : {}", priv_path.display());
+            println!("  public key         : {}", pub_path.display());
+            println!("  public key hex     : {}", pair.public_key_hex);
         }
-        ImageAction::ImportOffline { bundle_dir } => {
+        ImageAction::ImportOffline {
+            bundle_dir,
+            public_key,
+        } => {
             paths.ensure_all()?;
-            let manifest = import_offline_bundle(&paths, &bundle_dir).await?;
+            let manifest =
+                import_offline_bundle_verified(&paths, &bundle_dir, public_key.as_deref()).await?;
             println!(
                 "Imported offline EROFS image '{}' (Android {}, v{}) into {}.",
                 manifest.id,
@@ -124,9 +132,159 @@ pub async fn handle_image(action: ImageAction) -> Result<()> {
                 paths.image_dir(&manifest.id).display()
             );
         }
+        ImageAction::ExportOffline {
+            image_id,
+            out,
+            compress_zstd,
+            zstd_level,
+        } => {
+            let manifest =
+                export_offline_bundle(&paths, &image_id, &out, compress_zstd, zstd_level).await?;
+            println!(
+                "Exported offline EROFS bundle '{}' ({} artifacts) to {}.",
+                manifest.id,
+                manifest.artifacts.len(),
+                out.display()
+            );
+        }
         ImageAction::BuildManifest(args) => build_image_manifest(*args).await?,
     }
     Ok(())
+}
+
+async fn show_image_catalog(
+    paths: CosmoDroidPaths,
+    catalog_url: Option<String>,
+    channel_override: Option<&str>,
+) -> Result<()> {
+    let mgr = make_image_manager(paths, catalog_url)?;
+    let items = if let Some(ch_raw) = channel_override {
+        let ch = parse_channel(ch_raw)?;
+        mgr.fetch_catalog_for_channel(ch).await?
+    } else {
+        mgr.fetch_catalog().await?
+    };
+    for m in items {
+        println!(
+            "{:<24} | Android {} (API {}) | {:<7} | ~{} MiB download",
+            m.id,
+            m.android_version,
+            m.android_api_level,
+            m.channel.as_str(),
+            m.total_download_bytes() / (1024 * 1024)
+        );
+    }
+    Ok(())
+}
+
+async fn check_image_updates_cli(
+    paths: CosmoDroidPaths,
+    channel_override: Option<&str>,
+    catalog_url: Option<String>,
+) -> Result<()> {
+    let channel = if let Some(raw) = channel_override {
+        parse_channel(raw)?
+    } else {
+        ConfigRepository::new(paths.clone())
+            .load_global_config()
+            .map_or(ImageChannel::Stable, |g| g.image_channel)
+    };
+    let mgr = make_image_manager(paths, catalog_url)?;
+    let updates = mgr.check_image_updates(channel).await?;
+    if updates.is_empty() {
+        println!(
+            "All installed Android images are up to date on channel '{}'.",
+            channel.as_str()
+        );
+        return Ok(());
+    }
+    for u in updates {
+        println!(
+            "{:<24} | v{} -> v{} ({}) | changed: {} | incremental download: {} KiB",
+            u.image_id,
+            u.installed_version,
+            u.available_version,
+            u.channel.as_str(),
+            u.changed_artifacts.join(", "),
+            u.incremental_download_bytes / 1024
+        );
+    }
+    Ok(())
+}
+
+async fn verify_image_cli(
+    paths: &CosmoDroidPaths,
+    image_id: &str,
+    public_key: Option<&str>,
+) -> Result<()> {
+    let mgr = HttpImageManager::new(paths.clone())?;
+    let manifest = mgr.load_installed_manifest(image_id)?;
+    if let Some(pk) = public_key {
+        let manifest_path = paths.image_dir(image_id).join("manifest.json");
+        verify_manifest_file(&manifest_path, pk)?;
+        println!("OK: Ed25519 detached signature verified for '{image_id}'.");
+    }
+    verify_installed_image(paths, &manifest).await?;
+    println!(
+        "OK: all {} artifacts for '{}' passed SHA-256 verification.",
+        manifest.artifacts.len(),
+        manifest.id
+    );
+    Ok(())
+}
+
+fn remove_image_cli(paths: &CosmoDroidPaths, image_id: &str) -> Result<()> {
+    let repo = ConfigRepository::new(paths.clone());
+    let referencing: Vec<String> = repo
+        .list_instances()?
+        .into_iter()
+        .filter(|i| i.image_id == image_id)
+        .map(|i| i.name)
+        .collect();
+    if !referencing.is_empty() {
+        bail!(
+            "refusing to remove image '{image_id}': still used by instance(s): {}",
+            referencing.join(", ")
+        );
+    }
+    let mgr = HttpImageManager::new(paths.clone())?;
+    if mgr.remove_image(image_id)? {
+        println!("Removed Android image '{image_id}'.");
+    } else {
+        println!("Image '{image_id}' is not installed.");
+    }
+    Ok(())
+}
+
+fn prune_images_cli(paths: &CosmoDroidPaths) -> Result<()> {
+    let repo = ConfigRepository::new(paths.clone());
+    let in_use: HashSet<String> = repo
+        .list_instances()?
+        .into_iter()
+        .map(|i| i.image_id)
+        .collect();
+    let mgr = HttpImageManager::new(paths.clone())?;
+    let mut removed = Vec::new();
+    for manifest in mgr.list_installed_manifests()? {
+        if !in_use.contains(&manifest.id) && mgr.remove_image(&manifest.id)? {
+            removed.push(manifest.id);
+        }
+    }
+    if removed.is_empty() {
+        println!("No unused Android images found.");
+    } else {
+        println!(
+            "Pruned {} unused image(s): {}",
+            removed.len(),
+            removed.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn parse_channel(raw: &str) -> Result<ImageChannel> {
+    ImageChannel::parse(raw)
+        .with_context(|| format!("unknown channel '{raw}' (expected stable, beta, or nightly)"))
 }
 
 fn list_images(paths: CosmoDroidPaths) -> Result<()> {
@@ -140,12 +298,12 @@ fn list_images(paths: CosmoDroidPaths) -> Result<()> {
     }
     for m in installed {
         println!(
-            "{:<24} | Android {} (API {}) | v{} | {:?} | {} MiB on disk",
+            "{:<24} | Android {} (API {}) | v{} | {:<7} | {} MiB on disk",
             m.id,
             m.android_version,
             m.android_api_level,
             m.release_version,
-            m.channel,
+            m.channel.as_str(),
             m.total_disk_bytes() / (1024 * 1024)
         );
     }
@@ -155,12 +313,7 @@ fn list_images(paths: CosmoDroidPaths) -> Result<()> {
 async fn build_image_manifest(args: crate::BuildManifestArgs) -> Result<()> {
     let release_version = Version::parse(&args.release_version)
         .with_context(|| format!("invalid semver '{}'", args.release_version))?;
-    let channel = match args.channel.to_ascii_lowercase().as_str() {
-        "stable" => ImageChannel::Stable,
-        "beta" => ImageChannel::Beta,
-        "nightly" => ImageChannel::Nightly,
-        other => bail!("unknown channel '{other}' (expected stable, beta, or nightly)"),
-    };
+    let channel = parse_channel(&args.channel)?;
 
     let manifest = build_release_bundle(
         &ErofsReleaseInput {
@@ -183,6 +336,11 @@ async fn build_image_manifest(args: crate::BuildManifestArgs) -> Result<()> {
         &args.out,
     )
     .await?;
+
+    if let Some(sign_key) = &args.sign_key {
+        let sig_path = sign_manifest_file(&args.out.join("manifest.json"), sign_key)?;
+        println!("Signed manifest with Ed25519 -> {}", sig_path.display());
+    }
 
     println!(
         "Built EROFS release manifest for '{}' ({} artifacts, {} bytes compressed) at {}",
@@ -263,6 +421,20 @@ pub async fn handle_instance(action: InstanceAction) -> Result<()> {
             let pretty = ron::ser::PrettyConfig::new().struct_names(true);
             println!("{}", ron::ser::to_string_pretty(&instance, pretty)?);
         }
+        InstanceAction::Clone { source, new_name } => {
+            clone_instance_cli(&paths, &repo, &source, new_name).await?;
+        }
+        InstanceAction::Reset { target } => {
+            reset_instance_cli(&paths, &repo, &target).await?;
+        }
+        InstanceAction::Overlay {
+            target,
+            overlay_id,
+            enable,
+            disable,
+        } => {
+            toggle_instance_overlay_cli(&repo, &target, &overlay_id, enable, disable)?;
+        }
         InstanceAction::Delete { target } => {
             let instance = resolve_instance(&repo, &target)?;
             repo.delete_instance(instance.id)?;
@@ -292,6 +464,84 @@ pub async fn handle_instance(action: InstanceAction) -> Result<()> {
             .await?;
         }
     }
+    Ok(())
+}
+
+async fn clone_instance_cli(
+    paths: &CosmoDroidPaths,
+    repo: &ConfigRepository,
+    source_target: &str,
+    new_name: String,
+) -> Result<()> {
+    let source = resolve_instance(repo, source_target)?;
+    let cid = repo.allocate_next_vsock_cid()?;
+    let mut cloned = source.clone();
+    cloned.id = Uuid::new_v4();
+    cloned.name = new_name;
+    cloned.vsock_cid = cid;
+    cloned.created_at = Utc::now();
+    repo.save_instance(&cloned)?;
+
+    let src_disk = paths.instance_dir(source.id).join("userdata.qcow2");
+    if src_disk.is_file() {
+        let dst_disk = paths.instance_dir(cloned.id).join("userdata.qcow2");
+        if clone_userdata_cow(&src_disk, &dst_disk).await.is_err() {
+            tokio::fs::copy(&src_disk, &dst_disk).await?;
+        }
+    }
+    println!(
+        "Cloned '{}' -> '{}' (id: {}, vsock_cid: {})",
+        source.name, cloned.name, cloned.id, cloned.vsock_cid
+    );
+    Ok(())
+}
+
+async fn reset_instance_cli(
+    paths: &CosmoDroidPaths,
+    repo: &ConfigRepository,
+    target: &str,
+) -> Result<()> {
+    let instance = resolve_instance(repo, target)?;
+    let disk = paths.instance_dir(instance.id).join("userdata.qcow2");
+    if disk.exists() {
+        tokio::fs::remove_file(&disk).await?;
+        println!(
+            "Factory-reset '{}' ({}): removed userdata.qcow2.",
+            instance.name, instance.id
+        );
+    } else {
+        println!(
+            "Instance '{}' ({}) already has clean userdata.",
+            instance.name, instance.id
+        );
+    }
+    Ok(())
+}
+
+fn toggle_instance_overlay_cli(
+    repo: &ConfigRepository,
+    target: &str,
+    overlay_id: &str,
+    enable: bool,
+    disable: bool,
+) -> Result<()> {
+    if enable == disable {
+        bail!("specify exactly one of --enable or --disable");
+    }
+    let mut instance = resolve_instance(repo, target)?;
+    instance.disabled_overlays.retain(|id| id != overlay_id);
+    if disable {
+        instance.disabled_overlays.push(overlay_id.to_string());
+        instance.disabled_overlays.sort();
+    }
+    repo.save_instance(&instance)?;
+    println!(
+        "{} overlay '{}' for instance '{}' ({}).",
+        if disable { "Disabled" } else { "Enabled" },
+        overlay_id,
+        instance.name,
+        instance.id
+    );
     Ok(())
 }
 
@@ -427,8 +677,11 @@ fn print_dry_run(
 
     let img_dir = paths.image_dir(&instance.image_id);
     let inst_dir = paths.instance_dir(instance.id);
+    let api_level = HttpImageManager::new(paths.clone())
+        .and_then(|mgr| mgr.load_installed_manifest(&instance.image_id))
+        .map_or(instance.device_profile.sdk_version, |m| m.android_api_level);
     let overlay_erofs_mounts = OverlayManager::new(paths.clone())
-        .and_then(|mgr| mgr.enabled_overlay_mounts())
+        .and_then(|mgr| mgr.compatible_overlays_for(api_level, &instance.disabled_overlays))
         .unwrap_or_default()
         .into_iter()
         .map(|(rec, path)| OverlayMount { id: rec.id, path })

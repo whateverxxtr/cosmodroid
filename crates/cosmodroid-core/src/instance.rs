@@ -212,6 +212,9 @@ pub struct InstanceConfig {
     pub vsock_cid: u32,
     pub enable_audio: bool,
     pub enable_shared_folder: bool,
+    /// Overlay IDs explicitly disabled for this VM instance even when globally enabled.
+    #[serde(default)]
+    pub disabled_overlays: Vec<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -235,6 +238,7 @@ impl InstanceConfig {
             vsock_cid,
             enable_audio: true,
             enable_shared_folder: true,
+            disabled_overlays: Vec::new(),
             created_at: Utc::now(),
         }
     }

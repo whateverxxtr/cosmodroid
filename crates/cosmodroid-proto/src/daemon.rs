@@ -100,6 +100,21 @@ pub struct OverlaySummary {
     pub description: String,
     pub size_bytes: u64,
     pub enabled: bool,
+    #[serde(default)]
+    pub min_api: Option<u32>,
+    #[serde(default)]
+    pub max_api: Option<u32>,
+}
+
+/// Summary of an available incremental update for a locally installed Android `EROFS` image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageUpdateSummary {
+    pub image_id: String,
+    pub installed_version: String,
+    pub available_version: String,
+    pub channel: String,
+    pub changed_artifacts: Vec<String>,
+    pub incremental_download_bytes: u64,
 }
 
 /// Requests sent from the `libcosmic` UI or `cosmodroid` CLI to the local daemon.
@@ -116,6 +131,18 @@ pub enum DaemonRequest {
         name: String,
         image_id: String,
         device_profile_id: String,
+    },
+    CloneInstance {
+        source_id: String,
+        new_name: String,
+    },
+    ResetInstance {
+        instance_id: String,
+    },
+    SetInstanceOverlayDisabled {
+        instance_id: String,
+        overlay_id: String,
+        disabled: bool,
     },
     DeleteInstance {
         instance_id: String,
@@ -135,8 +162,20 @@ pub enum DaemonRequest {
     DownloadImage {
         image_id: String,
     },
+    CheckImageUpdates {
+        channel: Option<String>,
+    },
+    RemoveImage {
+        image_id: String,
+    },
+    PruneImages,
     ImportOfflineImage {
         bundle_dir: String,
+    },
+    ExportOfflineImage {
+        image_id: String,
+        out_dir: String,
+        compress_zstd: bool,
     },
     ListOverlays,
     InstallOverlay {
@@ -147,6 +186,10 @@ pub enum DaemonRequest {
         description: String,
         source_path_or_url: String,
         expected_sha256: Option<String>,
+        #[serde(default)]
+        min_api: Option<u32>,
+        #[serde(default)]
+        max_api: Option<u32>,
     },
     SetOverlayEnabled {
         id: String,
@@ -259,6 +302,12 @@ pub enum DaemonResponse {
     },
     Overlays {
         items: Vec<OverlaySummary>,
+    },
+    ImageUpdates {
+        updates: Vec<ImageUpdateSummary>,
+    },
+    PrunedImages {
+        removed_ids: Vec<String>,
     },
     Ok,
     Error {

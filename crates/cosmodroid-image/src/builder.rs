@@ -155,9 +155,23 @@ pub async fn import_offline_bundle(
     paths: &CosmoDroidPaths,
     bundle_dir: &Path,
 ) -> Result<ImageManifest, ImageError> {
+    import_offline_bundle_verified(paths, bundle_dir, None).await
+}
+
+/// Imports an **Offline All-in-One `EROFS` Bundle**, optionally verifying its detached `Ed25519`
+/// signature (`manifest.json.sig`) against `public_key_or_path` before unpacking any files.
+pub async fn import_offline_bundle_verified(
+    paths: &CosmoDroidPaths,
+    bundle_dir: &Path,
+    public_key_or_path: Option<&str>,
+) -> Result<ImageManifest, ImageError> {
     let manifest_path = bundle_dir.join("manifest.json");
     if !manifest_path.is_file() {
         return Err(ImageError::MissingArtifact(manifest_path));
+    }
+
+    if let Some(pub_key) = public_key_or_path {
+        crate::signing::verify_manifest_file(&manifest_path, pub_key)?;
     }
 
     let raw = tokio::fs::read_to_string(&manifest_path)
@@ -168,7 +182,7 @@ pub async fn import_offline_bundle(
         })?;
     let manifest: ImageManifest =
         serde_json::from_str(&raw).map_err(|err| ImageError::ManifestParse {
-            path: manifest_path,
+            path: manifest_path.clone(),
             reason: err.to_string(),
         })?;
 
@@ -204,7 +218,117 @@ pub async fn import_offline_bundle(
     }
 
     verify_installed_image(paths, &manifest).await?;
-    write_json_atomic(&target_dir.join("manifest.json"), &manifest)?;
+
+    // Preserve exact manifest bytes so any detached Ed25519 signature remains valid after import.
+    let target_manifest = target_dir.join("manifest.json");
+    tokio::fs::copy(&manifest_path, &target_manifest)
+        .await
+        .map_err(|source| ImageError::Io {
+            path: target_manifest,
+            source,
+        })?;
+
+    let src_sig = crate::signing::signature_path_for(&manifest_path);
+    if src_sig.is_file() {
+        let dst_sig = crate::signing::signature_path_for(&target_dir.join("manifest.json"));
+        tokio::fs::copy(&src_sig, &dst_sig)
+            .await
+            .map_err(|source| ImageError::Io {
+                path: dst_sig,
+                source,
+            })?;
+    }
+
+    Ok(manifest)
+}
+
+/// Exports a locally installed Android `EROFS` image into a self-contained portable offline bundle
+/// directory (`manifest.json`, `catalog.json`, optional `manifest.json.sig`, and raw or `.zst`
+/// artifacts) suitable for USB drives or air-gapped Linux machines.
+pub async fn export_offline_bundle(
+    paths: &CosmoDroidPaths,
+    image_id: &str,
+    out_dir: &Path,
+    compress_zstd: bool,
+    zstd_level: i32,
+) -> Result<ImageManifest, ImageError> {
+    let src_dir = paths.image_dir(image_id);
+    let src_manifest = src_dir.join("manifest.json");
+    if !src_manifest.is_file() {
+        return Err(ImageError::ImageNotInstalled(image_id.to_string()));
+    }
+
+    let raw = tokio::fs::read_to_string(&src_manifest)
+        .await
+        .map_err(|source| ImageError::Io {
+            path: src_manifest.clone(),
+            source,
+        })?;
+    let manifest: ImageManifest =
+        serde_json::from_str(&raw).map_err(|err| ImageError::ManifestParse {
+            path: src_manifest.clone(),
+            reason: err.to_string(),
+        })?;
+
+    verify_installed_image(paths, &manifest).await?;
+
+    tokio::fs::create_dir_all(out_dir)
+        .await
+        .map_err(|source| ImageError::Io {
+            path: out_dir.to_path_buf(),
+            source,
+        })?;
+
+    let level = zstd_level.clamp(1, 19);
+    for artifact in &manifest.artifacts {
+        let src_file = src_dir.join(&artifact.filename);
+        if compress_zstd {
+            let dst_file = out_dir.join(format!("{}.zst", artifact.filename));
+            let src_owned = src_file.clone();
+            let dst_owned = dst_file.clone();
+            tokio::task::spawn_blocking(move || compress_file_zstd(&src_owned, &dst_owned, level))
+                .await
+                .map_err(|err| ImageError::Decompress {
+                    path: dst_file,
+                    reason: err.to_string(),
+                })??;
+        } else {
+            let dst_file = out_dir.join(&artifact.filename);
+            tokio::fs::copy(&src_file, &dst_file)
+                .await
+                .map_err(|source| ImageError::Io {
+                    path: dst_file,
+                    source,
+                })?;
+        }
+    }
+
+    // Copy original manifest bytes verbatim to preserve any detached signature.
+    let out_manifest = out_dir.join("manifest.json");
+    tokio::fs::copy(&src_manifest, &out_manifest)
+        .await
+        .map_err(|source| ImageError::Io {
+            path: out_manifest,
+            source,
+        })?;
+
+    let src_sig = crate::signing::signature_path_for(&src_manifest);
+    if src_sig.is_file() {
+        let out_sig = crate::signing::signature_path_for(&out_dir.join("manifest.json"));
+        tokio::fs::copy(&src_sig, &out_sig)
+            .await
+            .map_err(|source| ImageError::Io {
+                path: out_sig,
+                source,
+            })?;
+    }
+
+    let catalog = ImageCatalog {
+        schema_version: 1,
+        images: vec![manifest.clone()],
+    };
+    write_json_atomic(&out_dir.join("catalog.json"), &catalog)?;
+
     Ok(manifest)
 }
 
@@ -341,6 +465,72 @@ mod tests {
         let boot = mgr.resolve_boot_files("aosp-15-x86_64").unwrap();
         assert!(boot.system_erofs_path.is_file());
         assert!(boot.vendor_erofs_path.is_file());
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn exports_and_reimports_signed_offline_bundle() {
+        let root = std::env::temp_dir().join(format!("cd-exp-{}", Uuid::new_v4()));
+        let raw_dir = root.join("raw");
+        let dist_dir = root.join("dist");
+        let export_dir = root.join("usb-export");
+        tokio::fs::create_dir_all(&raw_dir).await.unwrap();
+
+        for (name, data) in [
+            ("vmlinuz", b"kernel".as_slice()),
+            ("initrd.img", b"initrd".as_slice()),
+            ("system.erofs", b"system-erofs-data".as_slice()),
+            ("vendor.erofs", b"vendor-erofs-data".as_slice()),
+        ] {
+            tokio::fs::write(raw_dir.join(name), data).await.unwrap();
+        }
+
+        build_release_bundle(
+            &ErofsReleaseInput {
+                id: "aosp-15-signed".into(),
+                name: "Signed AOSP 15".into(),
+                android_api_level: 35,
+                android_version: "15".into(),
+                release_version: Version::new(0, 5, 0),
+                channel: ImageChannel::Stable,
+                primary_abi: AndroidAbi::X86_64,
+                supports_16k_pages: true,
+                kernel_path: raw_dir.join("vmlinuz"),
+                initrd_path: raw_dir.join("initrd.img"),
+                system_erofs_path: raw_dir.join("system.erofs"),
+                vendor_erofs_path: raw_dir.join("vendor.erofs"),
+                download_base_url: "https://example.invalid/v0.5.0".into(),
+                compress_zstd: false,
+                zstd_level: 3,
+            },
+            &dist_dir,
+        )
+        .await
+        .unwrap();
+
+        let pair = crate::signing::generate_signing_keypair();
+        let (priv_path, pub_path) =
+            crate::signing::write_keypair_files(&root.join("keys"), &pair).unwrap();
+        crate::signing::sign_manifest_file(&dist_dir.join("manifest.json"), &priv_path).unwrap();
+
+        let paths_a = CosmoDroidPaths::under_root(root.join("machine-a"));
+        paths_a.ensure_all().unwrap();
+        import_offline_bundle_verified(&paths_a, &dist_dir, Some(&pub_path.to_string_lossy()))
+            .await
+            .unwrap();
+
+        export_offline_bundle(&paths_a, "aosp-15-signed", &export_dir, true, 3)
+            .await
+            .unwrap();
+        assert!(export_dir.join("manifest.json.sig").is_file());
+        assert!(export_dir.join("system.erofs.zst").is_file());
+
+        let paths_b = CosmoDroidPaths::under_root(root.join("machine-b"));
+        paths_b.ensure_all().unwrap();
+        import_offline_bundle_verified(&paths_b, &export_dir, Some(&pair.public_key_hex))
+            .await
+            .unwrap();
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

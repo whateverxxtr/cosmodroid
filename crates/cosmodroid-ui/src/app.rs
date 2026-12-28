@@ -68,6 +68,13 @@ pub enum Message {
     OfflineBundlePathChanged(String),
     SubmitImportOfflineImage,
     ImageDownloadFinished(Result<String, String>),
+    SetImageChannel(cosmodroid_core::ImageChannel),
+    VerifyInstalledImage(String),
+    RemoveInstalledImage(String),
+    PruneUnusedImages,
+    CloneInstance(Uuid),
+    ResetInstance(Uuid),
+    InstancesReloaded(Result<String, String>),
     OverlayIdChanged(String),
     OverlaySourceChanged(String),
     OverlayKindSelected(usize),
@@ -383,6 +390,20 @@ impl cosmic::Application for CosmoDroidApp {
             Message::RefreshDaemon => self.spawn_daemon_poll(),
             Message::DownloadDefaultImage => self.spawn_image_download(),
             Message::SubmitImportOfflineImage => self.spawn_import_offline_image(),
+            Message::VerifyInstalledImage(id) => self.spawn_verify_image(id),
+            Message::RemoveInstalledImage(id) => self.spawn_remove_image(id),
+            Message::PruneUnusedImages => self.spawn_prune_images(),
+            Message::CloneInstance(id) => self.spawn_clone_instance(id),
+            Message::ResetInstance(id) => self.spawn_reset_instance(id),
+            Message::InstancesReloaded(res) => {
+                let repo = ConfigRepository::new(self.paths.clone());
+                self.state.instances = repo.list_instances().unwrap_or_default();
+                self.state.last_toast = Some(match res {
+                    Ok(msg) => msg,
+                    Err(err) => format!("Örnek işlemi başarısız: {err}"),
+                });
+                self.spawn_daemon_poll()
+            }
             Message::SubmitInstallOverlay => self.spawn_install_overlay(),
             Message::ToggleOverlay(id, enabled) => self.spawn_toggle_overlay(id, enabled),
             Message::RemoveOverlay(id) => self.spawn_remove_overlay(id),
@@ -465,6 +486,14 @@ impl CosmoDroidApp {
             Message::DaemonPolled(res) => self.on_daemon_polled(res),
             Message::DaemonEventReceived(evt) => self.on_daemon_event(evt),
             Message::ImageDownloadFinished(res) => self.on_image_download_finished(res),
+            Message::SetImageChannel(ch) => {
+                self.state.global_config.image_channel = ch;
+                self.persist_global_config();
+                self.state.last_toast = Some(format!(
+                    "Android imaj güncelleme kanalı '{}' olarak kaydedildi.",
+                    ch.as_str()
+                ));
+            }
             Message::OfflineBundlePathChanged(p) => self.state.offline_bundle_path_draft = p,
             Message::OverlayIdChanged(id) => self.state.overlay_id_draft = id,
             Message::OverlaySourceChanged(src) => self.state.overlay_source_draft = src,

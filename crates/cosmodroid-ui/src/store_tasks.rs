@@ -542,6 +542,8 @@ impl CosmoDroidApp {
                             description: "Modüler salt-okunur EROFS eklentisi".into(),
                             source_path_or_url: source,
                             expected_sha256: None,
+                            min_api: None,
+                            max_api: None,
                         })
                         .await
                         .map_err(|e| e.to_string())?
@@ -563,6 +565,8 @@ impl CosmoDroidApp {
                     description: "Modüler salt-okunur EROFS eklentisi".into(),
                     expected_sha256: None,
                     enable_on_install: true,
+                    min_api: None,
+                    max_api: None,
                 };
                 if source.starts_with("http://") || source.starts_with("https://") {
                     mgr.install_from_url(&spec, &source)
@@ -633,6 +637,192 @@ impl CosmoDroidApp {
         )
     }
 
+    pub(crate) fn spawn_verify_image(&self, image_id: String) -> Task<cosmic::Action<Message>> {
+        let paths = self.paths.clone();
+        Task::perform(
+            async move {
+                let mgr = cosmodroid_image::HttpImageManager::new(paths.clone())
+                    .map_err(|e| e.to_string())?;
+                let manifest = mgr
+                    .load_installed_manifest(&image_id)
+                    .map_err(|e| e.to_string())?;
+                cosmodroid_image::verify_installed_image(&paths, &manifest)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(format!("'{image_id}' SHA-256 doğrulaması başarılı."))
+            },
+            |res| cosmic::action::app(Message::ImageDownloadFinished(res)),
+        )
+    }
+
+    pub(crate) fn spawn_remove_image(&self, image_id: String) -> Task<cosmic::Action<Message>> {
+        let socket = self.paths.daemon_socket();
+        let paths = self.paths.clone();
+        Task::perform(
+            async move {
+                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui").await {
+                    return match client
+                        .call(DaemonRequest::RemoveImage {
+                            image_id: image_id.clone(),
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::Ok => Ok(format!("'{image_id}' imajı silindi.")),
+                        DaemonResponse::Error { message, .. } => Err(message),
+                        other => Err(format!("beklenmeyen yanıt: {other:?}")),
+                    };
+                }
+                let repo = cosmodroid_core::ConfigRepository::new(paths.clone());
+                let in_use = repo
+                    .list_instances()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .any(|i| i.image_id == image_id);
+                if in_use {
+                    return Err(format!(
+                        "'{image_id}' aktif bir VM örneği tarafından kullanılıyor."
+                    ));
+                }
+                let mgr =
+                    cosmodroid_image::HttpImageManager::new(paths).map_err(|e| e.to_string())?;
+                mgr.remove_image(&image_id).map_err(|e| e.to_string())?;
+                Ok(format!("'{image_id}' imajı silindi."))
+            },
+            |res| cosmic::action::app(Message::ImageDownloadFinished(res)),
+        )
+    }
+
+    pub(crate) fn spawn_prune_images(&self) -> Task<cosmic::Action<Message>> {
+        let socket = self.paths.daemon_socket();
+        let paths = self.paths.clone();
+        Task::perform(
+            async move {
+                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui").await {
+                    return match client
+                        .call(DaemonRequest::PruneImages)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::PrunedImages { removed_ids } => {
+                            Ok(if removed_ids.is_empty() {
+                                "Kullanılmayan Android imajı bulunamadı.".into()
+                            } else {
+                                format!("{} kullanılmayan imaj temizlendi.", removed_ids.len())
+                            })
+                        }
+                        DaemonResponse::Error { message, .. } => Err(message),
+                        other => Err(format!("beklenmeyen yanıt: {other:?}")),
+                    };
+                }
+                let repo = cosmodroid_core::ConfigRepository::new(paths.clone());
+                let used: std::collections::HashSet<String> = repo
+                    .list_instances()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|i| i.image_id)
+                    .collect();
+                let mgr =
+                    cosmodroid_image::HttpImageManager::new(paths).map_err(|e| e.to_string())?;
+                let mut count = 0usize;
+                for m in mgr.list_installed_manifests().map_err(|e| e.to_string())? {
+                    if !used.contains(&m.id) && matches!(mgr.remove_image(&m.id), Ok(true)) {
+                        count += 1;
+                    }
+                }
+                Ok(if count == 0 {
+                    "Kullanılmayan Android imajı bulunamadı.".into()
+                } else {
+                    format!("{count} kullanılmayan imaj temizlendi.")
+                })
+            },
+            |res| cosmic::action::app(Message::ImageDownloadFinished(res)),
+        )
+    }
+
+    pub(crate) fn spawn_clone_instance(
+        &self,
+        source_id: uuid::Uuid,
+    ) -> Task<cosmic::Action<Message>> {
+        let socket = self.paths.daemon_socket();
+        let paths = self.paths.clone();
+        Task::perform(
+            async move {
+                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui").await {
+                    return match client
+                        .call(DaemonRequest::CloneInstance {
+                            source_id: source_id.to_string(),
+                            new_name: String::new(),
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::InstanceCreated { summary } => {
+                            Ok(format!("'{}' CoW klonu oluşturuldu.", summary.name))
+                        }
+                        DaemonResponse::Error { message, .. } => Err(message),
+                        other => Err(format!("beklenmeyen yanıt: {other:?}")),
+                    };
+                }
+                let repo = cosmodroid_core::ConfigRepository::new(paths.clone());
+                let src = repo.get_instance(source_id).map_err(|e| e.to_string())?;
+                let cid = repo.allocate_next_vsock_cid().map_err(|e| e.to_string())?;
+                let mut cloned = cosmodroid_core::InstanceConfig::new_default(
+                    format!("{} (Klon)", src.name),
+                    src.image_id,
+                    cid,
+                );
+                cloned.display = src.display;
+                cloned.device_profile = src.device_profile;
+                cloned.resources = src.resources;
+                cloned.disabled_overlays = src.disabled_overlays;
+                repo.save_instance(&cloned).map_err(|e| e.to_string())?;
+                let src_disk = paths.instance_dir(source_id).join("userdata.qcow2");
+                if src_disk.is_file() {
+                    let dst_disk = paths.instance_dir(cloned.id).join("userdata.qcow2");
+                    let _ = tokio::fs::copy(&src_disk, &dst_disk).await;
+                }
+                Ok(format!("'{}' klonu oluşturuldu.", cloned.name))
+            },
+            |res| cosmic::action::app(Message::InstancesReloaded(res)),
+        )
+    }
+
+    pub(crate) fn spawn_reset_instance(
+        &self,
+        instance_id: uuid::Uuid,
+    ) -> Task<cosmic::Action<Message>> {
+        let socket = self.paths.daemon_socket();
+        let paths = self.paths.clone();
+        Task::perform(
+            async move {
+                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui").await {
+                    return match client
+                        .call(DaemonRequest::ResetInstance {
+                            instance_id: instance_id.to_string(),
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        DaemonResponse::Ok => {
+                            Ok("Örnek fabrika ayarlarına sıfırlandı (userdata temizlendi).".into())
+                        }
+                        DaemonResponse::Error { message, .. } => Err(message),
+                        other => Err(format!("beklenmeyen yanıt: {other:?}")),
+                    };
+                }
+                let disk = paths.instance_dir(instance_id).join("userdata.qcow2");
+                if disk.exists() {
+                    tokio::fs::remove_file(&disk)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok("Örnek fabrika ayarlarına sıfırlandı (userdata temizlendi).".into())
+            },
+            |res| cosmic::action::app(Message::InstancesReloaded(res)),
+        )
+    }
+
     fn resolve_target_instance_id(&self) -> Option<uuid::Uuid> {
         self.state
             .viewport
@@ -655,6 +845,8 @@ pub(crate) fn list_local_overlay_summaries(
             description: r.description,
             size_bytes: r.size_bytes,
             enabled: r.enabled,
+            min_api: r.min_api,
+            max_api: r.max_api,
         })
         .collect())
 }

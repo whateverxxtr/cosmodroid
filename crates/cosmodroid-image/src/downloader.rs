@@ -5,10 +5,11 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use cosmodroid_core::{ArtifactRole, CosmoDroidPaths, ImageArtifact, ImageManifest};
+use cosmodroid_core::{ArtifactRole, CosmoDroidPaths, ImageArtifact, ImageChannel, ImageManifest};
 use futures_util::StreamExt;
 use reqwest::header::RANGE;
 use reqwest::{Client, StatusCode};
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -27,6 +28,19 @@ pub const CATALOG_URL_ENV: &str = "COSMODROID_IMAGE_CATALOG";
 pub struct ImageCatalog {
     pub schema_version: u32,
     pub images: Vec<ImageManifest>,
+}
+
+/// Summary of an available incremental update for a locally installed Android `EROFS` image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageUpdateInfo {
+    pub image_id: String,
+    pub installed_version: Version,
+    pub available_version: Version,
+    pub channel: ImageChannel,
+    /// Filenames of artifacts whose `SHA-256` changed and need to be downloaded.
+    pub changed_artifacts: Vec<String>,
+    /// Compressed bytes required to download ONLY the changed artifacts.
+    pub incremental_download_bytes: u64,
 }
 
 /// Resolved local paths of the four core boot artifacts for an installed image.
@@ -69,6 +83,65 @@ impl HttpImageManager {
             catalog_url: catalog_url.into(),
             client,
         })
+    }
+
+    /// Fetches available image manifests filtered to a specific [`ImageChannel`].
+    pub async fn fetch_catalog_for_channel(
+        &self,
+        channel: ImageChannel,
+    ) -> Result<Vec<ImageManifest>, ImageError> {
+        let all = self.fetch_catalog().await?;
+        Ok(all.into_iter().filter(|m| m.channel == channel).collect())
+    }
+
+    /// Checks all locally installed images against the remote catalog for `channel`,
+    /// returning incremental delta metadata showing which artifacts changed.
+    pub async fn check_image_updates(
+        &self,
+        channel: ImageChannel,
+    ) -> Result<Vec<ImageUpdateInfo>, ImageError> {
+        let installed = self.list_installed_manifests()?;
+        if installed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let remote = self.fetch_catalog_for_channel(channel).await?;
+        let mut updates = Vec::new();
+
+        for local in &installed {
+            let Some(candidate) = remote.iter().find(|r| r.id == local.id) else {
+                continue;
+            };
+            let (changed_artifacts, incremental_download_bytes) =
+                compute_artifact_delta(local, candidate);
+            if candidate.release_version > local.release_version
+                || (!changed_artifacts.is_empty()
+                    && candidate.release_version >= local.release_version)
+            {
+                updates.push(ImageUpdateInfo {
+                    image_id: local.id.clone(),
+                    installed_version: local.release_version.clone(),
+                    available_version: candidate.release_version.clone(),
+                    channel: candidate.channel,
+                    changed_artifacts,
+                    incremental_download_bytes,
+                });
+            }
+        }
+
+        updates.sort_by(|a, b| a.image_id.cmp(&b.image_id));
+        Ok(updates)
+    }
+
+    /// Removes a locally installed Android image directory from disk.
+    ///
+    /// Callers managing VM instances should verify no instance references `image_id` first.
+    pub fn remove_image(&self, image_id: &str) -> Result<bool, ImageError> {
+        let dir = self.paths.image_dir(image_id);
+        if !dir.exists() {
+            return Ok(false);
+        }
+        std::fs::remove_dir_all(&dir).map_err(|source| ImageError::Io { path: dir, source })?;
+        Ok(true)
     }
 
     /// Lists all locally installed images by scanning `images/*/manifest.json`.
@@ -411,6 +484,24 @@ impl ImageManager for HttpImageManager {
     }
 }
 
+fn compute_artifact_delta(local: &ImageManifest, remote: &ImageManifest) -> (Vec<String>, u64) {
+    let mut changed = Vec::new();
+    let mut download_bytes = 0u64;
+
+    for artifact in &remote.artifacts {
+        let unchanged = local.artifacts.iter().any(|existing| {
+            existing.filename == artifact.filename
+                && existing.sha256.eq_ignore_ascii_case(&artifact.sha256)
+        });
+        if !unchanged {
+            changed.push(artifact.filename.clone());
+            download_bytes = download_bytes.saturating_add(artifact.compressed_bytes);
+        }
+    }
+
+    (changed, download_bytes)
+}
+
 fn emit_progress(
     tx: Option<&mpsc::UnboundedSender<DownloadProgress>>,
     filename: &str,
@@ -452,6 +543,8 @@ async fn decompress_zstd_file(src: &Path, dst: &Path) -> Result<(), ImageError> 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use chrono::Utc;
     use cosmodroid_core::{AndroidAbi, ImageChannel};
@@ -461,9 +554,13 @@ mod tests {
     use tokio::net::TcpListener;
     use uuid::Uuid;
 
-    async fn spawn_mock_http_server(routes: Vec<(String, Vec<u8>)>) -> String {
+    async fn spawn_mock_http_server(
+        routes: Vec<(String, Vec<u8>)>,
+    ) -> (String, Arc<tokio::sync::Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let hits_clone = Arc::clone(&hits);
 
         tokio::spawn(async move {
             loop {
@@ -471,6 +568,7 @@ mod tests {
                     break;
                 };
                 let routes = routes.clone();
+                let hits_inner = Arc::clone(&hits_clone);
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
                     let Ok(n) = stream.read(&mut buf).await else {
@@ -485,6 +583,7 @@ mod tests {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
+                    hits_inner.lock().await.push(req_path.to_string());
 
                     if let Some((_, body)) = routes.iter().find(|(p, _)| p == req_path) {
                         let header = format!(
@@ -502,7 +601,7 @@ mod tests {
             }
         });
 
-        format!("http://{addr}")
+        (format!("http://{addr}"), hits)
     }
 
     #[tokio::test]
@@ -514,7 +613,7 @@ mod tests {
         let kernel_plain = b"cosmodroid-virtio-kernel-bytes".to_vec();
         let kernel_hash = hex::encode(Sha256::digest(&kernel_plain));
 
-        let base_url = spawn_mock_http_server(vec![
+        let (base_url, _hits) = spawn_mock_http_server(vec![
             ("/system.erofs.zst".into(), system_zst.clone()),
             ("/vmlinuz".into(), kernel_plain.clone()),
         ])
@@ -579,6 +678,115 @@ mod tests {
         bad_manifest.artifacts[0].sha256 = "0".repeat(64);
         let err = mgr.ensure_image_installed(&bad_manifest).await.unwrap_err();
         assert!(matches!(err, ImageError::ChecksumMismatch { .. }));
+
+        assert!(mgr.remove_image("aosp-15-test").unwrap());
+        assert!(!mgr.remove_image("aosp-15-test").unwrap());
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn incremental_update_skips_unchanged_system_erofs_and_downloads_only_new_kernel() {
+        let system_plain = b"unchanged-large-system-erofs-partition".repeat(64);
+        let system_hash = hex::encode(Sha256::digest(&system_plain));
+        let kernel_v1 = b"kernel-v1".to_vec();
+        let kernel_v1_hash = hex::encode(Sha256::digest(&kernel_v1));
+        let kernel_v2 = b"kernel-v2-patched-virtio".to_vec();
+        let kernel_v2_hash = hex::encode(Sha256::digest(&kernel_v2));
+
+        let (base_url, hits) = spawn_mock_http_server(vec![
+            ("/system.erofs".into(), system_plain.clone()),
+            ("/vmlinuz-v1".into(), kernel_v1.clone()),
+            ("/vmlinuz-v2".into(), kernel_v2.clone()),
+        ])
+        .await;
+
+        let root = std::env::temp_dir().join(format!("cosmodroid-inc-{}", Uuid::new_v4()));
+        let paths = CosmoDroidPaths::under_root(&root);
+        let catalog_path = root.join("catalog.json");
+
+        let v1_manifest = ImageManifest {
+            id: "aosp-15-x86_64".into(),
+            name: "AOSP 15".into(),
+            android_api_level: 35,
+            android_version: "15".into(),
+            release_version: Version::new(0, 5, 0),
+            channel: ImageChannel::Stable,
+            primary_abi: AndroidAbi::X86_64,
+            supports_16k_pages: true,
+            published_at: Utc::now(),
+            artifacts: vec![
+                ImageArtifact {
+                    role: ArtifactRole::SystemErofs,
+                    filename: "system.erofs".into(),
+                    download_url: format!("{base_url}/system.erofs"),
+                    sha256: system_hash.clone(),
+                    compressed_bytes: system_plain.len() as u64,
+                    uncompressed_bytes: system_plain.len() as u64,
+                },
+                ImageArtifact {
+                    role: ArtifactRole::BootKernel,
+                    filename: "vmlinuz".into(),
+                    download_url: format!("{base_url}/vmlinuz-v1"),
+                    sha256: kernel_v1_hash,
+                    compressed_bytes: kernel_v1.len() as u64,
+                    uncompressed_bytes: kernel_v1.len() as u64,
+                },
+            ],
+        };
+
+        let mut v2_manifest = v1_manifest.clone();
+        v2_manifest.release_version = Version::new(0, 5, 1);
+        v2_manifest.artifacts[1] = ImageArtifact {
+            role: ArtifactRole::BootKernel,
+            filename: "vmlinuz".into(),
+            download_url: format!("{base_url}/vmlinuz-v2"),
+            sha256: kernel_v2_hash,
+            compressed_bytes: kernel_v2.len() as u64,
+            uncompressed_bytes: kernel_v2.len() as u64,
+        };
+
+        let catalog = ImageCatalog {
+            schema_version: 1,
+            images: vec![v2_manifest.clone()],
+        };
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::write(&catalog_path, serde_json::to_vec(&catalog).unwrap())
+            .await
+            .unwrap();
+
+        let mgr = HttpImageManager::with_catalog_url(
+            paths.clone(),
+            catalog_path.to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        mgr.ensure_image_installed(&v1_manifest).await.unwrap();
+        let updates = mgr.check_image_updates(ImageChannel::Stable).await.unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].changed_artifacts, vec!["vmlinuz".to_string()]);
+        assert_eq!(
+            updates[0].incremental_download_bytes,
+            kernel_v2.len() as u64
+        );
+
+        let beta_updates = mgr.check_image_updates(ImageChannel::Beta).await.unwrap();
+        assert_eq!(beta_updates.len(), 0);
+
+        // Apply incremental update: system.erofs MUST NOT be fetched a second time.
+        mgr.ensure_image_installed(&v2_manifest).await.unwrap();
+
+        let requested = hits.lock().await;
+        let system_hits = requested
+            .iter()
+            .filter(|p| p.as_str() == "/system.erofs")
+            .count();
+        let v2_hits = requested
+            .iter()
+            .filter(|p| p.as_str() == "/vmlinuz-v2")
+            .count();
+        assert_eq!(system_hits, 1);
+        assert_eq!(v2_hits, 1);
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

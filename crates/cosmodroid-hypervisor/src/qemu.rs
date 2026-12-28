@@ -278,8 +278,15 @@ pub fn build_qemu_args(
         .map_err(|e| HypervisorError::InvalidConfig(e.to_string()))?;
 
     let mut cmdline = format!(
-        "console=ttyS0 androidboot.hardware=cosmodroid androidboot.selinux=permissive cosmodroid.dpi={} cosmodroid.width={} cosmodroid.height={}",
-        config.display.dpi, config.display.width, config.display.height
+        "console=ttyS0 androidboot.hardware=cosmodroid androidboot.selinux=permissive cosmodroid.dpi={} cosmodroid.width={} cosmodroid.height={} cosmodroid.refresh_hz={} cosmodroid.brand={} cosmodroid.model={} cosmodroid.manufacturer={} cosmodroid.device={}",
+        config.display.dpi,
+        config.display.width,
+        config.display.height,
+        config.display.refresh_rate_hz,
+        sanitize_cmdline_token(&config.device_profile.brand),
+        sanitize_cmdline_token(&config.device_profile.model),
+        sanitize_cmdline_token(&config.device_profile.manufacturer),
+        sanitize_cmdline_token(&config.device_profile.device_codename),
     );
     if !artifacts.overlay_erofs_mounts.is_empty() {
         let ids: Vec<&str> = artifacts
@@ -433,6 +440,22 @@ fn push_audio_net_fs_args(
     args.push("virtio-net-pci,netdev=net0".into());
 }
 
+fn sanitize_cmdline_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "cosmodroid".into()
+    } else {
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,6 +489,22 @@ mod tests {
         assert!(joined.contains("pipewire,id=snd0"));
         assert!(joined.contains("vhost-user-fs-pci,chardev=charfs0,tag=cosmodroid_share"));
         assert!(joined.contains("dbus,addr=unix:path=/run/cosmodroid/display-1.sock,gl=on"));
+        assert!(joined.contains("cosmodroid.brand=asus"));
+        assert!(joined.contains("cosmodroid.model=ASUS_AI2501"));
+    }
+
+    #[test]
+    fn qemu_args_inject_sanitized_device_profile_boot_properties() {
+        let mut cfg = InstanceConfig::new_default("Pixel Profile", "aosp-15", 15);
+        cfg.device_profile = cosmodroid_core::DeviceProfile::pixel_9_pro();
+        let args = build_qemu_args(&cfg, &sample_artifacts(GpuBackend::Venus)).unwrap();
+        let joined = args.join(" ");
+
+        assert!(joined.contains("cosmodroid.brand=google"));
+        assert!(joined.contains("cosmodroid.model=Pixel_9_Pro"));
+        assert!(joined.contains("cosmodroid.manufacturer=Google"));
+        assert!(joined.contains("cosmodroid.device=caiman"));
+        assert!(joined.contains("cosmodroid.refresh_hz=120"));
     }
 
     #[test]

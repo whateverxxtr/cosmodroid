@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 cosmodroid-core.workspace = true
 cosmodroid-doctor.workspace = true
 cosmodroid-hypervisor.workspace = true
@@ -32,6 +33,6 @@ zbus.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-chrono.workspace = true
 cosmodroid-guest-agent.workspace = true
 semver.workspace = true
+serde_json.workspace = true

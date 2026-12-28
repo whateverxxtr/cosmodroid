@@ -119,6 +119,15 @@ pub enum ImageAction {
     Catalog {
         #[arg(long, help = "Override catalog URL or local JSON path")]
         catalog_url: Option<String>,
+        #[arg(long, help = "Filter catalog by channel (stable, beta, nightly)")]
+        channel: Option<String>,
+    },
+    #[command(about = "Check installed images for incremental updates in the active channel")]
+    Updates {
+        #[arg(long, help = "Override channel (stable, beta, nightly)")]
+        channel: Option<String>,
+        #[arg(long, help = "Override catalog URL or local JSON path")]
+        catalog_url: Option<String>,
     },
     #[command(about = "Download, decompress (.zst), and SHA-256 verify an Android image")]
     Pull {
@@ -129,10 +138,30 @@ pub enum ImageAction {
         #[arg(long, help = "Install directly from a local ImageManifest JSON file")]
         manifest_file: Option<PathBuf>,
     },
-    #[command(about = "Re-verify SHA-256 checksums of an installed Android image")]
+    #[command(about = "Re-verify SHA-256 checksums and optional Ed25519 signature of an image")]
     Verify {
         #[arg(help = "Installed image ID to verify")]
         image_id: String,
+        #[arg(
+            long,
+            help = "Optional Ed25519 public key hex string or .pub file path"
+        )]
+        public_key: Option<String>,
+    },
+    #[command(about = "Remove an installed image if no VM instance references it")]
+    Remove {
+        #[arg(help = "Installed image ID to remove")]
+        image_id: String,
+    },
+    #[command(about = "Remove all installed Android images not referenced by any VM instance")]
+    Prune,
+    #[command(about = "Generate a fresh Ed25519 release signing keypair (.key + .pub)")]
+    Keygen {
+        #[arg(
+            long,
+            help = "Directory to write cosmodroid-release.key (0600) and .pub"
+        )]
+        out_dir: PathBuf,
     },
     #[command(
         about = "Import an Offline All-in-One EROFS image bundle directory and verify SHA-256"
@@ -140,6 +169,22 @@ pub enum ImageAction {
     ImportOffline {
         #[arg(help = "Path to bundle directory containing manifest.json and EROFS/zst files")]
         bundle_dir: PathBuf,
+        #[arg(
+            long,
+            help = "Optional Ed25519 public key hex or .pub file path to verify signature"
+        )]
+        public_key: Option<String>,
+    },
+    #[command(about = "Export an installed EROFS image into a portable offline bundle directory")]
+    ExportOffline {
+        #[arg(help = "Installed image ID to export")]
+        image_id: String,
+        #[arg(long, help = "Destination directory for the portable offline bundle")]
+        out: PathBuf,
+        #[arg(long, help = "Compress exported artifacts with zstd (.zst)")]
+        compress_zstd: bool,
+        #[arg(long, default_value_t = 6, help = "zstd compression level (1..=19)")]
+        zstd_level: i32,
     },
     #[command(
         about = "Package built AOSP EROFS boot artifacts into manifest.json, catalog.json & .zst"
@@ -189,6 +234,11 @@ pub struct BuildManifestArgs {
     pub zstd_level: i32,
     #[arg(
         long,
+        help = "Optional Ed25519 private key file (.key) to sign manifest.json into manifest.json.sig"
+    )]
+    pub sign_key: Option<PathBuf>,
+    #[arg(
+        long,
         help = "Output directory for manifest.json, catalog.json, and packaged files"
     )]
     pub out: PathBuf,
@@ -218,6 +268,10 @@ pub enum OverlayAction {
         source: String,
         #[arg(long, help = "Optional expected uncompressed SHA-256 hex digest")]
         sha256: Option<String>,
+        #[arg(long, help = "Optional minimum compatible Android API level")]
+        min_api: Option<u32>,
+        #[arg(long, help = "Optional maximum compatible Android API level")]
+        max_api: Option<u32>,
     },
     #[command(about = "Enable an installed overlay so VMs mount it read-only on boot")]
     Enable {
@@ -229,10 +283,12 @@ pub enum OverlayAction {
         #[arg(help = "Overlay ID to disable")]
         id: String,
     },
-    #[command(about = "Re-verify SHA-256 integrity of an installed overlay image")]
+    #[command(about = "Re-verify SHA-256 integrity of one or all installed overlay images")]
     Verify {
-        #[arg(help = "Overlay ID to verify")]
-        id: String,
+        #[arg(help = "Overlay ID to verify (omit when using --all)")]
+        id: Option<String>,
+        #[arg(long, help = "Verify every installed overlay image")]
+        all: bool,
     },
     #[command(about = "Permanently remove an installed overlay from disk")]
     Remove {
@@ -270,6 +326,29 @@ pub enum InstanceAction {
     Show {
         #[arg(help = "Instance UUID or exact instance name")]
         target: String,
+    },
+    #[command(about = "Clone an existing VM instance with instant CoW userdata duplication")]
+    Clone {
+        #[arg(help = "Source instance UUID or exact name")]
+        source: String,
+        #[arg(help = "Name for the newly cloned VM instance")]
+        new_name: String,
+    },
+    #[command(about = "Factory-reset an instance by wiping its userdata.qcow2 (keeps base EROFS)")]
+    Reset {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+    },
+    #[command(about = "Enable or disable a specific overlay for a single VM instance")]
+    Overlay {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+        #[arg(help = "Overlay ID to toggle for this instance")]
+        overlay_id: String,
+        #[arg(long, help = "Allow this overlay to mount for this instance")]
+        enable: bool,
+        #[arg(long, help = "Exclude this overlay from mounting for this instance")]
+        disable: bool,
     },
     #[command(about = "Delete a saved instance configuration and its local directory")]
     Delete {

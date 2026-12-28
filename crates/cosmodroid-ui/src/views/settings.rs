@@ -23,6 +23,7 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
 
     col = col.push(cosmic_theme_card(state));
     col = col.push(global_preferences_section(state));
+    col = col.push(installed_images_and_channel_card(state));
     col = col.push(modular_overlays_card(state));
     col = col.push(play_store_auth_card(state));
     col = col.push(doctor_report_card(state));
@@ -77,6 +78,96 @@ fn global_preferences_section(state: &UiState) -> Element<'_, Message> {
         .into()
 }
 
+fn installed_images_and_channel_card(state: &UiState) -> Element<'_, Message> {
+    use cosmodroid_core::ImageChannel;
+
+    let sp = cosmic::theme::spacing();
+    let active_ch = state.global_config.image_channel;
+    let channel_row = widget::row::with_capacity(5)
+        .push(widget::text::caption("Güncelleme Kanalı:"))
+        .push(channel_btn(
+            "Stable",
+            active_ch == ImageChannel::Stable,
+            ImageChannel::Stable,
+        ))
+        .push(channel_btn(
+            "Beta",
+            active_ch == ImageChannel::Beta,
+            ImageChannel::Beta,
+        ))
+        .push(channel_btn(
+            "Nightly",
+            active_ch == ImageChannel::Nightly,
+            ImageChannel::Nightly,
+        ))
+        .push(h_spacer())
+        .push(
+            widget::button::standard("Kullanılmayanları Temizle")
+                .on_press(Message::PruneUnusedImages),
+        )
+        .spacing(sp.space_xs)
+        .align_y(Alignment::Center);
+
+    let mut col = widget::column::with_capacity(state.installed_images.len() + 4)
+        .push(widget::text::title4(
+            "Yüklü Android EROFS İmajları & Kanal Yönetimi",
+        ))
+        .push(channel_row)
+        .spacing(sp.space_xs);
+
+    if state.installed_images.is_empty() {
+        col = col.push(widget::text::body(
+            "Henüz kurulu Android imajı yok. Kütüphane sekmesinden tek tıkla indirebilir veya çevrimdışı EROFS paketi içe aktarabilirsiniz.",
+        ));
+    } else {
+        for img in &state.installed_images {
+            let verify_id = img.id.clone();
+            let remove_id = img.id.clone();
+            col = col.push(
+                widget::row::with_capacity(4)
+                    .push(widget::text::body(format!(
+                        "{} • Android {} (API {}) • v{} • {} • {} MiB",
+                        img.id,
+                        img.android_version,
+                        img.android_api_level,
+                        img.release_version,
+                        img.channel.as_str(),
+                        img.total_disk_bytes() / (1024 * 1024)
+                    )))
+                    .push(h_spacer())
+                    .push(
+                        widget::button::standard("Doğrula")
+                            .on_press(Message::VerifyInstalledImage(verify_id)),
+                    )
+                    .push(
+                        widget::button::destructive("Sil")
+                            .on_press(Message::RemoveInstalledImage(remove_id)),
+                    )
+                    .spacing(sp.space_xs)
+                    .align_y(Alignment::Center),
+            );
+        }
+    }
+
+    cosmic_card(col)
+}
+
+fn channel_btn(
+    label: &str,
+    selected: bool,
+    channel: cosmodroid_core::ImageChannel,
+) -> Element<'_, Message> {
+    if selected {
+        widget::button::suggested(label)
+            .on_press(Message::SetImageChannel(channel))
+            .into()
+    } else {
+        widget::button::standard(label)
+            .on_press(Message::SetImageChannel(channel))
+            .into()
+    }
+}
+
 fn modular_overlays_card(state: &UiState) -> Element<'_, Message> {
     let sp = cosmic::theme::spacing();
     let mut col = widget::column::with_capacity(state.installed_overlays.len() + 5)
@@ -96,10 +187,16 @@ fn modular_overlays_card(state: &UiState) -> Element<'_, Message> {
         for ov in &state.installed_overlays {
             let id_toggle = ov.id.clone();
             let id_remove = ov.id.clone();
+            let api_label = match (ov.min_api, ov.max_api) {
+                (Some(lo), Some(hi)) => format!("API {lo}..{hi}"),
+                (Some(lo), None) => format!("API >={lo}"),
+                (None, Some(hi)) => format!("API <={hi}"),
+                (None, None) => "Tüm API".into(),
+            };
             col = col.push(
                 widget::row::with_capacity(4)
                     .push(widget::text::body(format!(
-                        "{} ({}) • {} • v{} • {} KiB",
+                        "{} ({}) • {} • v{} • {api_label} • {} KiB",
                         ov.name,
                         ov.id,
                         ov.kind,
