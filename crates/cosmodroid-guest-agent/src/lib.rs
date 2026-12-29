@@ -31,7 +31,7 @@ pub struct AgentIdentity {
 impl Default for AgentIdentity {
     fn default() -> Self {
         Self {
-            agent_version: env!("CARGO_PKG_VERSION").into(),
+            agent_version: env!("COSMODROID_EFFECTIVE_VERSION").into(),
             android_api_level: 35,
             android_abi: "x86_64".into(),
         }

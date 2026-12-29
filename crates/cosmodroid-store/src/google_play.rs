@@ -145,7 +145,7 @@ impl GooglePlayProvider {
             .post(dispenser_url)
             .header(
                 USER_AGENT,
-                format!("CosmoDroid/{}", env!("CARGO_PKG_VERSION")),
+                format!("CosmoDroid/{}", cosmodroid_core::APP_VERSION),
             )
             .json(&body)
             .send()

@@ -97,7 +97,7 @@ pub fn export_support_bundle(
     // 1. Metadata header
     let meta = serde_json::json!({
         "generated_at": Utc::now().to_rfc3339(),
-        "cosmodroid_version": env!("CARGO_PKG_VERSION"),
+        "cosmodroid_version": cosmodroid_core::APP_VERSION,
         "arch": std::env::consts::ARCH,
         "redacted": true,
     });

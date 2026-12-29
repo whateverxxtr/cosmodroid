@@ -29,11 +29,24 @@ impl CosmoDroidApp {
                 self.persist_global_config();
             }
             Message::CheckSelfUpdate => return self.spawn_check_self_update(false),
+            Message::PeriodicSelfUpdateCheck => {
+                if self.state.global_config.check_app_updates_on_startup
+                    && !self.state.updater.checking
+                    && !self.state.updater.applying
+                    && self.state.updater.last_applied_version.is_none()
+                {
+                    return self.spawn_check_self_update(true);
+                }
+            }
             Message::SelfUpdateChecked { result, silent } => {
                 self.on_self_update_checked(result, silent);
             }
             Message::ApplySelfUpdate => return self.spawn_apply_self_update(),
-            Message::SelfUpdateApplied(res) => self.on_self_update_applied(res),
+            Message::SelfUpdateApplied(res) => return self.on_self_update_applied(res),
+            Message::SelfUpdateDaemonRestarted(res) => {
+                return self.on_self_update_daemon_restarted(res);
+            }
+            Message::RelaunchApp => return self.on_relaunch_app(),
             Message::ApplyUserSetup => return Self::spawn_apply_user_setup(),
             Message::UserSetupFinished(res) => self.on_user_setup_finished(res),
             Message::ExportSupportBundle => return self.spawn_export_support_bundle(),
@@ -116,11 +129,19 @@ impl CosmoDroidApp {
         self.state.updater.checking = false;
         match result {
             Ok(info) => {
+                let already_notified = self.state.updater.last_notified_version.as_deref()
+                    == Some(info.latest_version.as_str());
                 let msg = if info.update_available {
-                    Some(format!(
-                        "Yeni CosmoDroid sürümü hazır: v{} -> v{} ({})",
-                        info.current_version, info.latest_version, info.github_repo
-                    ))
+                    if !silent || !already_notified {
+                        self.state.updater.last_notified_version =
+                            Some(info.latest_version.clone());
+                        Some(format!(
+                            "Yeni CosmoDroid sürümü hazır: v{} -> v{} ({})",
+                            info.current_version, info.latest_version, info.github_repo
+                        ))
+                    } else {
+                        None
+                    }
                 } else if !silent {
                     Some(format!(
                         "CosmoDroid v{} güncel ({}).",
@@ -159,21 +180,102 @@ impl CosmoDroidApp {
         )
     }
 
-    fn on_self_update_applied(&mut self, res: Result<AppUpdateAppliedInfo, String>) {
+    fn on_self_update_applied(
+        &mut self,
+        res: Result<AppUpdateAppliedInfo, String>,
+    ) -> Task<cosmic::Action<Message>> {
         self.state.updater.applying = false;
         match res {
             Ok(out) => {
+                let install_dir = PathBuf::from(&out.install_dir);
+                let version = out.installed_version.clone();
                 let note = format!(
-                    "v{} atomik olarak {} dizinine yüklendi ({}). Yeni sürümü etkinleştirmek için CosmoDroid'i yeniden başlatın.",
+                    "v{} atomik olarak {} dizinine yüklendi ({}). Daemon yenileniyor — yeni sürümü etkinleştirmek için 'Yeniden Başlat' düğmesine tıklayın.",
                     out.installed_version,
                     out.install_dir,
                     out.updated_binaries.join(", ")
                 );
+                self.state.updater.last_applied_version = Some(version.clone());
+                self.state.updater.last_applied_install_dir = Some(install_dir.clone());
                 self.state.updater.last_applied_note = Some(note.clone());
+                if let Some(check) = &mut self.state.updater.latest_check {
+                    check.update_available = false;
+                }
                 self.state.last_toast = Some(note);
+                Task::perform(
+                    async move {
+                        crate::store_tasks::restart_local_daemon_from(Some(install_dir), &version)
+                            .await
+                    },
+                    |r| cosmic::action::app(Message::SelfUpdateDaemonRestarted(r)),
+                )
             }
             Err(err) => {
                 self.state.last_toast = Some(format!("Güncelleme uygulanamadı: {err}"));
+                Task::none()
+            }
+        }
+    }
+
+    fn on_self_update_daemon_restarted(
+        &mut self,
+        res: Result<String, String>,
+    ) -> Task<cosmic::Action<Message>> {
+        let ver = self
+            .state
+            .updater
+            .last_applied_version
+            .as_deref()
+            .unwrap_or(cosmodroid_core::APP_VERSION);
+        match res {
+            Ok(msg) => {
+                let summary = format!(
+                    "v{ver} hazır! {msg} Yeni arayüz için 'Yeniden Başlat' düğmesine tıklayın."
+                );
+                self.state.updater.last_applied_note = Some(summary.clone());
+                self.state.last_toast = Some(summary);
+            }
+            Err(err) => {
+                self.state.last_toast = Some(format!(
+                    "v{ver} yüklendi ancak daemon otomatik yenilenemedi: {err}"
+                ));
+            }
+        }
+        self.spawn_daemon_poll()
+    }
+
+    fn on_relaunch_app(&mut self) -> Task<cosmic::Action<Message>> {
+        use std::process::{Command, Stdio};
+
+        let target_ui = self
+            .state
+            .updater
+            .last_applied_install_dir
+            .as_ref()
+            .map(|dir| dir.join("cosmodroid-ui"))
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                let candidate = detect_install_bin_dir().join("cosmodroid-ui");
+                candidate.is_file().then_some(candidate)
+            })
+            .or_else(|| std::env::current_exe().ok());
+
+        let Some(exe) = target_ui else {
+            self.state.last_toast = Some("Yeni cosmodroid-ui ikilisi bulunamadı.".into());
+            return Task::none();
+        };
+
+        match Command::new(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => cosmic::iced::exit(),
+            Err(err) => {
+                self.state.last_toast =
+                    Some(format!("{} yeniden başlatılamadı: {err}", exe.display()));
+                Task::none()
             }
         }
     }
@@ -280,6 +382,7 @@ async fn check_self_update_via_daemon_or_direct(
                 include_prereleases: false,
             })
             .await
+        && info.current_version == cosmodroid_core::APP_VERSION
     {
         return Ok(*info);
     }
@@ -291,7 +394,7 @@ async fn check_self_update_via_daemon_or_direct(
     {
         source.api_base_url = base.trim().to_string();
     }
-    let res = check_for_updates(&client, &source, env!("CARGO_PKG_VERSION"))
+    let res = check_for_updates(&client, &source, cosmodroid_core::APP_VERSION)
         .await
         .map_err(|e| e.to_string())?;
     let rel = res.release.as_ref();
@@ -337,7 +440,7 @@ async fn apply_self_update_via_daemon_or_direct(
     {
         source.api_base_url = base.trim().to_string();
     }
-    let check = check_for_updates(&client, &source, env!("CARGO_PKG_VERSION"))
+    let check = check_for_updates(&client, &source, cosmodroid_core::APP_VERSION)
         .await
         .map_err(|e| e.to_string())?;
     if !check.update_available {

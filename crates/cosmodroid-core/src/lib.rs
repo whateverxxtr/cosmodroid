@@ -34,3 +34,21 @@ pub const APP_ID: &str = "io.github.cosmodroid.CosmoDroid";
 
 /// Human-readable application name.
 pub const APP_NAME: &str = "CosmoDroid";
+
+/// Effective semantic version stamped at build time.
+///
+/// Defaults to `CARGO_PKG_VERSION`, and can be overridden via `COSMODROID_BUILD_VERSION`
+/// during GitHub Actions auto-releases so every published binary matches its GitHub Release tag.
+pub const APP_VERSION: &str = env!("COSMODROID_EFFECTIVE_VERSION");
+
+#[cfg(test)]
+mod tests {
+    use super::APP_VERSION;
+
+    #[test]
+    fn app_version_is_non_empty_semver_without_v_prefix() {
+        assert_ne!(APP_VERSION, "");
+        assert!(!APP_VERSION.starts_with(['v', 'V']));
+        assert!(APP_VERSION.split('.').count() >= 3);
+    }
+}

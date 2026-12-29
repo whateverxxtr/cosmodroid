@@ -78,7 +78,7 @@ impl Orchestrator {
             }
         };
         let source = self.resolve_update_source(repo_override, include_prereleases);
-        let current = env!("CARGO_PKG_VERSION");
+        let current = cosmodroid_core::APP_VERSION;
 
         match check_for_updates(&client, &source, current).await {
             Ok(result) => {
@@ -139,7 +139,7 @@ impl Orchestrator {
             }
         };
         let source = self.resolve_update_source(repo_override, include_prereleases);
-        let current = env!("CARGO_PKG_VERSION");
+        let current = cosmodroid_core::APP_VERSION;
 
         let check = match check_for_updates(&client, &source, current).await {
             Ok(res) => res,

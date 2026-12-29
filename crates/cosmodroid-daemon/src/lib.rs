@@ -413,7 +413,7 @@ impl Orchestrator {
             };
         }
         DaemonResponse::HandshakeAck {
-            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            daemon_version: cosmodroid_core::APP_VERSION.to_string(),
             protocol_version: DAEMON_PROTOCOL_VERSION,
         }
     }

@@ -125,7 +125,7 @@ pub fn export_backup(
 
     let manifest = BackupManifest {
         schema_version: 1,
-        cosmodroid_version: env!("CARGO_PKG_VERSION").into(),
+        cosmodroid_version: cosmodroid_core::APP_VERSION.into(),
         created_at: Utc::now(),
         includes_snapshots: include_snapshots,
         entries: entries.clone(),

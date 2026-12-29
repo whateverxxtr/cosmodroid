@@ -23,6 +23,11 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
         .align_y(Alignment::Center);
     col = col.push(header);
 
+    // Live GitHub Self-Update / Relaunch banner
+    if let Some(banner) = self_update_banner(state) {
+        col = col.push(banner);
+    }
+
     // First-launch on-demand Android EROFS image download card
     if state.needs_first_launch_image() {
         col = col.push(first_launch_image_card(state));
@@ -33,7 +38,7 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
         let notice = widget::row::with_capacity(3)
             .push(widget::text::body(format!(
                 "Arka planda eski cosmodroid-daemon (v{old_ver}) çalışıyor (uygulama v{}). VM başlatmak için daemon'u yeniden başlatın.",
-                env!("CARGO_PKG_VERSION")
+                cosmodroid_core::APP_VERSION
             )))
             .push(h_spacer())
             .push(
@@ -114,6 +119,48 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
     )
     .height(Length::Fill)
     .into()
+}
+
+fn self_update_banner(state: &UiState) -> Option<Element<'_, Message>> {
+    let sp = cosmic::theme::spacing();
+    if let Some(ver) = &state.updater.last_applied_version {
+        let banner = widget::row::with_capacity(3)
+            .push(widget::text::body(format!(
+                "CosmoDroid v{ver} yüklendi ve arka plan servisi yenilendi!"
+            )))
+            .push(h_spacer())
+            .push(
+                widget::button::suggested(format!("Yeni Sürümü Başlat (v{ver})"))
+                    .on_press(Message::RelaunchApp),
+            )
+            .align_y(Alignment::Center)
+            .spacing(sp.space_s);
+        return Some(cosmic_card(banner));
+    }
+    if let Some(check) = &state.updater.latest_check
+        && check.update_available
+        && !check.flatpak_sandbox
+    {
+        let banner = widget::row::with_capacity(4)
+            .push(widget::text::body(format!(
+                "GitHub üzerinde yeni CosmoDroid sürümü hazır: v{} -> v{}",
+                check.current_version, check.latest_version
+            )))
+            .push(h_spacer())
+            .push(
+                widget::button::suggested(if state.updater.applying {
+                    "Güncelleniyor..."
+                } else {
+                    "Şimdi Güncelle"
+                })
+                .on_press(Message::ApplySelfUpdate),
+            )
+            .push(widget::button::standard("Detaylar").on_press(Message::JumpToSettings))
+            .align_y(Alignment::Center)
+            .spacing(sp.space_xs);
+        return Some(cosmic_card(banner));
+    }
+    None
 }
 
 fn first_launch_image_card(state: &UiState) -> Element<'_, Message> {

@@ -24,7 +24,7 @@ impl IconCache {
     /// Creates an [`IconCache`] rooted under `store_cache_dir/icons`.
     pub fn in_store_cache(store_cache_dir: &Path) -> Result<Self, StoreError> {
         let http = Client::builder()
-            .user_agent(concat!("CosmoDroid/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("CosmoDroid/{}", cosmodroid_core::APP_VERSION))
             .build()
             .map_err(|err| StoreError::Transport(err.to_string()))?;
         Ok(Self {

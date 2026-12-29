@@ -160,11 +160,11 @@ install -m755 target/release/cosmodroid target/release/cosmodroid-daemon \
 ---
 
 <a id="otomatik-guncelleme"></a>
-## 🔄 Otomatik Güncelleme
+## 🔄 Otomatik Güncelleme (GitHub Push → Anında Güncelleme)
 
-CosmoDroid yeni sürümleri doğrudan GitHub Releases üzerinden takip eder:
+GitHub'daki `main` dalına yapılan her değişiklik (kod, arayüz veya paketleme), **GitHub Actions** tarafından otomatik derlenip test edilir, sürüm numarası (`vX.Y.Z`) otomatik artırılır ve yeni **GitHub Release** olarak yayınlanır (`[skip release]` etiketiyle istenirse atlanabilir).
 
-- **Arayüzden:** Yeni sürüm çıktığında üst çubukta **`Güncelleme: vX.Y.Z`** rozeti belirir. **Ayarlar & Sistem → Güncelle ve Atomik Uygula** butonuna basman yeterli.
+- **Arayüzden (Canlı Takip + Tek Tık):** CosmoDroid açılışta ve açık kaldığı sürece **her 5 dakikada bir** GitHub'ı sessizce denetler. Yeni sürüm yayınlandığında üst çubukta **`Güncelleme: vX.Y.Z`** düğmesi ve Kütüphane üstünde **`Şimdi Güncelle`** kartı belirir. Tıkladığında `SHA256SUMS` doğrulamasıyla paketi indirir, kurulu ikilileri atomik günceller, `cosmodroid-daemon`'u otomatik yeniler ve tek tıkla **`Yeni Sürümü Başlat`** düğmesini sunar.
 - **Terminalden:**
   ```bash
   cosmodroid update check   # Yeni sürüm var mı kontrol et

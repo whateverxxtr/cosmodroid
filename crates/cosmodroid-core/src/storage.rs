@@ -126,12 +126,20 @@ impl ConfigRepository {
     }
 
     /// Loads `config.ron`, returning [`GlobalConfig::default`] if it has not been created yet.
+    ///
+    /// Legacy placeholder `github_repo` slugs (`cosmodroid/cosmodroid` or empty strings) are
+    /// transparently migrated to the official repository so existing installations receive updates.
     pub fn load_global_config(&self) -> Result<GlobalConfig> {
         let path = self.global_config_path();
         if !path.exists() {
             return Ok(GlobalConfig::default());
         }
-        read_ron(&path)
+        let mut cfg: GlobalConfig = read_ron(&path)?;
+        let repo = cfg.github_repo.trim();
+        if repo.is_empty() || repo.eq_ignore_ascii_case("cosmodroid/cosmodroid") {
+            cfg.github_repo = default_github_repo();
+        }
+        Ok(cfg)
     }
 
     /// Atomically persists `config.ron`.
@@ -315,6 +323,31 @@ mod tests {
             FIRST_GUEST_VSOCK_CID
         );
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn load_global_config_migrates_legacy_github_repo_slug() {
+        let (root, repo) = temp_repo("legacy-repo");
+        let legacy = GlobalConfig {
+            github_repo: "cosmodroid/cosmodroid".into(),
+            ..GlobalConfig::default()
+        };
+        repo.save_global_config(&legacy).unwrap();
+        assert_eq!(
+            repo.load_global_config().unwrap().github_repo,
+            "whateverxxtr/cosmodroid"
+        );
+
+        let custom = GlobalConfig {
+            github_repo: "custom-org/cosmodroid-fork".into(),
+            ..GlobalConfig::default()
+        };
+        repo.save_global_config(&custom).unwrap();
+        assert_eq!(
+            repo.load_global_config().unwrap().github_repo,
+            "custom-org/cosmodroid-fork"
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

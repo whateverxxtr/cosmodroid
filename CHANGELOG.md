@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-29
+
+### Added — Continuous Auto-Releases on GitHub Push, Live Update Polling & 1-Click Restart
+- **Automatic GitHub Releases on Every Push to `main` (`.github/workflows/release.yml`)**:
+  - Every commit pushed or edited on `main` automatically runs full CI checks (`rustfmt`, `clippy -D warnings`, `cargo test`), computes the next SemVer version (`Cargo.toml` version if higher, otherwise auto-increments patch from the highest `vX.Y.Z` tag), injects `COSMODROID_BUILD_VERSION`, packages `.zip`, `.tar.zst`, `.deb` and `SHA256SUMS`, and publishes the new GitHub Release (`[skip release]` skips when needed; `concurrency` prevents parallel tag races).
+- **Unified Build-Time `APP_VERSION` (`cosmodroid-core::APP_VERSION`)**:
+  - Added `cosmodroid-core/build.rs` and `cosmodroid-guest-agent/build.rs` reading `COSMODROID_BUILD_VERSION` (falling back to `CARGO_PKG_VERSION`) and wired `APP_VERSION` across CLI, daemon, UI, updater, image, and store crates so auto-bumped releases match their exact GitHub Release tag without infinite update loops.
+- **Live Periodic Polling, Auto-Daemon Restart & 1-Click App Relaunch (`cosmodroid-ui`)**:
+  - Added a 5-minute background GitHub Releases poll (`Message::PeriodicSelfUpdateCheck`) alongside startup checks, a 1-click update banner in the Library home view, automatic `cosmodroid-daemon` restart right after atomic binary replacement, and a 1-click **"Yeni Sürümü Başlat (vX.Y.Z)"** relaunch button (`Message::RelaunchApp`) in the header bar, Library banner, and Settings card.
+  - Transparently migrates legacy `github_repo = "cosmodroid/cosmodroid"` entries in `config.ron` to `whateverxxtr/cosmodroid`, supports optional `COSMODROID_GITHUB_TOKEN` bearer auth, and fixes AUR/RPM systemd unit `ExecStart` paths.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added — Embedded Single-Window Android Viewport, BlueStacks-Style In-App Store & Bliss OS ADB Bridge

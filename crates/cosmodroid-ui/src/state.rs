@@ -343,6 +343,9 @@ pub struct UpdaterUiState {
     pub applying: bool,
     pub latest_check: Option<AppUpdateCheckInfo>,
     pub last_applied_note: Option<String>,
+    pub last_applied_version: Option<String>,
+    pub last_applied_install_dir: Option<PathBuf>,
+    pub last_notified_version: Option<String>,
     pub setup_status: SetupStatus,
     pub privileged_fix_preview: String,
     pub bench_running: bool,
@@ -360,6 +363,9 @@ impl UpdaterUiState {
             applying: false,
             latest_check: None,
             last_applied_note: None,
+            last_applied_version: None,
+            last_applied_install_dir: None,
+            last_notified_version: None,
             setup_status: inspect_setup_status(),
             privileged_fix_preview: render_privileged_fix_script(&user),
             bench_running: false,
@@ -433,7 +439,7 @@ impl UiState {
     pub fn stale_daemon_version(&self) -> Option<&str> {
         match &self.daemon {
             DaemonConnectionState::Connected { daemon_version, .. }
-                if !daemon_version.is_empty() && daemon_version != env!("CARGO_PKG_VERSION") =>
+                if !daemon_version.is_empty() && daemon_version != cosmodroid_core::APP_VERSION =>
             {
                 Some(daemon_version.as_str())
             }

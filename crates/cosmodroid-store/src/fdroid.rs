@@ -45,7 +45,7 @@ impl FDroidProvider {
     /// Creates a provider pointing at custom endpoints (e.g. a mirror or local test server).
     pub fn with_config(config: FDroidConfig) -> Result<Self, StoreError> {
         let client = Client::builder()
-            .user_agent(concat!("CosmoDroid/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("CosmoDroid/{}", cosmodroid_core::APP_VERSION))
             .build()
             .map_err(|err| StoreError::Transport(err.to_string()))?;
         Ok(Self { client, config })

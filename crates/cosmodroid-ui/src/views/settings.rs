@@ -50,7 +50,7 @@ fn github_updater_card(state: &UiState) -> Element<'_, Message> {
         .push(h_spacer())
         .push(widget::text::caption(format!(
             "Yüklü sürüm: v{}",
-            env!("CARGO_PKG_VERSION")
+            cosmodroid_core::APP_VERSION
         )))
         .align_y(Alignment::Center);
 
@@ -74,7 +74,7 @@ fn github_updater_card(state: &UiState) -> Element<'_, Message> {
 
     let startup_row = widget::row::with_capacity(2)
         .push(widget::text::caption(
-            "Açılışta GitHub Releases güncellemelerini otomatik denetle",
+            "GitHub güncellemelerini açılışta ve arka planda (5 dk) otomatik denetle",
         ))
         .push(h_spacer())
         .push(
@@ -83,10 +83,10 @@ fn github_updater_card(state: &UiState) -> Element<'_, Message> {
         )
         .align_y(Alignment::Center);
 
-    let mut col = widget::column::with_capacity(6)
+    let mut col = widget::column::with_capacity(7)
         .push(header_row)
         .push(widget::text::caption(
-            "GitHub deponuzda yeni bir vX.Y.Z sürümü yayınlandığında SHA-256 doğrulamalı paketi indirir ve kurulu ikili dosyaları atomik olarak günceller.",
+            "GitHub deponuzun main dalına her değişiklik yapıldığında yeni vX.Y.Z sürümü otomatik yayınlanır; CosmoDroid SHA-256 doğrulamalı paketi indirip kurulu ikilileri atomik günceller.",
         ))
         .push(repo_row)
         .push(startup_row)
@@ -98,6 +98,13 @@ fn github_updater_card(state: &UiState) -> Element<'_, Message> {
 
     if let Some(note) = &upd.last_applied_note {
         col = col.push(widget::text::caption(note));
+    }
+
+    if let Some(ver) = &upd.last_applied_version {
+        col = col.push(
+            widget::button::suggested(format!("Yeni Sürümü Şimdi Başlat (v{ver})"))
+                .on_press(Message::RelaunchApp),
+        );
     }
 
     cosmic_card(col)

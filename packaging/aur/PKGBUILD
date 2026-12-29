@@ -28,6 +28,7 @@ build() {
   cd "${pkgname}-${pkgver}"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  export COSMODROID_BUILD_VERSION="${pkgver}"
   cargo build --frozen --release --workspace
 }
 
@@ -35,6 +36,7 @@ check() {
   cd "${pkgname}-${pkgver}"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  export COSMODROID_BUILD_VERSION="${pkgver}"
   cargo test --frozen --workspace
 }
 
@@ -51,8 +53,11 @@ package() {
     "${pkgdir}/usr/share/metainfo/io.github.cosmodroid.CosmoDroid.metainfo.xml"
   install -Dm644 crates/cosmodroid-ui/resources/icons/cosmodroid.svg \
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/io.github.cosmodroid.CosmoDroid.svg"
-  install -Dm644 packaging/systemd/cosmodroid-daemon.service \
-    "${pkgdir}/usr/lib/systemd/user/cosmodroid-daemon.service"
+  install -dm755 "${pkgdir}/usr/lib/systemd/user"
+  sed 's|%h/.local/bin/cosmodroid-daemon|/usr/bin/cosmodroid-daemon|g' \
+    packaging/systemd/cosmodroid-daemon.service \
+    > "${pkgdir}/usr/lib/systemd/user/cosmodroid-daemon.service"
+  chmod 644 "${pkgdir}/usr/lib/systemd/user/cosmodroid-daemon.service"
   install -Dm644 packaging/udev/70-cosmodroid.rules \
     "${pkgdir}/usr/lib/udev/rules.d/70-cosmodroid.rules"
 

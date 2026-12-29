@@ -191,9 +191,22 @@ pub fn parse_sha256sums(content: &str, asset_name: &str) -> Option<String> {
 }
 
 /// Builds a configured HTTP client with the required GitHub `User-Agent` header.
+///
+/// If `COSMODROID_GITHUB_TOKEN` is set in the environment, attaches it as a Bearer
+/// token to raise GitHub REST API rate limits.
 pub fn build_github_client() -> Result<Client, UpdaterError> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(token) = std::env::var("COSMODROID_GITHUB_TOKEN") {
+        let trimmed = token.trim();
+        if !trimmed.is_empty()
+            && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {trimmed}"))
+        {
+            headers.insert(reqwest::header::AUTHORIZATION, val);
+        }
+    }
     Ok(Client::builder()
-        .user_agent(format!("CosmoDroid/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("CosmoDroid/{}", cosmodroid_core::APP_VERSION))
+        .default_headers(headers)
         .build()?)
 }
 

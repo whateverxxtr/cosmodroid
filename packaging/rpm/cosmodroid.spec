@@ -32,7 +32,7 @@ and Sync, and GitHub Releases self-updater.
 %autosetup -n %{name}-%{version}
 
 %build
-cargo build --release --workspace --locked
+COSMODROID_BUILD_VERSION="%{version}" cargo build --release --workspace --locked
 
 %install
 install -Dm755 target/release/cosmodroid %{buildroot}%{_bindir}/cosmodroid
@@ -46,8 +46,11 @@ install -Dm644 packaging/desktop/io.github.cosmodroid.CosmoDroid.metainfo.xml \
   %{buildroot}%{_metainfodir}/io.github.cosmodroid.CosmoDroid.metainfo.xml
 install -Dm644 crates/cosmodroid-ui/resources/icons/cosmodroid.svg \
   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.cosmodroid.CosmoDroid.svg
-install -Dm644 packaging/systemd/cosmodroid-daemon.service \
-  %{buildroot}%{_userunitdir}/cosmodroid-daemon.service
+install -dm755 %{buildroot}%{_userunitdir}
+sed 's|%h/.local/bin/cosmodroid-daemon|%{_bindir}/cosmodroid-daemon|g' \
+  packaging/systemd/cosmodroid-daemon.service \
+  > %{buildroot}%{_userunitdir}/cosmodroid-daemon.service
+chmod 644 %{buildroot}%{_userunitdir}/cosmodroid-daemon.service
 install -Dm644 packaging/udev/70-cosmodroid.rules \
   %{buildroot}%{_udevrulesdir}/70-cosmodroid.rules
 

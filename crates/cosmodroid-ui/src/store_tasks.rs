@@ -1305,6 +1305,13 @@ async fn forward_download_progress(
 }
 
 async fn restart_local_daemon() -> Result<String, String> {
+    restart_local_daemon_from(None, cosmodroid_core::APP_VERSION).await
+}
+
+pub(crate) async fn restart_local_daemon_from(
+    preferred_bin_dir: Option<PathBuf>,
+    version_label: &str,
+) -> Result<String, String> {
     use std::process::Stdio;
     use tokio::process::Command;
 
@@ -1335,27 +1342,30 @@ async fn restart_local_daemon() -> Result<String, String> {
     if sysd.is_ok_and(|s| s.success()) {
         tokio::time::sleep(Duration::from_millis(350)).await;
         return Ok(format!(
-            "cosmodroid-daemon (v{}) systemd üzerinden yeniden başlatıldı.",
-            env!("CARGO_PKG_VERSION")
+            "cosmodroid-daemon (v{version_label}) systemd üzerinden yeniden başlatıldı."
         ));
     }
 
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("cosmodroid-daemon")))
+    let candidate = preferred_bin_dir
+        .map(|d| d.join("cosmodroid-daemon"))
         .filter(|p| p.is_file())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("cosmodroid-daemon")))
+                .filter(|p| p.is_file())
+        })
         .unwrap_or_else(|| PathBuf::from("cosmodroid-daemon"));
 
-    Command::new(&sibling)
+    Command::new(&candidate)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("{} başlatılamadı: {e}", sibling.display()))?;
+        .map_err(|e| format!("{} başlatılamadı: {e}", candidate.display()))?;
     tokio::time::sleep(Duration::from_millis(400)).await;
     Ok(format!(
-        "cosmodroid-daemon (v{}) yeniden başlatıldı.",
-        env!("CARGO_PKG_VERSION")
+        "cosmodroid-daemon (v{version_label}) yeniden başlatıldı."
     ))
 }
 

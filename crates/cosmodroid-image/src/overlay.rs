@@ -86,7 +86,7 @@ impl OverlayManager {
     /// Creates an [`OverlayManager`] bound to `paths`.
     pub fn new(paths: CosmoDroidPaths) -> Result<Self, ImageError> {
         let http = Client::builder()
-            .user_agent(concat!("CosmoDroid/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("CosmoDroid/{}", cosmodroid_core::APP_VERSION))
             .build()
             .map_err(|err| ImageError::Http(err.to_string()))?;
         Ok(Self { paths, http })

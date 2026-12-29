@@ -35,7 +35,7 @@ pub fn drawer_view(state: &UiState) -> Element<'_, Message> {
     let content = widget::column::with_capacity(4)
         .push(widget::text::caption(format!(
             "CosmoDroid v{} Kurulum Sihirbazı — Adım {}/{TOTAL_STEPS}",
-            env!("CARGO_PKG_VERSION"),
+            cosmodroid_core::APP_VERSION,
             step + 1
         )))
         .push(step_bar)
@@ -245,12 +245,15 @@ fn step_github_and_finish(state: &UiState) -> Element<'_, Message> {
     let col = widget::column::with_capacity(6)
         .push(widget::text::title4("Adım 4: GitHub Otomatik Güncellemeleri"))
         .push(widget::text::body(
-            "GitHub deponuzda yeni bir sürüm (vX.Y.Z tag) yayınladığınızda CosmoDroid yeni sürümü algılar, SHA-256 doğrulamasıyla indirir ve atomik olarak günceller.",
+            "GitHub deponuzun main dalına her değişiklik yapıldığında yeni sürüm otomatik yayınlanır; CosmoDroid yeni sürümü algılar, SHA-256 doğrulamasıyla indirir ve atomik olarak günceller.",
         ))
         .push(
             widget::row::with_capacity(2)
                 .push(
-                    widget::text_input("owner/repo (örn. kullanici/cosmodroid)", &state.updater.github_repo_draft)
+                    widget::text_input(
+                        "owner/repo (örn. whateverxxtr/cosmodroid)",
+                        &state.updater.github_repo_draft,
+                    )
                         .on_input(Message::GithubRepoDraftChanged)
                         .width(Length::Fill),
                 )
@@ -259,7 +262,9 @@ fn step_github_and_finish(state: &UiState) -> Element<'_, Message> {
         )
         .push(
             widget::row::with_capacity(2)
-                .push(widget::text::caption("Açılışta GitHub güncellemelerini denetle"))
+                .push(widget::text::caption(
+                    "Açılışta ve arka planda (5 dk) GitHub güncellemelerini denetle",
+                ))
                 .push(h_spacer())
                 .push(
                     widget::toggler(state.global_config.check_app_updates_on_startup)

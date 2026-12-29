@@ -21,7 +21,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "cosmodroid",
-    version,
+    version = cosmodroid_core::APP_VERSION,
     about = "COSMIC-native, KVM-powered Android emulator for Linux (GPL-3.0)"
 )]
 pub(crate) struct Cli {

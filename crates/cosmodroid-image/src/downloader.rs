@@ -95,7 +95,7 @@ impl HttpImageManager {
         catalog_url: impl Into<String>,
     ) -> Result<Self, ImageError> {
         let client = Client::builder()
-            .user_agent(concat!("CosmoDroid/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("CosmoDroid/{}", cosmodroid_core::APP_VERSION))
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .read_timeout(HTTP_READ_TIMEOUT)
             .build()

@@ -209,12 +209,15 @@ pub enum Message {
     SaveGithubRepo,
     SetCheckAppUpdatesOnStartup(bool),
     CheckSelfUpdate,
+    PeriodicSelfUpdateCheck,
     SelfUpdateChecked {
         result: Result<Box<AppUpdateCheckInfo>, String>,
         silent: bool,
     },
     ApplySelfUpdate,
     SelfUpdateApplied(Result<AppUpdateAppliedInfo, String>),
+    SelfUpdateDaemonRestarted(Result<String, String>),
+    RelaunchApp,
     ApplyUserSetup,
     UserSetupFinished(Result<String, String>),
     ExportSupportBundle,
@@ -296,7 +299,7 @@ impl cosmic::Application for CosmoDroidApp {
         let about = About::default()
             .name(APP_NAME)
             .icon(icon::from_svg_bytes(APP_ICON))
-            .version(env!("CARGO_PKG_VERSION"))
+            .version(cosmodroid_core::APP_VERSION)
             .license(env!("CARGO_PKG_LICENSE"))
             .links([("GitHub Repository", REPOSITORY)]);
 
@@ -380,13 +383,23 @@ impl cosmic::Application for CosmoDroidApp {
 
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
         let mut items: Vec<Element<'_, Self::Message>> = Vec::with_capacity(5);
-        if let Some(check) = &self.state.updater.latest_check
+        if let Some(ver) = &self.state.updater.last_applied_version {
+            items.push(
+                widget::button::suggested(format!("Yeniden Başlat (v{ver})"))
+                    .on_press(Message::RelaunchApp)
+                    .into(),
+            );
+        } else if let Some(check) = &self.state.updater.latest_check
             && check.update_available
         {
             items.push(
-                widget::button::suggested(format!("Güncelleme: v{}", check.latest_version))
-                    .on_press(Message::JumpToSettings)
-                    .into(),
+                widget::button::suggested(if self.state.updater.applying {
+                    "Güncelleniyor...".to_string()
+                } else {
+                    format!("Güncelleme: v{}", check.latest_version)
+                })
+                .on_press(Message::JumpToSettings)
+                .into(),
             );
         }
         if let Some(old_ver) = self.state.stale_daemon_version() {
@@ -526,6 +539,8 @@ impl cosmic::Application for CosmoDroidApp {
     fn subscription(&self) -> Subscription<Self::Message> {
         Subscription::batch([
             cosmic::iced::time::every(Duration::from_secs(5)).map(|_| Message::RefreshDaemon),
+            cosmic::iced::time::every(Duration::from_secs(300))
+                .map(|_| Message::PeriodicSelfUpdateCheck),
             self.daemon_events_subscription(),
             self.vnc_display_subscription(),
         ])
@@ -765,9 +780,12 @@ impl CosmoDroidApp {
             | Message::SaveGithubRepo
             | Message::SetCheckAppUpdatesOnStartup(_)
             | Message::CheckSelfUpdate
+            | Message::PeriodicSelfUpdateCheck
             | Message::SelfUpdateChecked { .. }
             | Message::ApplySelfUpdate
             | Message::SelfUpdateApplied(_)
+            | Message::SelfUpdateDaemonRestarted(_)
+            | Message::RelaunchApp
             | Message::ApplyUserSetup
             | Message::UserSetupFinished(_)
             | Message::ExportSupportBundle
@@ -1423,7 +1441,7 @@ impl CosmoDroidApp {
         }
     }
 
-    fn spawn_daemon_poll(&self) -> Task<cosmic::Action<Message>> {
+    pub(crate) fn spawn_daemon_poll(&self) -> Task<cosmic::Action<Message>> {
         let socket = self.paths.daemon_socket();
         Task::perform(
             async move {

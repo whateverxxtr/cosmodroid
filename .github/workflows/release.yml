@@ -2,17 +2,23 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*.*.*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v1.0.0)'
+        description: 'Release tag to publish (e.g. v1.2.0; leave empty to auto-bump patch)'
         required: false
         default: ''
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-publish
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,8 +29,102 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag & semver version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          git fetch --tags --force
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess, sys
+
+          def write_out(k: str, v: str) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{k}={v}\n")
+
+          event = os.environ.get("EVENT_NAME", "")
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+
+          # 1. Explicit tag push or manual workflow_dispatch tag
+          if event == "push" and ref.startswith("refs/tags/v"):
+              tag = ref_name
+              version = tag.lstrip("vV")
+              write_out("should_release", "true")
+              write_out("tag", tag)
+              write_out("version", version)
+              write_out("is_prerelease", "true" if "-" in version else "false")
+              print(f"Release triggered by tag push: {tag} (version {version})")
+              sys.exit(0)
+
+          if input_tag:
+              tag = input_tag if input_tag.startswith("v") else f"v{input_tag}"
+              version = tag.lstrip("vV")
+              write_out("should_release", "true")
+              write_out("tag", tag)
+              write_out("version", version)
+              write_out("is_prerelease", "true" if "-" in version else "false")
+              print(f"Release triggered manually with tag: {tag} (version {version})")
+              sys.exit(0)
+
+          # 2. Automatic release on push to main (or workflow_dispatch without tag)
+          if event == "push":
+              commit_msg = subprocess.check_output(
+                  ["git", "log", "-1", "--pretty=%B"], text=True
+              )
+              if "[skip release]" in commit_msg.lower() or "[no release]" in commit_msg.lower():
+                  print("Skipping automatic release due to [skip release] / [no release] in commit message.")
+                  write_out("should_release", "false")
+                  sys.exit(0)
+
+              existing_head_tags = subprocess.check_output(
+                  ["git", "tag", "--points-at", "HEAD", "--list", "v*.*.*"], text=True
+              ).strip()
+              if existing_head_tags:
+                  print(f"HEAD is already tagged ({existing_head_tags.splitlines()[0]}); skipping duplicate branch release.")
+                  write_out("should_release", "false")
+                  sys.exit(0)
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', cargo_toml, re.MULTILINE)
+          if not m:
+              raise SystemExit("Could not parse workspace version from Cargo.toml")
+          cargo_ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+          raw_tags = subprocess.check_output(["git", "tag", "-l", "v*.*.*"], text=True).splitlines()
+          semver_tags = []
+          for t in raw_tags:
+              tm = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", t.strip())
+              if tm:
+                  semver_tags.append((int(tm.group(1)), int(tm.group(2)), int(tm.group(3))))
+
+          if not semver_tags:
+              target = cargo_ver
+          else:
+              highest = max(semver_tags)
+              if cargo_ver > highest:
+                  target = cargo_ver
+              else:
+                  target = (highest[0], highest[1], highest[2] + 1)
+
+          version = f"{target[0]}.{target[1]}.{target[2]}"
+          tag = f"v{version}"
+          write_out("should_release", "true")
+          write_out("tag", tag)
+          write_out("version", version)
+          write_out("is_prerelease", "false")
+          print(f"Auto-resolved release version: {tag} (Cargo.toml={cargo_ver}, latest_tag={max(semver_tags) if semver_tags else None})")
+          PY
 
       - name: Install Linux GUI, D-Bus & packaging dependencies
+        if: steps.meta.outputs.should_release == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -32,40 +132,42 @@ jobs:
             libfontconfig-dev libexpat1-dev zip zstd dpkg-dev
 
       - name: Install Rust toolchain
+        if: steps.meta.outputs.should_release == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Cargo registry & target
+        if: steps.meta.outputs.should_release == 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Verify format, Clippy pedantic & full test suite
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          COSMODROID_BUILD_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
       - name: Build release binaries
-        run: cargo build --release --workspace --locked
-
-      - name: Resolve release tag & semver version
-        id: meta
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          COSMODROID_BUILD_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          if [[ ! "${TAG}" =~ ^v ]]; then
-            TAG="v$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
-          fi
-          VERSION="${TAG#v}"
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          cargo build --release --workspace --locked
+          ./target/release/cosmodroid --version
+          ./target/release/cosmodroid --version | grep -Fq "${{ steps.meta.outputs.version }}"
 
       - name: Package .deb, portable .zip (self-updater), .tar.zst & SHA256SUMS
+        if: steps.meta.outputs.should_release == 'true'
         run: |
           ./packaging/deb/build-deb.sh "${{ steps.meta.outputs.version }}" target/release dist
           ./packaging/offline-bundle/build-offline-bundle.sh --bin-dir target/release --out-dir dist --arch x86_64
           cat dist/SHA256SUMS
 
       - name: Optional Ed25519 sign SHA256SUMS
+        if: steps.meta.outputs.should_release == 'true'
         env:
           SIGNING_KEY_HEX: ${{ secrets.COSMODROID_RELEASE_SIGNING_KEY_HEX }}
         run: |
@@ -82,10 +184,12 @@ jobs:
           fi
 
       - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
+          IS_PRERELEASE="${{ steps.meta.outputs.is_prerelease }}"
           ASSETS=(
             dist/cosmodroid-linux-x86_64.zip
             dist/cosmodroid-linux-x86_64.tar.zst
@@ -98,7 +202,11 @@ jobs:
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${ASSETS[@]}" --clobber
           else
-            gh release create "${TAG}" "${ASSETS[@]}" \
-              --title "CosmoDroid ${TAG}" \
-              --generate-notes
+            EXTRA_FLAGS=(--target "${GITHUB_SHA}" --title "CosmoDroid ${TAG}" --generate-notes)
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              EXTRA_FLAGS+=(--prerelease)
+            else
+              EXTRA_FLAGS+=(--latest)
+            fi
+            gh release create "${TAG}" "${ASSETS[@]}" "${EXTRA_FLAGS[@]}"
           fi

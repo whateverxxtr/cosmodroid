@@ -59,6 +59,16 @@
   </requires>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.1.1" date="2026-12-29">
+      <description>
+        <p>Automatic GitHub Releases on every push to main, build-time version stamping, 5-minute background update polling, and 1-click restart.</p>
+        <ul>
+          <li>Configured GitHub Actions Release workflow to automatically build, bump SemVer patch versions, stamp COSMODROID_BUILD_VERSION, and publish Linux artifacts on every push to main</li>
+          <li>Added 5-minute live background update checks in cosmodroid-ui with a 1-click Library update banner, automatic cosmodroid-daemon restart after atomic apply, and 1-click app relaunch</li>
+          <li>Added transparent migration for legacy github_repo slugs, optional COSMODROID_GITHUB_TOKEN auth, and fixed AUR/RPM systemd unit paths</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-29">
       <description>
         <p>Single-window embedded interactive Android viewport, BlueStacks-style Store with inline account login, and ADB-over-TCP fallback bridge for Bliss OS.</p>

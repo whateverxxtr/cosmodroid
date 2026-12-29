@@ -104,7 +104,7 @@ impl GuestClient {
 
         let ack = client
             .call(GuestRequest::Handshake {
-                host_version: env!("CARGO_PKG_VERSION").to_string(),
+                host_version: cosmodroid_core::APP_VERSION.to_string(),
                 protocol_version: PROTOCOL_VERSION,
             })
             .await?;

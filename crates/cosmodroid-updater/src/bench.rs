@@ -34,7 +34,7 @@ pub fn run_host_benchmark(report: &HostReport) -> BenchmarkReport {
     let gpu_matrix_grade = classify_gpu_matrix_grade(report).to_string();
 
     BenchmarkReport {
-        cosmodroid_version: env!("CARGO_PKG_VERSION").into(),
+        cosmodroid_version: cosmodroid_core::APP_VERSION.into(),
         arch: report.arch.clone(),
         recommended_hypervisor: report.recommended_hypervisor.as_str().into(),
         recommended_gpu: report.recommended_gpu_backend.label().into(),

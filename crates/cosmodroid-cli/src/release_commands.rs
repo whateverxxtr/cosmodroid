@@ -64,7 +64,7 @@ pub async fn handle_update(action: UpdateAction) -> Result<()> {
 
 async fn handle_update_check(source: &UpdateSource) -> Result<()> {
     let client = build_github_client()?;
-    let res = check_for_updates(&client, source, env!("CARGO_PKG_VERSION")).await?;
+    let res = check_for_updates(&client, source, cosmodroid_core::APP_VERSION).await?;
     println!("CosmoDroid GitHub Release Updater ({})", res.repo);
     println!("  installed : v{}", res.current_version);
     println!("  latest    : v{}", res.latest_version);
@@ -100,7 +100,7 @@ async fn handle_update_apply(
     force: bool,
 ) -> Result<()> {
     let client = build_github_client()?;
-    let check = check_for_updates(&client, source, env!("CARGO_PKG_VERSION")).await?;
+    let check = check_for_updates(&client, source, cosmodroid_core::APP_VERSION).await?;
     if !check.update_available && !force {
         println!(
             "CosmoDroid v{} is already up to date (latest: v{}). Pass --force to reinstall.",
