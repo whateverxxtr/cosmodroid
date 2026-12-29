@@ -35,7 +35,7 @@ const fn default_ram_budget_warn_percent() -> u8 {
 }
 
 fn default_github_repo() -> String {
-    "cosmodroid/cosmodroid".into()
+    "whateverxxtr/cosmodroid".into()
 }
 
 const fn default_true() -> bool {
