@@ -10,12 +10,13 @@ members = [
     "crates/cosmodroid-input",
     "crates/cosmodroid-guest-agent",
     "crates/cosmodroid-daemon",
+    "crates/cosmodroid-updater",
     "crates/cosmodroid-ui",
     "crates/cosmodroid-cli",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.93"
 license = "GPL-3.0-or-later"
@@ -68,3 +69,4 @@ cosmodroid-store = { path = "crates/cosmodroid-store" }
 cosmodroid-input = { path = "crates/cosmodroid-input" }
 cosmodroid-guest-agent = { path = "crates/cosmodroid-guest-agent" }
 cosmodroid-daemon = { path = "crates/cosmodroid-daemon" }
+cosmodroid-updater = { path = "crates/cosmodroid-updater" }

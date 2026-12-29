@@ -224,6 +224,42 @@ pub struct SingleAppWindowInfo {
     pub shortcut_path: Option<String>,
 }
 
+/// Summary of checking GitHub Releases for a newer `CosmoDroid` version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppUpdateCheckInfo {
+    pub github_repo: String,
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub flatpak_sandbox: bool,
+    pub release_tag: Option<String>,
+    pub release_name: Option<String>,
+    pub release_notes: Option<String>,
+    pub html_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size_bytes: Option<u64>,
+    pub checksums_available: bool,
+}
+
+/// Summary of atomically applying a GitHub Release self-update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppUpdateAppliedInfo {
+    pub installed_version: String,
+    pub install_dir: String,
+    pub updated_binaries: Vec<String>,
+    pub asset_sha256: String,
+    pub signature_verified: bool,
+}
+
+/// Summary of an exported privacy-redacted diagnostic support bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupportBundleInfo {
+    pub output_path: String,
+    pub file_count: usize,
+    pub size_bytes: u64,
+    pub excluded_secrets: Vec<String>,
+}
+
 /// Requests sent from the `libcosmic` UI or `cosmodroid` CLI to the local daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -472,6 +508,18 @@ pub enum DaemonRequest {
         screen_height: u32,
         group: Option<String>,
     },
+    CheckSelfUpdate {
+        repo_override: Option<String>,
+        include_prereleases: bool,
+    },
+    ApplySelfUpdate {
+        repo_override: Option<String>,
+        include_prereleases: bool,
+        force: bool,
+    },
+    ExportSupportBundle {
+        output_path: Option<String>,
+    },
     SubscribeEvents,
 }
 
@@ -569,6 +617,15 @@ pub enum DaemonResponse {
         preset: String,
         rects: Vec<WindowRectInfo>,
     },
+    SelfUpdateCheck {
+        info: Box<AppUpdateCheckInfo>,
+    },
+    SelfUpdateApplied {
+        outcome: AppUpdateAppliedInfo,
+    },
+    SupportBundleExported {
+        summary: SupportBundleInfo,
+    },
     Ok,
     Error {
         code: String,
@@ -615,6 +672,11 @@ pub enum DaemonEvent {
         utilization_percent: u8,
         allocated_ram_mib: u64,
         host_total_ram_mib: u64,
+    },
+    AppUpdateAvailable {
+        current_version: String,
+        latest_version: String,
+        html_url: String,
     },
 }
 

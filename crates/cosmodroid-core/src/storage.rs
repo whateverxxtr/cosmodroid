@@ -34,8 +34,17 @@ const fn default_ram_budget_warn_percent() -> u8 {
     80
 }
 
+fn default_github_repo() -> String {
+    "cosmodroid/cosmodroid".into()
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Global user preferences persisted at `~/.config/cosmodroid/config.ron`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct GlobalConfig {
     pub schema_version: u32,
     pub default_hypervisor: HypervisorKind,
@@ -56,6 +65,15 @@ pub struct GlobalConfig {
     /// Host RAM utilization percentage (`50..=95`) at which the OOM Guard warns & suggests Eco-Mode.
     #[serde(default = "default_ram_budget_warn_percent")]
     pub ram_budget_warn_percent: u8,
+    /// GitHub `owner/repo` slug polled for new `CosmoDroid` releases & self-updates.
+    #[serde(default = "default_github_repo")]
+    pub github_repo: String,
+    /// Whether the app checks GitHub Releases for newer versions on startup.
+    #[serde(default = "default_true")]
+    pub check_app_updates_on_startup: bool,
+    /// Whether the user has completed or dismissed the Phase 8 Onboarding Wizard.
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl Default for GlobalConfig {
@@ -73,6 +91,9 @@ impl Default for GlobalConfig {
             play_dispenser_url: None,
             stagger_boot_delay_secs: default_stagger_boot_delay_secs(),
             ram_budget_warn_percent: default_ram_budget_warn_percent(),
+            github_repo: default_github_repo(),
+            check_app_updates_on_startup: true,
+            onboarding_completed: false,
         }
     }
 }

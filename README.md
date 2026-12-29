@@ -22,9 +22,10 @@
 | `cosmodroid-store` | Çok kaynaklı mağaza motoru (`Google Play` storefront + `FDFE` `Protobuf` Split-APK/OBB, `F-Droid` API, `.xapk`/`.apkm`/`.apks` çözücü, uyumluluk rozetleri, ikon önbelleği ve SHA-256 indirici) |
 | `cosmodroid-input` | 10-slot çakışmasız Multi-Touch sentezleyicisi, `KeymapperEngine` (WASD, 360° FPS fare kilidi, MOBA skillshot, makro), Wayland `pointer-constraints` denetleyicisi, Linux Gamepad motoru ve `.ron`/`.json` profil deposu |
 | `cosmodroid-guest-agent` | Android içinde `AF_VSOCK` (port 5500) / Unix-socket ile çalışan hafif Rust ajanı (`pm`/`am`/`wm`/`input`, Split-APK + OBB kurucu, multi-touch, `VirtualDisplay`, Eco FPS limiti ve GPS/pil/uçak modu) |
-| `cosmodroid-daemon` | Unix-socket + `AF_VSOCK` çoklu örnek (`QEMU` + `crosvm`), Eco-Mode, toplu grup işlemleri, oransal Multi-Instance Sync, disk snapshot, canlı telemetri/OOM koruması, imaj/overlay, mağaza ve keymapper orkestratörü (`cosmodroid-daemon`) |
-| `cosmodroid-ui` | `libcosmic` 1.0 tabanlı COSMIC native masaüstü uygulaması (canlı Mağaza, Kütüphane, Örnekler, Modüler Overlay Yöneticisi, Görsel COSMIC Keymapper Editörü, Çoklu Örnek/Eco/Sync/Snapshot/Sensör Yöneticisi) + `DMA-BUF` ekran köprüsü (`cosmodroid-ui`) |
-| `cosmodroid-cli` | `cosmodroid` komut satırı arayüzü (`doctor`, `paths`, `config`, `daemon`, `image`, `overlay`, `instance`, `sync`, `sensor`, `app`, `store`, `keymap`, `gamepad`, `profiles`, `keymap-template`) |
+| `cosmodroid-daemon` | Unix-socket + `AF_VSOCK` çoklu örnek (`QEMU` + `crosvm`), Eco-Mode, toplu grup işlemleri, oransal Multi-Instance Sync, disk snapshot, canlı telemetri/OOM koruması, imaj/overlay, mağaza, keymapper ve GitHub güncelleyici orkestratörü (`cosmodroid-daemon`) |
+| `cosmodroid-updater` | GitHub Releases `SHA256SUMS` (+ opsiyonel `Ed25519`) atomik self-updater, gizlilik maskeli tanı paketi, taşınabilir `.zip` yedekleme/geri yükleme, `systemd`/`.desktop`/KVM kurulum yardımcısı ve yerleşik performans kıyaslama motoru |
+| `cosmodroid-ui` | `libcosmic` 1.0 tabanlı COSMIC native masaüstü uygulaması (İlk Kurulum Sihirbazı, GitHub Güncelleyici, canlı Mağaza, Kütüphane, Örnekler, Modüler Overlay Yöneticisi, Görsel COSMIC Keymapper Editörü, Çoklu Örnek/Eco/Sync/Snapshot/Sensör Yöneticisi) + `DMA-BUF` ekran köprüsü (`cosmodroid-ui`) |
+| `cosmodroid-cli` | `cosmodroid` komut satırı arayüzü (`doctor`, `setup`, `update`, `support-bundle`, `bench`, `backup`, `completions`, `paths`, `config`, `daemon`, `image`, `overlay`, `instance`, `sync`, `sensor`, `app`, `store`, `keymap`, `gamepad`, `profiles`, `keymap-template`) |
 
 ## Hızlı Başlangıç
 
@@ -35,6 +36,21 @@ cargo run -p cosmodroid-cli -- doctor
 # Makine tarafından okunabilir JSON çıktısı (bug raporları için) veya CI katı modu:
 cargo run -p cosmodroid-cli -- doctor --json
 cargo run -p cosmodroid-cli -- doctor --strict
+
+# Kullanıcı systemd servisi + COSMIC .desktop kurulumunu uygulayın ve sudo KVM/udev betiğini görün:
+cargo run -p cosmodroid-cli -- setup --apply-user
+cargo run -p cosmodroid-cli -- setup --print-privileged-fix
+
+# GitHub deponuzu tanımlayın ve yeni sürümleri SHA-256 doğrulamalı olarak denetleyip atomik güncelleyin:
+cargo run -p cosmodroid-cli -- update set-repo <KULLANICI>/<DEPO>
+cargo run -p cosmodroid-cli -- update check
+cargo run -p cosmodroid-cli -- update apply
+
+# Gizlilik maskeli tanı paketi, taşınabilir yedek, performans kıyaslaması ve kabuk tamamlamaları:
+cargo run -p cosmodroid-cli -- support-bundle
+cargo run -p cosmodroid-cli -- bench --markdown
+cargo run -p cosmodroid-cli -- backup export --out ./cosmodroid-backup.zip
+cargo run -p cosmodroid-cli -- completions bash
 
 # Arka plan orkestratör daemon'unu başlatın (ayrı terminalde):
 cargo run -p cosmodroid-daemon
@@ -98,6 +114,10 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+## Paketleme ve GitHub Sürüm Akışı
+
+Flatpak (`packaging/flatpak/`), `.deb` (`packaging/deb/build-deb.sh`), Fedora `.rpm` (`packaging/rpm/cosmodroid.spec`), Arch AUR (`packaging/aur/PKGBUILD`), taşınabilir All-in-One paketleyici (`packaging/offline-bundle/build-offline-bundle.sh`) ve otomatik GitHub Releases CI (`.github/workflows/release.yml`) tarifleri için [docs/TESTING_AND_RELEASE.md](docs/TESTING_AND_RELEASE.md) rehberine bakın.
+
 ## Yol Haritası Durumu
 
 - [x] **Faz 0:** Cargo monorepo iskeleti, paylaşılan modeller, `vsock` & daemon RPC protokolleri, `cosmodroid doctor` teşhis motoru ve CI hattı
@@ -108,7 +128,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - [x] **Faz 5:** Özel AOSP 15/16 `x86_64` `EROFS` imaj derleme hattı (`image-builder/`, `Ed25519` imzalama, 16 KB sayfa hazırlığı, gerçek `overlayfs` birleştirici, Docker/Podman tarifleri, artımlı güncellemeler), Çevrimdışı All-in-One içe/dışa aktarıcı, `CoW` klonlama/fabrika sıfırlama ve Modüler `microG`/Overlay Yöneticisi
 - [x] **Faz 6:** 10-slot Multi-Touch sentezleyicisi, `KeymapperEngine` (WASD, 360° FPS fare kilidi, MOBA skillshot, makro, otomatik profil geçişi), Wayland `pointer-constraints` kontrolcüsü, Linux Gamepad motoru (Dokunmatik Eşleme & Doğal Passthrough), `cosmodroid keymap|gamepad` CLI ve görsel COSMIC Keymapper Editörü
 - [x] **Faz 7:** `CrosvmBackend` (`gfxstream`/Venus) + `MultiHypervisorBackend` canlı `QEMU ↔ crosvm` geçişi, Çoklu Örnek Yöneticisi (gruplar, kademeli başlatma, profiller), Eco-Mode (FPS/ses/dondurma), oransal + jitter'lı Multi-Instance Sync, disk anlık görüntüleri (Snapshot), `/proc` canlı telemetri & OOM RAM bütçe koruması, sanal GPS/pil/uçak modu, COSMIC pencere düzenleri ve Tek Uygulama `VirtualDisplay` Pencere Modu
-- [ ] **Faz 8:** Flatpak / `.deb` / `.rpm` / AUR paketleme ve v1.0 yayını
+- [x] **Faz 8 (v1.0.0):** Flatpak (+ isteğe bağlı `Image` Runtime Extension), `.deb`, `.rpm`, Arch AUR, taşınabilir All-in-One paketleyici, COSMIC İlk Kurulum Sihirbazı, **GitHub Releases Self-Updater** (`SHA256SUMS` + opsiyonel `Ed25519`), gizlilik maskeli tanı paketi, taşınabilir yedekleme, yerleşik performans kıyaslaması, `bash`/`zsh`/`fish` tamamlamaları ve otomatik `.github/workflows/release.yml` CI hattı
 
 ## Lisans
 

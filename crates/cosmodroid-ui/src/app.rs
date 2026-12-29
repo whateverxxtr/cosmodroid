@@ -20,9 +20,9 @@ use cosmodroid_input::{
     probe_wayland_pointer_support,
 };
 use cosmodroid_proto::{
-    AppUpdateInfo, DaemonEvent, DaemonRequest, DaemonResponse, InstanceSummary, InstanceTelemetry,
-    OverlaySummary, ResourceBudgetInfo, SnapshotSummary, StoreDetailsInfo, StoreSearchSummary,
-    SyncStatusInfo,
+    AppUpdateAppliedInfo, AppUpdateCheckInfo, AppUpdateInfo, DaemonEvent, DaemonRequest,
+    DaemonResponse, InstanceSummary, InstanceTelemetry, OverlaySummary, ResourceBudgetInfo,
+    SnapshotSummary, StoreDetailsInfo, StoreSearchSummary, SyncStatusInfo,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -31,7 +31,7 @@ use crate::display_bridge::TransportMode;
 use crate::state::{
     AppSection, CompatFilter, ContextPage, CreateInstanceDraft, DaemonConnectionState,
     ImageDownloadProgressUi, InstallProgressUi, KeymapperUiState, MultiInstanceUiState,
-    PlayAuthUiState, StoreSourceFilter, UiState, ViewportState,
+    PlayAuthUiState, StoreSourceFilter, UiState, UpdaterUiState, ViewportState,
 };
 use crate::views;
 
@@ -44,6 +44,8 @@ pub enum MenuAction {
     NewInstance,
     MultiInstanceManager,
     KeymapperEditor,
+    OnboardingWizard,
+    CheckSelfUpdate,
     RunDoctor,
     About,
 }
@@ -58,6 +60,8 @@ impl menu::action::MenuAction for MenuAction {
                 Message::ToggleContextPage(ContextPage::MultiInstanceManager)
             }
             Self::KeymapperEditor => Message::ToggleContextPage(ContextPage::KeymapperEditor),
+            Self::OnboardingWizard => Message::ToggleContextPage(ContextPage::OnboardingWizard),
+            Self::CheckSelfUpdate => Message::CheckSelfUpdate,
             Self::RunDoctor => Message::RunDoctor,
             Self::About => Message::ToggleContextPage(ContextPage::About),
         }
@@ -178,6 +182,26 @@ pub enum Message {
     SingleAppPkgChanged(String),
     LaunchSingleAppWindow,
     PreviewLayoutPreset(&'static str),
+    GithubRepoDraftChanged(String),
+    SaveGithubRepo,
+    SetCheckAppUpdatesOnStartup(bool),
+    CheckSelfUpdate,
+    SelfUpdateChecked {
+        result: Result<Box<AppUpdateCheckInfo>, String>,
+        silent: bool,
+    },
+    ApplySelfUpdate,
+    SelfUpdateApplied(Result<AppUpdateAppliedInfo, String>),
+    ApplyUserSetup,
+    UserSetupFinished(Result<String, String>),
+    ExportSupportBundle,
+    SupportBundleFinished(Result<String, String>),
+    ExportAppBackup,
+    AppBackupFinished(Result<String, String>),
+    RunHostBenchmark,
+    HostBenchmarkFinished(String),
+    OnboardingStepSelected(u8),
+    CompleteOnboardingWizard,
     AndroidNavBack,
     AndroidNavHome,
     DismissToast,
@@ -254,87 +278,33 @@ impl cosmic::Application for CosmoDroidApp {
         let paths = CosmoDroidPaths::resolve()
             .unwrap_or_else(|_| CosmoDroidPaths::under_root("/tmp/cosmodroid"));
         let _ = paths.ensure_all();
-
-        let repo = ConfigRepository::new(paths.clone());
-        let global_config = repo.load_global_config().unwrap_or_default();
-        let dispenser_url_draft = global_config.play_dispenser_url.clone().unwrap_or_default();
-        let instances = repo.list_instances().unwrap_or_default();
-        let installed_images = HttpImageManager::new(paths.clone())
-            .and_then(|mgr| mgr.list_installed_manifests())
-            .unwrap_or_default();
-        let installed_overlays = OverlayManager::new(paths.clone())
-            .ok()
-            .and_then(|mgr| crate::store_tasks::list_local_overlay_summaries(&mgr).ok())
-            .unwrap_or_default();
-        let saved_keymaps = KeymapRepository::new(paths.clone())
-            .list_profiles()
-            .unwrap_or_default();
-        let mut keymapper = KeymapperUiState {
-            saved_profiles: saved_keymaps.clone(),
-            wayland_fps_summary: probe_wayland_pointer_support().summary,
-            gamepads: enumerate_linux_gamepads(),
-            ..KeymapperUiState::default()
-        };
-        if let Some(first_prof) = saved_keymaps.into_iter().next() {
-            keymapper.package_input.clone_from(&first_prof.package_name);
-            keymapper.active_profile = first_prof;
-        }
-        let host_report = run_diagnostics();
-
-        let active_instance_id = instances.first().map(|i| i.id);
-        let state = UiState {
-            daemon: DaemonConnectionState::Checking,
-            host_report,
-            global_config,
-            installed_images,
-            download_progress: None,
-            instances,
-            live_summaries: Vec::new(),
-            device_profiles: DeviceProfile::built_in_presets(),
-            create_draft: CreateInstanceDraft::default(),
-            viewport: ViewportState {
-                active_instance_id,
-                ..ViewportState::default()
-            },
-            store_query: String::new(),
-            store_searching: false,
-            store_installing_pkg: None,
-            install_progress: None,
-            store_source_filter: StoreSourceFilter::All,
-            store_compat_filter: CompatFilter::All,
-            store_live_results: None,
-            store_featured: UiState::placeholder_store_catalog(),
-            store_icon_paths: HashMap::new(),
-            selected_app_details: None,
-            loading_app_details: false,
-            local_apk_path_input: String::new(),
-            available_updates: Vec::new(),
-            checking_updates: false,
-            play_auth: PlayAuthUiState::default(),
-            dispenser_url_draft,
-            installed_overlays,
-            overlay_id_draft: String::new(),
-            overlay_source_draft: String::new(),
-            overlay_kind_index: 0,
-            offline_bundle_path_draft: String::new(),
-            keymapper,
-            multi: MultiInstanceUiState::default(),
-            last_toast: None,
-        };
+        let state = Self::build_initial_ui_state(&paths);
+        let open_onboarding =
+            !state.global_config.onboarding_completed && state.installed_images.is_empty();
+        let auto_check_updates = state.global_config.check_app_updates_on_startup;
 
         let mut app = Self {
             core,
             nav,
-            context_page: ContextPage::About,
+            context_page: if open_onboarding {
+                ContextPage::OnboardingWizard
+            } else {
+                ContextPage::About
+            },
             about,
             key_binds: HashMap::new(),
             paths,
             state,
         };
+        if open_onboarding {
+            app.set_show_context(true);
+        }
 
-        let title_task = app.update_title();
-        let poll_task = app.spawn_daemon_poll();
-        (app, Task::batch([title_task, poll_task]))
+        let mut startup_tasks = vec![app.update_title(), app.spawn_daemon_poll()];
+        if auto_check_updates {
+            startup_tasks.push(app.spawn_check_self_update(true));
+        }
+        (app, Task::batch(startup_tasks))
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
@@ -350,6 +320,8 @@ impl cosmic::Application for CosmoDroidApp {
                         MenuAction::MultiInstanceManager,
                     ),
                     menu::Item::Button("Keymapper Editörü", None, MenuAction::KeymapperEditor),
+                    menu::Item::Button("Kurulum Sihirbazı", None, MenuAction::OnboardingWizard),
+                    menu::Item::Button("Güncellemeleri Denetle", None, MenuAction::CheckSelfUpdate),
                     menu::Item::Button("Sistemi Tara (Doctor)", None, MenuAction::RunDoctor),
                     menu::Item::Divider,
                     menu::Item::Button("Hakkında", None, MenuAction::About),
@@ -365,22 +337,39 @@ impl cosmic::Application for CosmoDroidApp {
             DaemonConnectionState::Connected { .. } => "Daemon: Bağlı",
             DaemonConnectionState::Offline(_) => "Daemon: Çevrimdışı",
         };
-        vec![
+        let mut items: Vec<Element<'_, Self::Message>> = Vec::with_capacity(5);
+        if let Some(check) = &self.state.updater.latest_check
+            && check.update_available
+        {
+            items.push(
+                widget::button::suggested(format!("Güncelleme: v{}", check.latest_version))
+                    .on_press(Message::JumpToSettings)
+                    .into(),
+            );
+        }
+        items.push(
             widget::button::standard(daemon_badge)
                 .on_press(Message::RefreshDaemon)
                 .into(),
+        );
+        items.push(
             widget::button::standard("Çoklu Örnek")
                 .on_press(Message::ToggleContextPage(
                     ContextPage::MultiInstanceManager,
                 ))
                 .into(),
+        );
+        items.push(
             widget::button::standard("Keymapper")
                 .on_press(Message::ToggleContextPage(ContextPage::KeymapperEditor))
                 .into(),
+        );
+        items.push(
             widget::button::standard("Kontroller")
                 .on_press(Message::ToggleContextPage(ContextPage::QuickControls))
                 .into(),
-        ]
+        );
+        items
     }
 
     fn nav_model(&self) -> Option<&nav_bar::Model> {
@@ -423,6 +412,11 @@ impl cosmic::Application for CosmoDroidApp {
                 Message::ToggleContextPage(ContextPage::MultiInstanceManager),
             )
             .title("Çoklu Örnek, Eco-Mode & Sync"),
+            ContextPage::OnboardingWizard => widget::context_drawer(
+                views::onboarding::drawer_view(&self.state),
+                Message::ToggleContextPage(ContextPage::OnboardingWizard),
+            )
+            .title("CosmoDroid Kurulum Sihirbazı"),
         }
     }
 
@@ -561,6 +555,77 @@ impl cosmic::Application for CosmoDroidApp {
 }
 
 impl CosmoDroidApp {
+    fn build_initial_ui_state(paths: &CosmoDroidPaths) -> UiState {
+        let repo = ConfigRepository::new(paths.clone());
+        let global_config = repo.load_global_config().unwrap_or_default();
+        let dispenser_url_draft = global_config.play_dispenser_url.clone().unwrap_or_default();
+        let instances = repo.list_instances().unwrap_or_default();
+        let installed_images = HttpImageManager::new(paths.clone())
+            .and_then(|mgr| mgr.list_installed_manifests())
+            .unwrap_or_default();
+        let installed_overlays = OverlayManager::new(paths.clone())
+            .ok()
+            .and_then(|mgr| crate::store_tasks::list_local_overlay_summaries(&mgr).ok())
+            .unwrap_or_default();
+        let saved_keymaps = KeymapRepository::new(paths.clone())
+            .list_profiles()
+            .unwrap_or_default();
+        let mut keymapper = KeymapperUiState {
+            saved_profiles: saved_keymaps.clone(),
+            wayland_fps_summary: probe_wayland_pointer_support().summary,
+            gamepads: enumerate_linux_gamepads(),
+            ..KeymapperUiState::default()
+        };
+        if let Some(first_prof) = saved_keymaps.into_iter().next() {
+            keymapper.package_input.clone_from(&first_prof.package_name);
+            keymapper.active_profile = first_prof;
+        }
+        let host_report = run_diagnostics();
+        let active_instance_id = instances.first().map(|i| i.id);
+        let updater = UpdaterUiState::from_repo(global_config.github_repo.clone());
+
+        UiState {
+            daemon: DaemonConnectionState::Checking,
+            host_report,
+            global_config,
+            installed_images,
+            download_progress: None,
+            instances,
+            live_summaries: Vec::new(),
+            device_profiles: DeviceProfile::built_in_presets(),
+            create_draft: CreateInstanceDraft::default(),
+            viewport: ViewportState {
+                active_instance_id,
+                ..ViewportState::default()
+            },
+            store_query: String::new(),
+            store_searching: false,
+            store_installing_pkg: None,
+            install_progress: None,
+            store_source_filter: StoreSourceFilter::All,
+            store_compat_filter: CompatFilter::All,
+            store_live_results: None,
+            store_featured: UiState::placeholder_store_catalog(),
+            store_icon_paths: HashMap::new(),
+            selected_app_details: None,
+            loading_app_details: false,
+            local_apk_path_input: String::new(),
+            available_updates: Vec::new(),
+            checking_updates: false,
+            play_auth: PlayAuthUiState::default(),
+            dispenser_url_draft,
+            installed_overlays,
+            overlay_id_draft: String::new(),
+            overlay_source_draft: String::new(),
+            overlay_kind_index: 0,
+            offline_bundle_path_draft: String::new(),
+            keymapper,
+            multi: MultiInstanceUiState::default(),
+            updater,
+            last_toast: None,
+        }
+    }
+
     fn handle_secondary_message(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
         match message {
             msg @ (Message::RefreshTelemetry
@@ -587,6 +652,23 @@ impl CosmoDroidApp {
             | Message::SingleAppPkgChanged(_)
             | Message::LaunchSingleAppWindow
             | Message::PreviewLayoutPreset(_)) => self.handle_multi_instance_message(msg),
+            msg @ (Message::GithubRepoDraftChanged(_)
+            | Message::SaveGithubRepo
+            | Message::SetCheckAppUpdatesOnStartup(_)
+            | Message::CheckSelfUpdate
+            | Message::SelfUpdateChecked { .. }
+            | Message::ApplySelfUpdate
+            | Message::SelfUpdateApplied(_)
+            | Message::ApplyUserSetup
+            | Message::UserSetupFinished(_)
+            | Message::ExportSupportBundle
+            | Message::SupportBundleFinished(_)
+            | Message::ExportAppBackup
+            | Message::AppBackupFinished(_)
+            | Message::RunHostBenchmark
+            | Message::HostBenchmarkFinished(_)
+            | Message::OnboardingStepSelected(_)
+            | Message::CompleteOnboardingWizard) => self.handle_release_message(msg),
             other => {
                 self.handle_sync_message(other);
                 Task::none()
@@ -819,6 +901,15 @@ impl CosmoDroidApp {
                     "RAM Bütçesi Uyarısı (%{utilization_percent}): {allocated_ram_mib} / {host_total_ram_mib} MiB — Eco-Mode önerilir."
                 ));
             }
+            DaemonEvent::AppUpdateAvailable {
+                current_version,
+                latest_version,
+                html_url,
+            } => {
+                self.state.last_toast = Some(format!(
+                    "Yeni CosmoDroid sürümü yayınlandı: v{current_version} -> v{latest_version} ({html_url})"
+                ));
+            }
             DaemonEvent::InstanceStateChanged { .. } | DaemonEvent::AndroidNotification { .. } => {}
         }
     }
@@ -966,7 +1057,7 @@ impl CosmoDroidApp {
         }
     }
 
-    fn persist_global_config(&mut self) {
+    pub(crate) fn persist_global_config(&mut self) {
         let repo = ConfigRepository::new(self.paths.clone());
         if let Err(err) = repo.save_global_config(&self.state.global_config) {
             warn!(%err, "failed saving config.ron");

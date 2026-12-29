@@ -7,6 +7,7 @@ mod input_ops;
 mod multi_instance_ops;
 pub mod notifications;
 mod overlay_ops;
+mod release_ops;
 mod store_ops;
 
 use std::collections::HashMap;

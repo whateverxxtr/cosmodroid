@@ -22,6 +22,8 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
     );
 
     col = col.push(cosmic_theme_card(state));
+    col = col.push(github_updater_card(state));
+    col = col.push(release_tools_card(state));
     col = col.push(global_preferences_section(state));
     col = col.push(installed_images_and_channel_card(state));
     col = col.push(modular_overlays_card(state));
@@ -35,6 +37,173 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
     )
     .height(Length::Fill)
     .into()
+}
+
+fn github_updater_card(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
+    let upd = &state.updater;
+
+    let header_row = widget::row::with_capacity(3)
+        .push(widget::text::title4(
+            "GitHub Sürüm Güncelleyici (Self-Updater)",
+        ))
+        .push(h_spacer())
+        .push(widget::text::caption(format!(
+            "Yüklü sürüm: v{}",
+            env!("CARGO_PKG_VERSION")
+        )))
+        .align_y(Alignment::Center);
+
+    let repo_row = widget::row::with_capacity(3)
+        .push(
+            widget::text_input("GitHub deposu (owner/repo)", &upd.github_repo_draft)
+                .on_input(Message::GithubRepoDraftChanged)
+                .width(Length::Fill),
+        )
+        .push(widget::button::standard("Depoyu Kaydet").on_press(Message::SaveGithubRepo))
+        .push(
+            widget::button::suggested(if upd.checking {
+                "Denetleniyor..."
+            } else {
+                "Güncellemeleri Denetle"
+            })
+            .on_press(Message::CheckSelfUpdate),
+        )
+        .spacing(sp.space_xs)
+        .align_y(Alignment::Center);
+
+    let startup_row = widget::row::with_capacity(2)
+        .push(widget::text::caption(
+            "Açılışta GitHub Releases güncellemelerini otomatik denetle",
+        ))
+        .push(h_spacer())
+        .push(
+            widget::toggler(state.global_config.check_app_updates_on_startup)
+                .on_toggle(Message::SetCheckAppUpdatesOnStartup),
+        )
+        .align_y(Alignment::Center);
+
+    let mut col = widget::column::with_capacity(6)
+        .push(header_row)
+        .push(widget::text::caption(
+            "GitHub deponuzda yeni bir vX.Y.Z sürümü yayınlandığında SHA-256 doğrulamalı paketi indirir ve kurulu ikili dosyaları atomik olarak günceller.",
+        ))
+        .push(repo_row)
+        .push(startup_row)
+        .spacing(sp.space_xs);
+
+    if let Some(info) = &upd.latest_check {
+        col = col.push(github_update_result_block(info, upd.applying));
+    }
+
+    if let Some(note) = &upd.last_applied_note {
+        col = col.push(widget::text::caption(note));
+    }
+
+    cosmic_card(col)
+}
+
+fn github_update_result_block(
+    info: &cosmodroid_proto::AppUpdateCheckInfo,
+    applying: bool,
+) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
+    let status_line = if info.update_available {
+        format!(
+            "Yeni sürüm bulundu ({}): v{} -> v{} • Paket: {} ({})",
+            info.github_repo,
+            info.current_version,
+            info.latest_version,
+            info.asset_name.as_deref().unwrap_or("belirsiz"),
+            if info.checksums_available {
+                "SHA256SUMS doğrulamalı"
+            } else {
+                "SHA256SUMS yok"
+            }
+        )
+    } else {
+        format!(
+            "Güncelsiniz ({}): v{} (en güncel: v{})",
+            info.github_repo, info.current_version, info.latest_version
+        )
+    };
+
+    let mut block = widget::column::with_capacity(3)
+        .push(widget::text::body(status_line))
+        .spacing(sp.space_xxs);
+
+    if let Some(notes) = &info.release_notes
+        && !notes.trim().is_empty()
+    {
+        let preview: String = notes.trim().chars().take(240).collect();
+        block = block.push(widget::text::caption(format!("Sürüm notları: {preview}")));
+    }
+
+    let mut action_row = widget::row::with_capacity(3)
+        .spacing(sp.space_xs)
+        .align_y(Alignment::Center);
+    if info.update_available {
+        if info.flatpak_sandbox {
+            action_row = action_row.push(widget::text::caption(
+                "Flatpak sandbox algılandı — COSMIC Store veya `flatpak update io.github.cosmodroid.CosmoDroid` ile güncelleyin.",
+            ));
+        } else {
+            action_row = action_row.push(
+                widget::button::suggested(if applying {
+                    "Güncelleniyor..."
+                } else {
+                    "Güncelle ve Atomik Uygula"
+                })
+                .on_press(Message::ApplySelfUpdate),
+            );
+        }
+    }
+    if let Some(url) = &info.html_url {
+        action_row = action_row.push(
+            widget::button::standard("GitHub Sürüm Sayfası")
+                .on_press(Message::OpenUrl(url.clone())),
+        );
+    }
+    block.push(action_row).into()
+}
+
+fn release_tools_card(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
+    let btn_row = widget::row::with_capacity(5)
+        .push(
+            widget::button::suggested("Kurulum Sihirbazı").on_press(Message::ToggleContextPage(
+                crate::state::ContextPage::OnboardingWizard,
+            )),
+        )
+        .push(widget::button::standard("Kullanıcı Kurulumu").on_press(Message::ApplyUserSetup))
+        .push(widget::button::standard("Tanı Paketi (.zip)").on_press(Message::ExportSupportBundle))
+        .push(widget::button::standard("Yedek Al (.zip)").on_press(Message::ExportAppBackup))
+        .push(
+            widget::button::standard(if state.updater.bench_running {
+                "Kıyaslanıyor..."
+            } else {
+                "Kıyaslama (Bench)"
+            })
+            .on_press(Message::RunHostBenchmark),
+        )
+        .spacing(sp.space_xs)
+        .align_y(Alignment::Center);
+
+    let mut col = widget::column::with_capacity(4)
+        .push(widget::text::title4(
+            "Sistem Kurulumu, Yedekleme & Hata Raporu",
+        ))
+        .push(widget::text::caption(
+            "Tanı paketi ve yedekler Google Play oturum/token dosyalarını asla dahil etmez; ev dizini yollarını ve e-posta adreslerini maskeler.",
+        ))
+        .push(btn_row)
+        .spacing(sp.space_xs);
+
+    if let Some(md) = &state.updater.bench_markdown {
+        col = col.push(widget::text::caption(md));
+    }
+
+    cosmic_card(col)
 }
 
 fn cosmic_theme_card(state: &UiState) -> Element<'_, Message> {

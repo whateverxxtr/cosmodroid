@@ -1,0 +1,66 @@
+# Maintainer: CosmoDroid Contributors <https://github.com/cosmodroid/cosmodroid>
+pkgname=cosmodroid
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='COSMIC-native, KVM + VirtIO-GPU Android emulator and gaming platform for Linux'
+arch=('x86_64' 'aarch64')
+url='https://github.com/cosmodroid/cosmodroid'
+license=('GPL-3.0-or-later')
+depends=('wayland' 'libxkbcommon' 'hicolor-icon-theme')
+makedepends=('cargo' 'clang' 'pkgconf')
+optdepends=(
+  'qemu-desktop: Recommended KVM + VirtIO-GPU Venus hypervisor backend'
+  'crosvm: Lightweight multi-instance hypervisor with NVIDIA gfxstream support'
+  'mesa: Vulkan VirtIO-GPU Venus driver for AMD and Intel GPUs'
+  'pipewire: Low-latency host audio bridge'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "${pkgname}-${pkgver}"
+  install -Dm755 target/release/cosmodroid "${pkgdir}/usr/bin/cosmodroid"
+  install -Dm755 target/release/cosmodroid-daemon "${pkgdir}/usr/bin/cosmodroid-daemon"
+  install -Dm755 target/release/cosmodroid-ui "${pkgdir}/usr/bin/cosmodroid-ui"
+  install -Dm755 target/release/cosmodroid-guest-agent "${pkgdir}/usr/bin/cosmodroid-guest-agent"
+
+  install -Dm644 packaging/desktop/io.github.cosmodroid.CosmoDroid.desktop \
+    "${pkgdir}/usr/share/applications/io.github.cosmodroid.CosmoDroid.desktop"
+  install -Dm644 packaging/desktop/io.github.cosmodroid.CosmoDroid.metainfo.xml \
+    "${pkgdir}/usr/share/metainfo/io.github.cosmodroid.CosmoDroid.metainfo.xml"
+  install -Dm644 crates/cosmodroid-ui/resources/icons/cosmodroid.svg \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/io.github.cosmodroid.CosmoDroid.svg"
+  install -Dm644 packaging/systemd/cosmodroid-daemon.service \
+    "${pkgdir}/usr/lib/systemd/user/cosmodroid-daemon.service"
+  install -Dm644 packaging/udev/70-cosmodroid.rules \
+    "${pkgdir}/usr/lib/udev/rules.d/70-cosmodroid.rules"
+
+  install -dm755 "${pkgdir}/usr/share/bash-completion/completions"
+  install -dm755 "${pkgdir}/usr/share/zsh/site-functions"
+  install -dm755 "${pkgdir}/usr/share/fish/vendor_completions.d"
+  target/release/cosmodroid completions bash > "${pkgdir}/usr/share/bash-completion/completions/cosmodroid"
+  target/release/cosmodroid completions zsh  > "${pkgdir}/usr/share/zsh/site-functions/_cosmodroid"
+  target/release/cosmodroid completions fish > "${pkgdir}/usr/share/fish/vendor_completions.d/cosmodroid.fish"
+
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

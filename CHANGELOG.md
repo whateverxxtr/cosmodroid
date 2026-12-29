@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-29
+
+### Added — Phase 8 (v1.0.0 Release, GitHub Releases Self-Updater, Packaging, COSMIC Onboarding Wizard, Support Bundles, Backups & Benchmarks)
+- Added new `cosmodroid-updater` workspace crate (zero new crates.io dependencies) providing:
+  - **GitHub Releases Self-Updater** (`github_updater.rs`): configurable `owner/repo` persisted in `config.ron`, SemVer comparison, Flatpak sandbox detection, `SHA256SUMS` verification, optional `Ed25519` `SHA256SUMS.sig` signature check, pure-Rust `.zip` and `tar --zstd` `.tar.zst` extraction with zip-slip protection, and atomic `.update.tmp` `0755` binary installation.
+  - **Privacy-Redacted Support Bundle** (`support_bundle.rs`): exports diagnostics, configs, and logs into a `.zip` while strictly excluding `play_session.json` and redacting home paths, email addresses, and bearer/auth tokens.
+  - **Portable Profile Backup & Restore** (`backup.rs`): `SHA-256` manifest-verified `.zip` export/import of `config.ron`, `.ron` keymapper profiles, VM instance metadata, and optional disk snapshots.
+  - **Host Setup Helper** (`setup.rs`): atomic user-level `systemd --user` service + COSMIC `.desktop` launcher installation and sanitized copy-pasteable `sudo` KVM/udev fix script generator.
+  - **Host Performance Benchmark** (`bench.rs`): deterministic 10-slot Multi-Touch latency (`µs` mean/p99), 1080p `BGRX → RGBA` viewport throughput, sequential EROFS read throughput, and GPU Matrix tier reporter (`--json` & `--markdown`).
+- Added Phase 8 CLI commands (`cosmodroid update set-repo|check|apply`, `cosmodroid setup`, `cosmodroid support-bundle`, `cosmodroid bench`, `cosmodroid backup export|import`, and dynamic `cosmodroid completions bash|zsh|fish`).
+- Wired `CheckSelfUpdate`, `ApplySelfUpdate`, `ExportSupportBundle` RPCs and `DaemonEvent::AppUpdateAvailable` into `cosmodroid-proto` and `cosmodroid-daemon` (`release_ops.rs`).
+- Added COSMIC **Onboarding Wizard** (`ContextPage::OnboardingWizard` in `views/onboarding.rs`), header update notification badge, startup update checking, and **GitHub Sürüm Güncelleyici** + **Sistem Kurulumu, Yedekleme & Hata Raporu** cards in `cosmodroid-ui`.
+- Added Linux distribution packaging recipes: Flathub/COSMIC Store Flatpak manifest + optional `Image` Runtime Extension (`packaging/flatpak/`), reproducible Pop!_OS/Ubuntu `.deb` builder (`packaging/deb/build-deb.sh`), Fedora RPM spec (`packaging/rpm/cosmodroid.spec`), Arch AUR (`packaging/aur/PKGBUILD` & `.SRCINFO`), portable All-in-One offline packager (`packaging/offline-bundle/build-offline-bundle.sh`), Flathub-ready v1.0.0 `metainfo.xml`, `docs/TESTING_AND_RELEASE.md`, and automated `.github/workflows/release.yml` CI publishing `.zip`, `.tar.zst`, `.deb`, and `SHA256SUMS` on every `v*.*.*` tag push.
+
 ### Added — Phase 7 (Multi-Instance Manager, Eco-Mode, Proportional Sync, Disk Snapshots, Telemetry, Virtual Sensors, Single-App `VirtualDisplay` & `CrosvmBackend`)
 - Added `cosmodroid-core::multi_instance` domain models: `EcoModeConfig`/`EcoModePolicy` (`ThrottleFps` & `PauseVm`), fixed-point `GeoLocation` (with built-in city presets) + `SensorSimulationConfig` (GPS, battery, airplane mode), `SyncSessionConfig` with bounded deterministic human-like `jitter_ms` and `scale_touch_coordinate` proportional resolution mapping, `InstanceLayoutPreset` (`2x2`, `3x2`, `MainAndSide`, `Cascade`), `InstanceSnapshotInfo`, and `evaluate_resource_budget` OOM guard.
 - Enhanced `cosmodroid-doctor` with `crosvm --version` and `crosvm run --help` `gfxstream`/Venus probing, `HostReport` `crosvm_available` / `crosvm_supports_gfxstream` / `total_host_ram_mib` fields, and `recommend_hypervisor` pairing NVIDIA + `gfxstream` with `crosvm`.

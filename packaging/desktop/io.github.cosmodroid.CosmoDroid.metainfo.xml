@@ -3,35 +3,73 @@
   <id>io.github.cosmodroid.CosmoDroid</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
+  <developer id="io.github.cosmodroid">
+    <name>CosmoDroid Contributors</name>
+  </developer>
   <name>CosmoDroid</name>
-  <summary>COSMIC-native, KVM-powered Android emulator for Linux</summary>
+  <summary>COSMIC-native, KVM-powered Android emulator and gaming platform for Linux</summary>
   <description>
     <p>
       CosmoDroid runs Android applications and games on Linux using full KVM hardware
-      virtualization and VirtIO-GPU acceleration (Venus Vulkan, gfxstream, and VirGL),
-      without relying on host-kernel container hacks.
+      virtualization and VirtIO-GPU acceleration (Mesa Venus Vulkan, crosvm gfxstream, and VirGL),
+      without relying on Waydroid or host-kernel container hacks.
     </p>
     <p>
-      Built natively in Rust with libcosmic, CosmoDroid automatically adapts to COSMIC
-      desktop themes (dark/light mode, accent colors, density, and frosted glass surfaces)
-      while working across modern Wayland desktops.
+      Built natively in Rust with libcosmic 1.0, CosmoDroid adapts live to COSMIC desktop themes
+      (dark/light mode, accent colors, corner radii, and frosted glass surfaces) while running
+      smoothly across modern Wayland desktops including GNOME and KDE Plasma.
     </p>
+    <p>Key highlights in v1.0.0:</p>
+    <ul>
+      <li>First-launch SHA-256 verified read-only Android EROFS image downloader with Copy-on-Write userdata and modular microG overlays</li>
+      <li>Unified Google Play and F-Droid store with Split-APK, OBB, and .xapk/.apkm/.apks installation plus COSMIC .desktop shortcuts</li>
+      <li>10-slot Multi-Touch Keymapper (WASD, 360° FPS pointer lock, MOBA skillshots, macros) and native Linux Gamepad support</li>
+      <li>Multi-Instance Manager with live QEMU and crosvm switching, Eco-Mode, proportional Multi-Instance Sync, disk snapshots, virtual GPS/battery sensors, and Single-App VirtualDisplay windows</li>
+      <li>Guided COSMIC Onboarding Wizard, privacy-redacted support bundles, portable backups, built-in benchmarks, and GitHub Releases self-update support</li>
+    </ul>
   </description>
   <launchable type="desktop-id">io.github.cosmodroid.CosmoDroid.desktop</launchable>
   <url type="homepage">https://github.com/cosmodroid/cosmodroid</url>
   <url type="bugtracker">https://github.com/cosmodroid/cosmodroid/issues</url>
+  <url type="vcs-browser">https://github.com/cosmodroid/cosmodroid</url>
+  <branding>
+    <color type="primary" scheme_preference="light">#3584e4</color>
+    <color type="primary" scheme_preference="dark">#1c71d8</color>
+  </branding>
   <categories>
     <category>System</category>
     <category>Emulator</category>
     <category>Game</category>
   </categories>
-  <recommends>
+  <keywords>
+    <keyword>Android</keyword>
+    <keyword>Emulator</keyword>
+    <keyword>KVM</keyword>
+    <keyword>COSMIC</keyword>
+    <keyword>Gaming</keyword>
+    <keyword>VirtIO-GPU</keyword>
+  </keywords>
+  <supports>
     <control>pointing</control>
     <control>keyboard</control>
     <control>gamepad</control>
-  </recommends>
+  </supports>
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.0.0" date="2026-12-29">
+      <description>
+        <p>First stable v1.0.0 release of CosmoDroid.</p>
+        <ul>
+          <li>Added COSMIC Onboarding Wizard, GitHub Releases SHA-256/Ed25519 self-updater, and privacy-redacted support bundle export</li>
+          <li>Added Flatpak, .deb, .rpm, Arch AUR, and All-in-One offline bundle packaging plus bash/zsh/fish shell completions</li>
+          <li>Added portable config/keymap/instance backup &amp; restore and built-in host performance benchmark reporter</li>
+          <li>Includes full KVM QEMU + crosvm multi-instance engine, unified Google Play &amp; F-Droid store, EROFS + modular overlays, and visual COSMIC Keymapper</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-21">
       <description>
         <p>Phase 0 foundation release: Cargo monorepo, core models, vsock/daemon IPC protocols, and cosmodroid doctor diagnostics.</p>

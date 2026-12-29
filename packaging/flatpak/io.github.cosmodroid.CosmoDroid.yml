@@ -1,0 +1,61 @@
+id: io.github.cosmodroid.CosmoDroid
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: cosmodroid-ui
+
+finish-args:
+  # COSMIC / Wayland primary display with graceful X11 fallback
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # Network access for first-launch EROFS image pull, F-Droid/Play Store, and update checks
+  - --share=network
+  # Hardware virtualization (/dev/kvm), Vulkan VirtIO-GPU (/dev/dri), and gamepads
+  - --device=kvm
+  - --device=dri
+  - --device=input
+  # Low-latency PipeWire / PulseAudio audio bridge
+  - --filesystem=xdg-run/pipewire-0
+  - --socket=pulseaudio
+  # COSMIC theme live sync & XDG Desktop Portals (Notifications, FileChooser, GameMode)
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=com.feralinteractive.GameMode
+  - --filesystem=xdg-config/cosmic:ro
+  - --env=RUST_LOG=info
+
+add-extensions:
+  # Optional offline Android EROFS image extension (never embedded inside the main Flatpak)
+  io.github.cosmodroid.CosmoDroid.Image:
+    directory: share/cosmodroid/images-ext
+    version: '1.0'
+    no-autodownload: true
+    autodelete: false
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/cosmodroid/cargo
+
+modules:
+  - name: cosmodroid
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --workspace --offline
+      - install -Dm755 target/release/cosmodroid /app/bin/cosmodroid
+      - install -Dm755 target/release/cosmodroid-daemon /app/bin/cosmodroid-daemon
+      - install -Dm755 target/release/cosmodroid-ui /app/bin/cosmodroid-ui
+      - install -Dm755 target/release/cosmodroid-guest-agent /app/bin/cosmodroid-guest-agent
+      - install -Dm644 packaging/desktop/io.github.cosmodroid.CosmoDroid.desktop /app/share/applications/io.github.cosmodroid.CosmoDroid.desktop
+      - install -Dm644 packaging/desktop/io.github.cosmodroid.CosmoDroid.metainfo.xml /app/share/metainfo/io.github.cosmodroid.CosmoDroid.metainfo.xml
+      - install -Dm644 crates/cosmodroid-ui/resources/icons/cosmodroid.svg /app/share/icons/hicolor/scalable/apps/io.github.cosmodroid.CosmoDroid.svg
+      - install -dm755 /app/share/cosmodroid/images-ext
+      - /app/bin/cosmodroid completions bash > /app/share/bash-completion/completions/cosmodroid || true
+    sources:
+      - type: dir
+        path: ../..
+      # For Flathub submission, replace the local dir source above with the tagged
+      # GitHub archive + cargo-sources.json generated via flatpak-cargo-generator.

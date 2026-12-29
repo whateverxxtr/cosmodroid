@@ -4,6 +4,7 @@ pub mod instances;
 pub mod keymapper;
 pub mod library;
 pub mod multi_instance;
+pub mod onboarding;
 pub mod settings;
 pub mod store;
 

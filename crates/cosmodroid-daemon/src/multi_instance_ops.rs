@@ -245,10 +245,7 @@ impl Orchestrator {
                 screen_height,
                 group,
             } => self.handle_compute_layout(&preset, screen_width, screen_height, group.as_deref()),
-            _ => DaemonResponse::Error {
-                code: "unsupported_request".into(),
-                message: "unhandled daemon request".into(),
-            },
+            other => self.handle_phase8_request(other).await,
         }
     }
 

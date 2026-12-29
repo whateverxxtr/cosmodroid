@@ -1,0 +1,26 @@
+id: io.github.cosmodroid.CosmoDroid.Image
+branch: '1.0'
+runtime: io.github.cosmodroid.CosmoDroid
+runtime-version: stable
+sdk: org.freedesktop.Sdk
+build-extension: true
+separate-locales: false
+appstream-compose: false
+
+# Optional Flatpak Runtime Extension that mounts a pre-verified read-only Android EROFS
+# image bundle at /app/share/cosmodroid/images-ext for air-gapped or pre-imaged systems.
+# CosmoDroid itself never embeds Android .iso/.img payloads.
+modules:
+  - name: android-erofs-image-bundle
+    buildsystem: simple
+    build-commands:
+      - install -dm755 /app/share/cosmodroid/images-ext
+      - |
+        if [ -f manifest.json ]; then
+          cp -a manifest.json *.erofs* kernel* initrd* /app/share/cosmodroid/images-ext/ 2>/dev/null || true
+        else
+          echo "Placeholder extension: drop a verified CosmoDroid EROFS bundle here before flatpak-builder." > /app/share/cosmodroid/images-ext/README.txt
+        fi
+    sources:
+      - type: dir
+        path: ../offline-bundle

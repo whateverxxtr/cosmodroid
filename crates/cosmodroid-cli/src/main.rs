@@ -5,6 +5,7 @@ mod commands;
 mod input_commands;
 mod multi_instance_commands;
 mod overlay_commands;
+mod release_commands;
 mod store_commands;
 
 use std::path::PathBuf;
@@ -23,7 +24,7 @@ use tracing_subscriber::EnvFilter;
     version,
     about = "COSMIC-native, KVM-powered Android emulator for Linux (GPL-3.0)"
 )]
-struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
     command: Commands,
 }
@@ -41,6 +42,60 @@ enum Commands {
         json: bool,
         #[arg(long, help = "Exit with code 1 if any blocking [FAIL] check is found")]
         strict: bool,
+    },
+    #[command(
+        about = "Check or install new CosmoDroid releases directly from GitHub Releases (SHA-256 verified)"
+    )]
+    Update {
+        #[command(subcommand)]
+        action: UpdateAction,
+    },
+    #[command(
+        about = "Inspect or install Linux user daemon service, desktop launcher, and KVM/udev fix script"
+    )]
+    Setup {
+        #[arg(
+            long,
+            help = "Install user systemd daemon unit and COSMIC desktop launcher"
+        )]
+        apply_user: bool,
+        #[arg(
+            long,
+            help = "Print the sudo script to install udev rules and kvm/render groups"
+        )]
+        print_privileged_fix: bool,
+        #[arg(
+            long,
+            help = "Override CosmoDroid binaries directory when using --apply-user"
+        )]
+        bin_dir: Option<PathBuf>,
+    },
+    #[command(about = "Export a privacy-redacted diagnostics ZIP bundle safe for GitHub Issues")]
+    SupportBundle {
+        #[arg(
+            long,
+            help = "Output .zip path (default: ./cosmodroid-support-bundle.zip)"
+        )]
+        out: Option<PathBuf>,
+    },
+    #[command(about = "Run built-in input latency, 1080p frame-copy, disk & GPU matrix benchmark")]
+    Bench {
+        #[arg(long, help = "Emit machine-readable JSON instead of Markdown table")]
+        json: bool,
+        #[arg(long, help = "Emit GitHub-flavored Markdown report (default)")]
+        markdown: bool,
+    },
+    #[command(
+        about = "Export or import CosmoDroid config, keymaps, instances & optional snapshots"
+    )]
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+    #[command(about = "Generate shell auto-completion script (bash, zsh, or fish)")]
+    Completions {
+        #[arg(help = "Target shell: bash, zsh, or fish")]
+        shell: String,
     },
     #[command(
         about = "Print resolved XDG directories used for images, instances, keymaps, and cache"
@@ -845,6 +900,70 @@ pub enum GamepadAction {
     List,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum UpdateAction {
+    #[command(about = "Check GitHub Releases for a newer CosmoDroid version")]
+    Check {
+        #[arg(long = "repo", help = "Override GitHub repository slug (owner/repo)")]
+        repo_slug: Option<String>,
+        #[arg(
+            long,
+            help = "Override GitHub REST API base URL (for mirrors or tests)"
+        )]
+        api_base: Option<String>,
+        #[arg(long, help = "Include pre-release tags (-beta, -rc)")]
+        prerelease: bool,
+    },
+    #[command(about = "Download, SHA-256 verify, and atomically install the latest GitHub Release")]
+    Apply {
+        #[arg(long = "repo", help = "Override GitHub repository slug (owner/repo)")]
+        repo_slug: Option<String>,
+        #[arg(long, help = "Override GitHub REST API base URL")]
+        api_base: Option<String>,
+        #[arg(
+            long,
+            help = "Target binary installation directory (default: current exe dir or ~/.local/bin)"
+        )]
+        bin_dir: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Optional Ed25519 release public key hex for verifying SHA256SUMS.sig"
+        )]
+        public_key: Option<String>,
+        #[arg(long, help = "Include pre-release tags (-beta, -rc)")]
+        prerelease: bool,
+        #[arg(long, help = "Reinstall even if already on the latest version")]
+        force: bool,
+    },
+    #[command(about = "Persist the GitHub owner/repo slug used for self-updates in config.ron")]
+    SetRepo {
+        #[arg(help = "GitHub repository slug (e.g. myuser/cosmodroid)")]
+        repo_slug: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BackupAction {
+    #[command(
+        about = "Export config, keymaps, instances, and optional snapshots into a ZIP archive"
+    )]
+    Export {
+        #[arg(
+            long,
+            default_value = "cosmodroid-backup.zip",
+            help = "Destination .zip path"
+        )]
+        out: PathBuf,
+        #[arg(long, help = "Include per-instance userdata snapshots in the backup")]
+        include_snapshots: bool,
+    },
+    #[command(about = "Restore a previously exported CosmoDroid backup archive")]
+    Import {
+        #[arg(help = "Path to backup .zip archive")]
+        archive: PathBuf,
+    },
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -875,6 +994,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        Commands::Update { action } => release_commands::handle_update(action).await?,
+        Commands::Setup {
+            apply_user,
+            print_privileged_fix,
+            bin_dir,
+        } => release_commands::handle_setup(apply_user, print_privileged_fix, bin_dir)?,
+        Commands::SupportBundle { out } => release_commands::handle_support_bundle(out)?,
+        Commands::Bench { json, markdown: _ } => release_commands::handle_bench(json)?,
+        Commands::Backup { action } => release_commands::handle_backup(action)?,
+        Commands::Completions { shell } => release_commands::handle_completions(&shell)?,
         Commands::Paths { init } => {
             let paths = CosmoDroidPaths::resolve()?;
             if init {

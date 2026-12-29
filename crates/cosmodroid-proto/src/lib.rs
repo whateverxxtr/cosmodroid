@@ -8,10 +8,11 @@ pub mod framing;
 pub mod messages;
 
 pub use daemon::{
-    AppUpdateInfo, DAEMON_PROTOCOL_VERSION, DaemonEnvelope, DaemonEvent, DaemonPayload,
-    DaemonRequest, DaemonResponse, GamepadInfo, ImageUpdateSummary, InstanceSummary,
-    InstanceTelemetry, KeymapSummary, OverlaySummary, ResourceBudgetInfo, SingleAppWindowInfo,
-    SnapshotSummary, StoreDetailsInfo, StoreSearchSummary, SyncStatusInfo, WindowRectInfo,
+    AppUpdateAppliedInfo, AppUpdateCheckInfo, AppUpdateInfo, DAEMON_PROTOCOL_VERSION,
+    DaemonEnvelope, DaemonEvent, DaemonPayload, DaemonRequest, DaemonResponse, GamepadInfo,
+    ImageUpdateSummary, InstanceSummary, InstanceTelemetry, KeymapSummary, OverlaySummary,
+    ResourceBudgetInfo, SingleAppWindowInfo, SnapshotSummary, StoreDetailsInfo, StoreSearchSummary,
+    SupportBundleInfo, SyncStatusInfo, WindowRectInfo,
 };
 pub use framing::{
     MAX_FRAME_SIZE, ProtoError, read_frame, read_typed_frame, write_frame, write_typed_frame,

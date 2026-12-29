@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use cosmodroid_core::{DeviceProfile, GlobalConfig, ImageManifest, InstanceConfig, Orientation};
 use cosmodroid_doctor::HostReport;
 use cosmodroid_proto::{
-    AppUpdateInfo, InstanceSummary, InstanceTelemetry, OverlaySummary, ResourceBudgetInfo,
-    SnapshotSummary, StoreDetailsInfo, StoreSearchSummary, SyncStatusInfo,
+    AppUpdateCheckInfo, AppUpdateInfo, InstanceSummary, InstanceTelemetry, OverlaySummary,
+    ResourceBudgetInfo, SnapshotSummary, StoreDetailsInfo, StoreSearchSummary, SyncStatusInfo,
 };
 use cosmodroid_store::{CompatibilityBadge, StoreAppDetails, StoreSource};
+use cosmodroid_updater::{SetupStatus, inspect_setup_status, render_privileged_fix_script};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -60,6 +61,7 @@ pub enum ContextPage {
     AppDetails,
     KeymapperEditor,
     MultiInstanceManager,
+    OnboardingWizard,
 }
 
 /// Store upstream source filter tabs.
@@ -245,6 +247,46 @@ impl Default for MultiInstanceUiState {
     }
 }
 
+/// Client-side state for the Phase 8 GitHub Self-Updater, Onboarding Wizard, Setup, and Bench.
+#[derive(Debug, Clone)]
+pub struct UpdaterUiState {
+    pub github_repo_draft: String,
+    pub checking: bool,
+    pub applying: bool,
+    pub latest_check: Option<AppUpdateCheckInfo>,
+    pub last_applied_note: Option<String>,
+    pub setup_status: SetupStatus,
+    pub privileged_fix_preview: String,
+    pub bench_running: bool,
+    pub bench_markdown: Option<String>,
+    pub onboarding_step: u8,
+}
+
+impl UpdaterUiState {
+    /// Constructs initial Phase 8 UI state from the saved `github_repo` slug and live host probes.
+    pub fn from_repo(github_repo: String) -> Self {
+        let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
+        Self {
+            github_repo_draft: github_repo,
+            checking: false,
+            applying: false,
+            latest_check: None,
+            last_applied_note: None,
+            setup_status: inspect_setup_status(),
+            privileged_fix_preview: render_privileged_fix_script(&user),
+            bench_running: false,
+            bench_markdown: None,
+            onboarding_step: 0,
+        }
+    }
+}
+
+impl Default for UpdaterUiState {
+    fn default() -> Self {
+        Self::from_repo(GlobalConfig::default().github_repo)
+    }
+}
+
 /// Complete client-side view model backing the `libcosmic` application.
 pub struct UiState {
     pub daemon: DaemonConnectionState,
@@ -280,6 +322,7 @@ pub struct UiState {
     pub offline_bundle_path_draft: String,
     pub keymapper: KeymapperUiState,
     pub multi: MultiInstanceUiState,
+    pub updater: UpdaterUiState,
     pub last_toast: Option<String>,
 }
 
@@ -472,6 +515,7 @@ mod tests {
             offline_bundle_path_draft: String::new(),
             keymapper: KeymapperUiState::default(),
             multi: MultiInstanceUiState::default(),
+            updater: UpdaterUiState::default(),
             last_toast: None,
         }
     }

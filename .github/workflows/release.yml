@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v1.0.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build Linux Release Artifacts & Publish GitHub Release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI, D-Bus & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libdbus-1-dev libegl-dev libgbm-dev \
+            libfontconfig-dev libexpat1-dev zip zstd dpkg-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify format, Clippy pedantic & full test suite
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Resolve release tag & semver version
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ ! "${TAG}" =~ ^v ]]; then
+            TAG="v$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Package .deb, portable .zip (self-updater), .tar.zst & SHA256SUMS
+        run: |
+          ./packaging/deb/build-deb.sh "${{ steps.meta.outputs.version }}" target/release dist
+          ./packaging/offline-bundle/build-offline-bundle.sh --bin-dir target/release --out-dir dist --arch x86_64
+          cat dist/SHA256SUMS
+
+      - name: Optional Ed25519 sign SHA256SUMS
+        if: ${{ secrets.COSMODROID_RELEASE_SIGNING_KEY_HEX != '' }}
+        env:
+          SIGNING_KEY_HEX: ${{ secrets.COSMODROID_RELEASE_SIGNING_KEY_HEX }}
+        run: |
+          python3 -c '
+          import os, pathlib
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(os.environ["SIGNING_KEY_HEX"].strip()))
+          sig = key.sign(pathlib.Path("dist/SHA256SUMS").read_bytes())
+          pathlib.Path("dist/SHA256SUMS.sig").write_text(sig.hex() + "\n")
+          '
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          ASSETS=(
+            dist/cosmodroid-linux-x86_64.zip
+            dist/cosmodroid-linux-x86_64.tar.zst
+            dist/cosmodroid_*.deb
+            dist/SHA256SUMS
+          )
+          if [[ -f dist/SHA256SUMS.sig ]]; then
+            ASSETS+=(dist/SHA256SUMS.sig)
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+          else
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --title "CosmoDroid ${TAG}" \
+              --generate-notes
+          fi

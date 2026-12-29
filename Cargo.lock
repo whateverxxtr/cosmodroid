@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "cosmodroid-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1225,6 +1225,7 @@ dependencies = [
  "cosmodroid-input",
  "cosmodroid-proto",
  "cosmodroid-store",
+ "cosmodroid-updater",
  "ron 0.8.1",
  "semver",
  "serde_json",
@@ -1235,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "cosmodroid-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "directories",
@@ -1248,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "cosmodroid-daemon"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1261,6 +1262,7 @@ dependencies = [
  "cosmodroid-input",
  "cosmodroid-proto",
  "cosmodroid-store",
+ "cosmodroid-updater",
  "semver",
  "serde_json",
  "thiserror 2.0.21",
@@ -1274,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "cosmodroid-doctor"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cosmodroid-core",
  "serde",
@@ -1282,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "cosmodroid-guest-agent"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1297,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "cosmodroid-hypervisor"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1314,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "cosmodroid-image"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1337,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "cosmodroid-input"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cosmodroid-core",
  "ron 0.8.1",
@@ -1349,7 +1351,7 @@ dependencies = [
 
 [[package]]
 name = "cosmodroid-proto"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rmp-serde",
  "serde",
@@ -1359,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "cosmodroid-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "cosmodroid-core",
@@ -1378,8 +1380,9 @@ dependencies = [
 
 [[package]]
 name = "cosmodroid-ui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
+ "chrono",
  "cosmodroid-core",
  "cosmodroid-daemon",
  "cosmodroid-doctor",
@@ -1387,6 +1390,7 @@ dependencies = [
  "cosmodroid-input",
  "cosmodroid-proto",
  "cosmodroid-store",
+ "cosmodroid-updater",
  "futures-util",
  "libcosmic",
  "serde",
@@ -1396,6 +1400,31 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "cosmodroid-updater"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "cosmodroid-core",
+ "cosmodroid-doctor",
+ "cosmodroid-image",
+ "cosmodroid-input",
+ "ed25519-dalek",
+ "futures-util",
+ "hex",
+ "reqwest",
+ "ron 0.8.1",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zip",
 ]
 
 [[package]]
