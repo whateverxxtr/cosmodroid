@@ -9,7 +9,8 @@ use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget::{self, about::About, icon, menu, nav_bar};
 use cosmodroid_core::{
-    APP_ID, APP_NAME, ConfigRepository, CosmoDroidPaths, DeviceProfile, InstanceConfig, Orientation,
+    APP_ID, APP_NAME, ConfigRepository, CosmoDroidPaths, DeviceProfile, EcoModePolicy,
+    HypervisorKind, InstanceConfig, Orientation,
 };
 use cosmodroid_daemon::DaemonClient;
 use cosmodroid_doctor::{HostReport, run_diagnostics};
@@ -19,8 +20,9 @@ use cosmodroid_input::{
     probe_wayland_pointer_support,
 };
 use cosmodroid_proto::{
-    AppUpdateInfo, DaemonEvent, DaemonRequest, DaemonResponse, InstanceSummary, OverlaySummary,
-    StoreDetailsInfo, StoreSearchSummary,
+    AppUpdateInfo, DaemonEvent, DaemonRequest, DaemonResponse, InstanceSummary, InstanceTelemetry,
+    OverlaySummary, ResourceBudgetInfo, SnapshotSummary, StoreDetailsInfo, StoreSearchSummary,
+    SyncStatusInfo,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -28,8 +30,8 @@ use uuid::Uuid;
 use crate::display_bridge::TransportMode;
 use crate::state::{
     AppSection, CompatFilter, ContextPage, CreateInstanceDraft, DaemonConnectionState,
-    ImageDownloadProgressUi, InstallProgressUi, KeymapperUiState, PlayAuthUiState,
-    StoreSourceFilter, UiState, ViewportState,
+    ImageDownloadProgressUi, InstallProgressUi, KeymapperUiState, MultiInstanceUiState,
+    PlayAuthUiState, StoreSourceFilter, UiState, ViewportState,
 };
 use crate::views;
 
@@ -40,6 +42,7 @@ const APP_ICON: &[u8] = include_bytes!("../resources/icons/cosmodroid.svg");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     NewInstance,
+    MultiInstanceManager,
     KeymapperEditor,
     RunDoctor,
     About,
@@ -51,6 +54,9 @@ impl menu::action::MenuAction for MenuAction {
     fn message(&self) -> Self::Message {
         match self {
             Self::NewInstance => Message::ToggleContextPage(ContextPage::CreateInstance),
+            Self::MultiInstanceManager => {
+                Message::ToggleContextPage(ContextPage::MultiInstanceManager)
+            }
             Self::KeymapperEditor => Message::ToggleContextPage(ContextPage::KeymapperEditor),
             Self::RunDoctor => Message::RunDoctor,
             Self::About => Message::ToggleContextPage(ContextPage::About),
@@ -148,6 +154,30 @@ pub enum Message {
     SaveKeymapProfile,
     DeleteKeymapProfile(String),
     KeymapSaved(Result<String, String>),
+    RefreshTelemetry,
+    TelemetryLoaded(Result<(Vec<InstanceTelemetry>, ResourceBudgetInfo), String>),
+    SwitchInstanceHypervisor(Uuid, HypervisorKind),
+    AdjustInstanceResources(Uuid, u32, u32, Option<u32>),
+    ToggleInstanceEcoMode(Uuid, bool, EcoModePolicy),
+    SetAllInstancesEcoMode(bool),
+    AssignInstanceGroup(Uuid, Option<String>),
+    ToggleSyncFollower(Uuid),
+    SetSyncJitter(u32),
+    StartMultiSync,
+    StopMultiSync,
+    SyncStatusLoaded(Result<SyncStatusInfo, String>),
+    SnapshotNameChanged(String),
+    CreateInstanceSnapshot,
+    RefreshSnapshots,
+    RestoreInstanceSnapshot(String),
+    DeleteInstanceSnapshot(String),
+    SnapshotsLoaded(Result<Vec<SnapshotSummary>, String>),
+    ApplyGpsPreset(&'static str),
+    SetSimulatedBattery(u8, bool),
+    ToggleAirplaneMode,
+    SingleAppPkgChanged(String),
+    LaunchSingleAppWindow,
+    PreviewLayoutPreset(&'static str),
     AndroidNavBack,
     AndroidNavHome,
     DismissToast,
@@ -288,6 +318,7 @@ impl cosmic::Application for CosmoDroidApp {
             overlay_kind_index: 0,
             offline_bundle_path_draft: String::new(),
             keymapper,
+            multi: MultiInstanceUiState::default(),
             last_toast: None,
         };
 
@@ -313,6 +344,11 @@ impl cosmic::Application for CosmoDroidApp {
                 &self.key_binds,
                 vec![
                     menu::Item::Button("Yeni Örnek Oluştur", None, MenuAction::NewInstance),
+                    menu::Item::Button(
+                        "Çoklu Örnek, Eco & Sync",
+                        None,
+                        MenuAction::MultiInstanceManager,
+                    ),
                     menu::Item::Button("Keymapper Editörü", None, MenuAction::KeymapperEditor),
                     menu::Item::Button("Sistemi Tara (Doctor)", None, MenuAction::RunDoctor),
                     menu::Item::Divider,
@@ -332,6 +368,11 @@ impl cosmic::Application for CosmoDroidApp {
         vec![
             widget::button::standard(daemon_badge)
                 .on_press(Message::RefreshDaemon)
+                .into(),
+            widget::button::standard("Çoklu Örnek")
+                .on_press(Message::ToggleContextPage(
+                    ContextPage::MultiInstanceManager,
+                ))
                 .into(),
             widget::button::standard("Keymapper")
                 .on_press(Message::ToggleContextPage(ContextPage::KeymapperEditor))
@@ -377,6 +418,11 @@ impl cosmic::Application for CosmoDroidApp {
                 Message::ToggleContextPage(ContextPage::KeymapperEditor),
             )
             .title("COSMIC Keymapper & Gamepad"),
+            ContextPage::MultiInstanceManager => widget::context_drawer(
+                views::multi_instance::drawer_view(&self.state),
+                Message::ToggleContextPage(ContextPage::MultiInstanceManager),
+            )
+            .title("Çoklu Örnek, Eco-Mode & Sync"),
         }
     }
 
@@ -509,15 +555,44 @@ impl cosmic::Application for CosmoDroidApp {
                 }
                 self.spawn_daemon_poll()
             }
+            other => self.handle_secondary_message(other),
+        }
+    }
+}
+
+impl CosmoDroidApp {
+    fn handle_secondary_message(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
+        match message {
+            msg @ (Message::RefreshTelemetry
+            | Message::TelemetryLoaded(_)
+            | Message::SwitchInstanceHypervisor(_, _)
+            | Message::AdjustInstanceResources(_, _, _, _)
+            | Message::ToggleInstanceEcoMode(_, _, _)
+            | Message::SetAllInstancesEcoMode(_)
+            | Message::AssignInstanceGroup(_, _)
+            | Message::ToggleSyncFollower(_)
+            | Message::SetSyncJitter(_)
+            | Message::StartMultiSync
+            | Message::StopMultiSync
+            | Message::SyncStatusLoaded(_)
+            | Message::SnapshotNameChanged(_)
+            | Message::CreateInstanceSnapshot
+            | Message::RefreshSnapshots
+            | Message::RestoreInstanceSnapshot(_)
+            | Message::DeleteInstanceSnapshot(_)
+            | Message::SnapshotsLoaded(_)
+            | Message::ApplyGpsPreset(_)
+            | Message::SetSimulatedBattery(_, _)
+            | Message::ToggleAirplaneMode
+            | Message::SingleAppPkgChanged(_)
+            | Message::LaunchSingleAppWindow
+            | Message::PreviewLayoutPreset(_)) => self.handle_multi_instance_message(msg),
             other => {
                 self.handle_sync_message(other);
                 Task::none()
             }
         }
     }
-}
-
-impl CosmoDroidApp {
     fn handle_sync_message(&mut self, message: Message) {
         match message {
             Message::ToggleContextPage(page) => self.on_toggle_context_page(page),
@@ -723,6 +798,26 @@ impl CosmoDroidApp {
                     self.state.viewport.status_banner =
                         format!("Ön plan uygulaması: {package_name}");
                 }
+            }
+            DaemonEvent::EcoModeChanged {
+                enabled,
+                target_fps,
+                ..
+            } => {
+                self.state.last_toast = Some(if enabled {
+                    format!("Eco-Mode etkinleştirildi ({target_fps} FPS).")
+                } else {
+                    format!("Eco-Mode kapatıldı ({target_fps} FPS).")
+                });
+            }
+            DaemonEvent::ResourceBudgetWarning {
+                utilization_percent,
+                allocated_ram_mib,
+                host_total_ram_mib,
+            } => {
+                self.state.last_toast = Some(format!(
+                    "RAM Bütçesi Uyarısı (%{utilization_percent}): {allocated_ram_mib} / {host_total_ram_mib} MiB — Eco-Mode önerilir."
+                ));
             }
             DaemonEvent::InstanceStateChanged { .. } | DaemonEvent::AndroidNotification { .. } => {}
         }

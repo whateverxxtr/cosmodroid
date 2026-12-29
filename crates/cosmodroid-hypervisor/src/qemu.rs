@@ -239,9 +239,14 @@ impl HypervisorBackend for QemuBackend {
             Err(_) => Ok(InstanceState::Starting),
         }
     }
+
+    async fn pid(&self, instance_id: Uuid) -> Option<u32> {
+        let map = self.running.lock().await;
+        map.get(&instance_id).and_then(|vm| vm.child.id())
+    }
 }
 
-fn verify_launch_files(artifacts: &LaunchArtifacts) -> Result<(), HypervisorError> {
+pub(crate) fn verify_launch_files(artifacts: &LaunchArtifacts) -> Result<(), HypervisorError> {
     for (label, path) in [
         ("kernel", &artifacts.kernel_path),
         ("initrd", &artifacts.initrd_path),
@@ -267,22 +272,19 @@ fn verify_launch_files(artifacts: &LaunchArtifacts) -> Result<(), HypervisorErro
     Ok(())
 }
 
-/// Constructs a hardened, GPU-accelerated `qemu-system-x86_64` command-line argument list
-/// for a read-only `EROFS` + `CoW` `userdata` Android guest.
-pub fn build_qemu_args(
+/// Builds the shared Android guest kernel command line including display mode, Eco/FPS cap,
+/// device spoofing identity, and active read-only `EROFS` overlay list.
+pub(crate) fn build_android_kernel_cmdline(
     config: &InstanceConfig,
     artifacts: &LaunchArtifacts,
-) -> Result<Vec<String>, HypervisorError> {
-    config
-        .validate()
-        .map_err(|e| HypervisorError::InvalidConfig(e.to_string()))?;
-
+) -> String {
     let mut cmdline = format!(
-        "console=ttyS0 androidboot.hardware=cosmodroid androidboot.selinux=permissive cosmodroid.dpi={} cosmodroid.width={} cosmodroid.height={} cosmodroid.refresh_hz={} cosmodroid.brand={} cosmodroid.model={} cosmodroid.manufacturer={} cosmodroid.device={}",
+        "console=ttyS0 androidboot.hardware=cosmodroid androidboot.selinux=permissive cosmodroid.dpi={} cosmodroid.width={} cosmodroid.height={} cosmodroid.refresh_hz={} cosmodroid.fps_limit={} cosmodroid.brand={} cosmodroid.model={} cosmodroid.manufacturer={} cosmodroid.device={}",
         config.display.dpi,
         config.display.width,
         config.display.height,
         config.display.refresh_rate_hz,
+        config.effective_fps_cap(),
         sanitize_cmdline_token(&config.device_profile.brand),
         sanitize_cmdline_token(&config.device_profile.model),
         sanitize_cmdline_token(&config.device_profile.manufacturer),
@@ -297,6 +299,20 @@ pub fn build_qemu_args(
         cmdline.push_str(" androidboot.cosmodroid.overlays=");
         cmdline.push_str(&ids.join(","));
     }
+    cmdline
+}
+
+/// Constructs a hardened, GPU-accelerated `qemu-system-x86_64` command-line argument list
+/// for a read-only `EROFS` + `CoW` `userdata` Android guest.
+pub fn build_qemu_args(
+    config: &InstanceConfig,
+    artifacts: &LaunchArtifacts,
+) -> Result<Vec<String>, HypervisorError> {
+    config
+        .validate()
+        .map_err(|e| HypervisorError::InvalidConfig(e.to_string()))?;
+
+    let cmdline = build_android_kernel_cmdline(config, artifacts);
 
     let mut args = vec![
         "-name".into(),

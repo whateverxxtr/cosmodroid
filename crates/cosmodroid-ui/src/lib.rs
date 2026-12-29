@@ -4,6 +4,7 @@
 pub mod app;
 pub mod display_bridge;
 mod keymapper_tasks;
+mod multi_instance_tasks;
 pub mod state;
 mod store_tasks;
 pub mod views;

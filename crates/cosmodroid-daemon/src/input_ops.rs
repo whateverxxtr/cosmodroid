@@ -103,8 +103,20 @@ impl Orchestrator {
         instance_id: &str,
         events: Vec<GuestTouchPoint>,
     ) -> DaemonResponse {
-        self.handle_simple_guest_rpc(instance_id, GuestRequest::InjectTouchEvents { events })
-            .await
+        let resp = self
+            .handle_simple_guest_rpc(
+                instance_id,
+                GuestRequest::InjectTouchEvents {
+                    events: events.clone(),
+                },
+            )
+            .await;
+        if resp == DaemonResponse::Ok
+            && let Ok(uuid) = Uuid::parse_str(instance_id)
+        {
+            self.mirror_touch_to_followers(uuid, &events).await;
+        }
+        resp
     }
 
     pub(crate) async fn handle_notify_foreground_package(
@@ -115,6 +127,10 @@ impl Orchestrator {
         let Ok(uuid) = Uuid::parse_str(instance_id) else {
             return invalid_uuid(instance_id);
         };
+        self.foreground_packages
+            .lock()
+            .await
+            .insert(uuid, package_name.clone());
         let (width, height) = self
             .repo
             .get_instance(uuid)

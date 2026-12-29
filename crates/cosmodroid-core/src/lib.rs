@@ -4,6 +4,7 @@
 pub mod error;
 pub mod image;
 pub mod instance;
+pub mod multi_instance;
 pub mod paths;
 pub mod shortcuts;
 pub mod storage;
@@ -15,6 +16,11 @@ pub use image::{
 pub use instance::{
     DeviceProfile, DisplayConfig, GpuBackend, HypervisorKind, InstanceConfig, InstanceState,
     Orientation, ResourceConfig,
+};
+pub use multi_instance::{
+    EcoModeConfig, EcoModePolicy, GeoLocation, InstanceLayoutPreset, InstanceSnapshotInfo,
+    ResourceBudgetReport, SensorSimulationConfig, SyncSessionConfig, evaluate_resource_budget,
+    scale_touch_coordinate,
 };
 pub use paths::CosmoDroidPaths;
 pub use shortcuts::{

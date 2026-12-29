@@ -6,25 +6,22 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use cosmodroid_core::{
-    AndroidAbi, ConfigRepository, CosmoDroidPaths, DeviceProfile, GpuBackend, ImageChannel,
+    AndroidAbi, ConfigRepository, CosmoDroidPaths, DeviceProfile, HypervisorKind, ImageChannel,
     ImageManifest, InstanceConfig,
 };
 use cosmodroid_daemon::DaemonClient;
-use cosmodroid_doctor::run_diagnostics;
-use cosmodroid_hypervisor::{
-    LaunchArtifacts, OverlayMount, build_qemu_args, clone_userdata_cow, resolve_gpu_backend,
-};
+use cosmodroid_hypervisor::clone_userdata_cow;
 use cosmodroid_image::{
-    DownloadProgress, ErofsReleaseInput, HttpImageManager, ImageManager, OverlayManager,
-    build_release_bundle, export_offline_bundle, generate_signing_keypair,
-    import_offline_bundle_verified, sign_manifest_file, verify_installed_image,
-    verify_manifest_file, write_keypair_files,
+    DownloadProgress, ErofsReleaseInput, HttpImageManager, ImageManager, build_release_bundle,
+    export_offline_bundle, generate_signing_keypair, import_offline_bundle_verified,
+    sign_manifest_file, verify_installed_image, verify_manifest_file, write_keypair_files,
 };
 use cosmodroid_proto::{DaemonRequest, DaemonResponse};
 use semver::Version;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::multi_instance_commands;
 use crate::{ConfigAction, DaemonAction, ImageAction, InstanceAction};
 
 pub fn handle_config(action: ConfigAction) -> Result<()> {
@@ -415,7 +412,18 @@ pub async fn handle_instance(action: InstanceAction) -> Result<()> {
             profile,
             vcpus,
             ram_mib,
-        } => create_instance(&repo, name, image, &profile, vcpus, ram_mib)?,
+            hypervisor,
+            group,
+        } => create_instance(
+            &repo,
+            name,
+            image,
+            &profile,
+            vcpus,
+            ram_mib,
+            hypervisor.as_deref(),
+            group,
+        )?,
         InstanceAction::Show { target } => {
             let instance = resolve_instance(&repo, &target)?;
             let pretty = ron::ser::PrettyConfig::new().struct_names(true);
@@ -440,10 +448,6 @@ pub async fn handle_instance(action: InstanceAction) -> Result<()> {
             repo.delete_instance(instance.id)?;
             println!("Deleted instance '{}' ({})", instance.name, instance.id);
         }
-        InstanceAction::DryRun { target, gpu } => {
-            let instance = resolve_instance(&repo, &target)?;
-            print_dry_run(&paths, &instance, gpu.as_deref())?;
-        }
         InstanceAction::Start { target } => start_instance(&paths, &repo, &target).await?,
         InstanceAction::Stop { target } => {
             send_simple_instance_rpc(&paths, &repo, &target, "stop", |id| {
@@ -463,6 +467,7 @@ pub async fn handle_instance(action: InstanceAction) -> Result<()> {
             })
             .await?;
         }
+        other => multi_instance_commands::handle_instance_advanced(&paths, &repo, other).await?,
     }
     Ok(())
 }
@@ -555,20 +560,25 @@ fn list_instances(repo: &ConfigRepository) -> Result<()> {
     }
     for inst in instances {
         println!(
-            "{} | {:<20} | {} | {}x{} | {} vCPU / {} MiB | cid={}",
+            "{} | {:<18} | {:<6} | {} | {}x{} | {} vCPU / {} MiB | {} FPS | grp={} | eco={} | cid={}",
             inst.id,
             inst.name,
+            inst.hypervisor.as_str(),
             inst.image_id,
             inst.display.width,
             inst.display.height,
             inst.resources.vcpus,
             inst.resources.memory_mib,
+            inst.effective_fps_cap(),
+            inst.group.as_deref().unwrap_or("-"),
+            if inst.eco_mode.enabled { "on" } else { "off" },
             inst.vsock_cid
         );
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_instance(
     repo: &ConfigRepository,
     name: String,
@@ -576,6 +586,8 @@ fn create_instance(
     profile: &str,
     vcpus: Option<u32>,
     ram_mib: Option<u32>,
+    hypervisor: Option<&str>,
+    group: Option<String>,
 ) -> Result<()> {
     let chosen_profile = DeviceProfile::built_in_presets()
         .into_iter()
@@ -594,11 +606,26 @@ fn create_instance(
     if let Some(mem) = ram_mib {
         instance.resources.memory_mib = mem;
     }
+    if let Some(raw_hv) = hypervisor {
+        instance.hypervisor = HypervisorKind::parse(raw_hv)
+            .with_context(|| format!("unknown hypervisor '{raw_hv}' (expected qemu or crosvm)"))?;
+    }
+    if let Some(g) = group {
+        let trimmed = g.trim();
+        if !trimmed.is_empty() {
+            instance.group = Some(trimmed.to_string());
+        }
+    }
 
     repo.save_instance(&instance)?;
     println!(
-        "Created instance '{}' (id: {}, vsock_cid: {}, profile: {})",
-        instance.name, instance.id, instance.vsock_cid, instance.device_profile.id
+        "Created instance '{}' (id: {}, engine: {}, vsock_cid: {}, profile: {}, group: {})",
+        instance.name,
+        instance.id,
+        instance.hypervisor.as_str(),
+        instance.vsock_cid,
+        instance.device_profile.id,
+        instance.group.as_deref().unwrap_or("-")
     );
     Ok(())
 }
@@ -653,70 +680,6 @@ async fn send_simple_instance_rpc(
         DaemonResponse::Error { code, message } => bail!("{verb} failed ({code}): {message}"),
         other => bail!("unexpected daemon reply: {other:?}"),
     }
-}
-
-fn print_dry_run(
-    paths: &CosmoDroidPaths,
-    instance: &InstanceConfig,
-    gpu_override: Option<&str>,
-) -> Result<()> {
-    let report = run_diagnostics();
-    let requested_gpu = match gpu_override {
-        Some("venus") => GpuBackend::Venus,
-        Some("gfxstream") => GpuBackend::Gfxstream,
-        Some("virgl") => GpuBackend::Virgl,
-        Some("swiftshader") => GpuBackend::SwiftShader,
-        Some("auto") | None => instance.gpu_backend,
-        Some(other) => {
-            bail!(
-                "unknown GPU backend '{other}' (expected: auto, venus, gfxstream, virgl, swiftshader)"
-            )
-        }
-    };
-    let resolved_gpu = resolve_gpu_backend(requested_gpu, &report);
-
-    let img_dir = paths.image_dir(&instance.image_id);
-    let inst_dir = paths.instance_dir(instance.id);
-    let api_level = HttpImageManager::new(paths.clone())
-        .and_then(|mgr| mgr.load_installed_manifest(&instance.image_id))
-        .map_or(instance.device_profile.sdk_version, |m| m.android_api_level);
-    let overlay_erofs_mounts = OverlayManager::new(paths.clone())
-        .and_then(|mgr| mgr.compatible_overlays_for(api_level, &instance.disabled_overlays))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(rec, path)| OverlayMount { id: rec.id, path })
-        .collect();
-    let artifacts = LaunchArtifacts {
-        kernel_path: img_dir.join("vmlinuz"),
-        initrd_path: img_dir.join("initrd.img"),
-        system_erofs_path: img_dir.join("system.erofs"),
-        vendor_erofs_path: img_dir.join("vendor.erofs"),
-        userdata_disk_path: inst_dir.join("userdata.qcow2"),
-        overlay_erofs_mounts,
-        qmp_socket_path: paths.runtime_dir.join(format!("qmp-{}.sock", instance.id)),
-        display_dbus_addr: Some(format!(
-            "unix:path={}",
-            paths
-                .runtime_dir
-                .join(format!("display-{}.sock", instance.id))
-                .display()
-        )),
-        virtiofs_socket_path: None,
-        passt_socket_path: None,
-        resolved_gpu,
-    };
-
-    let args = build_qemu_args(instance, &artifacts)?;
-    println!(
-        "Dry-run QEMU command for '{}' ({}):",
-        instance.name, instance.id
-    );
-    println!("  resolved GPU : {}", resolved_gpu.label());
-    println!("qemu-system-x86_64 \\");
-    for arg in args {
-        println!("  {arg} \\");
-    }
-    Ok(())
 }
 
 fn make_image_manager(

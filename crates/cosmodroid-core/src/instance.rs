@@ -6,6 +6,11 @@ use uuid::Uuid;
 
 use crate::error::{CoreError, Result};
 use crate::image::AndroidAbi;
+use crate::multi_instance::{EcoModeConfig, SensorSimulationConfig};
+
+const fn default_fps_limit() -> u32 {
+    60
+}
 
 /// Hypervisor backend used to execute Android virtual machines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +20,25 @@ pub enum HypervisorKind {
     Qemu,
     /// Google's Rust-based `crosvm` with KVM and `gfxstream` / Venus.
     Crosvm,
+}
+
+impl HypervisorKind {
+    /// Canonical lowercase identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Qemu => "qemu",
+            Self::Crosvm => "crosvm",
+        }
+    }
+
+    /// Parses a hypervisor backend string (`"qemu"` or `"crosvm"`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "qemu" => Some(Self::Qemu),
+            "crosvm" => Some(Self::Crosvm),
+            _ => None,
+        }
+    }
 }
 
 /// Host 3D graphics acceleration backend exposed to the Android guest.
@@ -42,6 +66,29 @@ impl GpuBackend {
             Self::Gfxstream => "gfxstream (Vulkan + GLES)",
             Self::Virgl => "VirtIO-GPU VirGL (OpenGL ES)",
             Self::SwiftShader => "Software Fallback (SwiftShader/Lavapipe)",
+        }
+    }
+
+    /// Canonical `snake_case` identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Venus => "venus",
+            Self::Gfxstream => "gfxstream",
+            Self::Virgl => "virgl",
+            Self::SwiftShader => "swiftshader",
+        }
+    }
+
+    /// Parses a GPU backend identifier.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "venus" => Some(Self::Venus),
+            "gfxstream" => Some(Self::Gfxstream),
+            "virgl" => Some(Self::Virgl),
+            "swiftshader" | "software" | "llvmpipe" => Some(Self::SwiftShader),
+            _ => None,
         }
     }
 }
@@ -215,6 +262,18 @@ pub struct InstanceConfig {
     /// Overlay IDs explicitly disabled for this VM instance even when globally enabled.
     #[serde(default)]
     pub disabled_overlays: Vec<String>,
+    /// Optional user-defined group/tag for batch multi-instance operations (e.g. `"Main"`, `"Farm"`).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Maximum target framerate (`5..=240`) applied when foregrounded.
+    #[serde(default = "default_fps_limit")]
+    pub fps_limit: u32,
+    /// Eco-Mode throttling/pause policy for background resource savings.
+    #[serde(default)]
+    pub eco_mode: EcoModeConfig,
+    /// Virtual GPS, battery, and airplane-mode simulation state.
+    #[serde(default)]
+    pub sensors: SensorSimulationConfig,
     pub created_at: DateTime<Utc>,
 }
 
@@ -239,7 +298,20 @@ impl InstanceConfig {
             enable_audio: true,
             enable_shared_folder: true,
             disabled_overlays: Vec::new(),
+            group: None,
+            fps_limit: default_fps_limit(),
+            eco_mode: EcoModeConfig::default(),
+            sensors: SensorSimulationConfig::default(),
             created_at: Utc::now(),
+        }
+    }
+
+    /// Returns the effective target FPS taking active Eco-Mode throttling into account.
+    pub const fn effective_fps_cap(&self) -> u32 {
+        if self.eco_mode.enabled {
+            self.eco_mode.normalized().target_fps
+        } else {
+            self.fps_limit
         }
     }
 
@@ -266,6 +338,16 @@ impl InstanceConfig {
         if self.display.width < 320 || self.display.height < 320 {
             return Err(CoreError::InvalidConfig(
                 "display dimensions must be at least 320x320".into(),
+            ));
+        }
+        if !(5..=240).contains(&self.fps_limit) {
+            return Err(CoreError::InvalidConfig(
+                "fps_limit must be between 5 and 240".into(),
+            ));
+        }
+        if self.sensors.battery_percent > 100 {
+            return Err(CoreError::InvalidConfig(
+                "battery_percent must be between 0 and 100".into(),
             ));
         }
         Ok(())

@@ -109,6 +109,12 @@ pub struct HostReport {
     pub recommended_vcpus: u32,
     pub recommended_memory_mib: u32,
     pub cosmic_detected: bool,
+    #[serde(default)]
+    pub crosvm_available: bool,
+    #[serde(default)]
+    pub crosvm_supports_gfxstream: bool,
+    #[serde(default)]
+    pub total_host_ram_mib: u64,
     pub gpus: Vec<DetectedGpu>,
     pub checks: Vec<DiagnosticCheck>,
 }
@@ -142,6 +148,23 @@ pub fn recommend_gpu_backend(
         GpuBackend::Venus
     } else {
         GpuBackend::SwiftShader
+    }
+}
+
+/// Selects the recommended hypervisor engine considering QEMU, `crosvm`, and GPU backend pairing.
+pub fn recommend_hypervisor(
+    qemu_available: bool,
+    crosvm_available: bool,
+    crosvm_supports_gfxstream: bool,
+    recommended_gpu: GpuBackend,
+) -> HypervisorKind {
+    if crosvm_available
+        && (recommended_gpu == GpuBackend::Gfxstream && crosvm_supports_gfxstream
+            || !qemu_available)
+    {
+        HypervisorKind::Crosvm
+    } else {
+        HypervisorKind::Qemu
     }
 }
 
@@ -202,13 +225,12 @@ pub fn run_diagnostics() -> HostReport {
         hypervisor_probe.qemu_supports_venus,
     );
 
-    let recommended_hypervisor = if hypervisor_probe.qemu_available {
-        HypervisorKind::Qemu
-    } else if hypervisor_probe.crosvm_available {
-        HypervisorKind::Crosvm
-    } else {
-        HypervisorKind::Qemu
-    };
+    let recommended_hypervisor = recommend_hypervisor(
+        hypervisor_probe.qemu_available,
+        hypervisor_probe.crosvm_available,
+        hypervisor_probe.crosvm_supports_gfxstream,
+        recommended_gpu_backend,
+    );
 
     let (recommended_vcpus, recommended_memory_mib) =
         recommend_vm_resources(cpu_info.logical_cores, mem_info.total_mib);
@@ -232,6 +254,9 @@ pub fn run_diagnostics() -> HostReport {
         recommended_vcpus,
         recommended_memory_mib,
         cosmic_detected: desktop_probe.cosmic_detected,
+        crosvm_available: hypervisor_probe.crosvm_available,
+        crosvm_supports_gfxstream: hypervisor_probe.crosvm_supports_gfxstream,
+        total_host_ram_mib: mem_info.total_mib,
         gpus: gpu_probe.gpus,
         checks,
     }
@@ -338,5 +363,21 @@ mod tests {
         assert_eq!(recommend_vm_resources(16, 32_768), (8, 8192));
         assert_eq!(recommend_vm_resources(8, 16_384), (4, 6144));
         assert_eq!(recommend_vm_resources(4, 8_192), (2, 4096));
+    }
+
+    #[test]
+    fn recommends_crosvm_for_nvidia_gfxstream_or_missing_qemu() {
+        assert_eq!(
+            recommend_hypervisor(true, true, true, GpuBackend::Gfxstream),
+            HypervisorKind::Crosvm
+        );
+        assert_eq!(
+            recommend_hypervisor(true, true, true, GpuBackend::Venus),
+            HypervisorKind::Qemu
+        );
+        assert_eq!(
+            recommend_hypervisor(false, true, false, GpuBackend::Virgl),
+            HypervisorKind::Crosvm
+        );
     }
 }

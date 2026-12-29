@@ -7,6 +7,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use cosmodroid_proto::{
     GuestTouchAction, GuestTouchPoint, InstalledAppInfo, PackagePart, PackagePartKind,
+    VirtualDisplayInfo,
 };
 use thiserror::Error;
 use tokio::process::Command;
@@ -57,6 +58,16 @@ pub trait AndroidSystem: Send + Sync {
         virtual_display: bool,
     ) -> Result<(), AgentError>;
 
+    async fn open_virtual_display_app(
+        &self,
+        package_name: &str,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    ) -> Result<VirtualDisplayInfo, AgentError>;
+
+    async fn close_virtual_display(&self, display_id: u32) -> Result<(), AgentError>;
+
     async fn stop_app(&self, package_name: &str) -> Result<(), AgentError>;
 
     async fn get_foreground_app(&self) -> Result<Option<String>, AgentError>;
@@ -75,12 +86,18 @@ pub trait AndroidSystem: Send + Sync {
         refresh_rate_hz: u32,
     ) -> Result<(), AgentError>;
 
+    async fn set_fps_limit(&self, fps_limit: u32, mute_audio: bool) -> Result<(), AgentError>;
+
     async fn simulate_location(
         &self,
         latitude: f64,
         longitude: f64,
         altitude_m: f64,
     ) -> Result<(), AgentError>;
+
+    async fn simulate_battery(&self, level_percent: u8, charging: bool) -> Result<(), AgentError>;
+
+    async fn set_airplane_mode(&self, enabled: bool) -> Result<(), AgentError>;
 
     async fn shutdown(&self) -> Result<(), AgentError>;
 }
@@ -218,8 +235,14 @@ impl AndroidSystem for ShellAndroidSystem {
         &self,
         package_name: &str,
         activity: Option<&str>,
-        _virtual_display: bool,
+        virtual_display: bool,
     ) -> Result<(), AgentError> {
+        if virtual_display {
+            let _ = self
+                .open_virtual_display_app(package_name, 1280, 720, 240)
+                .await?;
+            return Ok(());
+        }
         if let Some(act) = activity {
             let component = format!("{package_name}/{act}");
             let _ = Self::run_cmd("am", &["start", "-n", &component]).await?;
@@ -236,6 +259,56 @@ impl AndroidSystem for ShellAndroidSystem {
             )
             .await?;
         }
+        Ok(())
+    }
+
+    async fn open_virtual_display_app(
+        &self,
+        package_name: &str,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    ) -> Result<VirtualDisplayInfo, AgentError> {
+        let mode = format!("{width}x{height}/{dpi}");
+        let _ = Self::run_cmd(
+            "settings",
+            &["put", "global", "overlay_display_devices", &mode],
+        )
+        .await?;
+        let display_dump = Self::run_cmd("dumpsys", &["display"])
+            .await
+            .unwrap_or_default();
+        let display_id = parse_virtual_display_id(&display_dump).unwrap_or(2);
+        let disp_str = display_id.to_string();
+        let _ = Self::run_cmd(
+            "am",
+            &[
+                "start",
+                "--display",
+                &disp_str,
+                "-a",
+                "android.intent.action.MAIN",
+                "-c",
+                "android.intent.category.LAUNCHER",
+                package_name,
+            ],
+        )
+        .await?;
+        Ok(VirtualDisplayInfo {
+            display_id,
+            package_name: package_name.to_string(),
+            width,
+            height,
+            dpi,
+        })
+    }
+
+    async fn close_virtual_display(&self, _display_id: u32) -> Result<(), AgentError> {
+        let _ = Self::run_cmd(
+            "settings",
+            &["put", "global", "overlay_display_devices", "null"],
+        )
+        .await?;
         Ok(())
     }
 
@@ -279,12 +352,24 @@ impl AndroidSystem for ShellAndroidSystem {
         width: u32,
         height: u32,
         dpi: u32,
-        _refresh_rate_hz: u32,
+        refresh_rate_hz: u32,
     ) -> Result<(), AgentError> {
         let size = format!("{width}x{height}");
         let density = dpi.to_string();
+        let hz = refresh_rate_hz.to_string();
         let _ = Self::run_cmd("wm", &["size", &size]).await?;
         let _ = Self::run_cmd("wm", &["density", &density]).await?;
+        let _ = Self::run_cmd("settings", &["put", "system", "peak_refresh_rate", &hz]).await;
+        Ok(())
+    }
+
+    async fn set_fps_limit(&self, fps_limit: u32, mute_audio: bool) -> Result<(), AgentError> {
+        let hz = fps_limit.clamp(5, 240).to_string();
+        let _ = Self::run_cmd("settings", &["put", "system", "peak_refresh_rate", &hz]).await?;
+        let _ = Self::run_cmd("settings", &["put", "system", "min_refresh_rate", &hz]).await;
+        if mute_audio {
+            let _ = Self::run_cmd("cmd", &["media_session", "volume", "--set", "0"]).await;
+        }
         Ok(())
     }
 
@@ -314,10 +399,39 @@ impl AndroidSystem for ShellAndroidSystem {
         Ok(())
     }
 
+    async fn simulate_battery(&self, level_percent: u8, charging: bool) -> Result<(), AgentError> {
+        let level = level_percent.min(100).to_string();
+        let ac = if charging { "1" } else { "0" };
+        let _ = Self::run_cmd("dumpsys", &["battery", "set", "level", &level]).await?;
+        let _ = Self::run_cmd("dumpsys", &["battery", "set", "ac", ac]).await?;
+        Ok(())
+    }
+
+    async fn set_airplane_mode(&self, enabled: bool) -> Result<(), AgentError> {
+        let verb = if enabled { "enable" } else { "disable" };
+        let _ = Self::run_cmd("cmd", &["connectivity", "airplane-mode", verb]).await?;
+        Ok(())
+    }
+
     async fn shutdown(&self) -> Result<(), AgentError> {
         let _ = Self::run_cmd("svc", &["power", "shutdown"]).await?;
         Ok(())
     }
+}
+
+/// Parses the highest secondary `VirtualDisplay` ID (`>= 1`) from `dumpsys display` output.
+pub fn parse_virtual_display_id(dumpsys_output: &str) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    for line in dumpsys_output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Display Id=")
+            && let Ok(id) = rest.trim().parse::<u32>()
+            && id >= 1
+        {
+            best = Some(best.map_or(id, |cur| cur.max(id)));
+        }
+    }
+    best
 }
 
 /// Parses `Success: created install session [42]` returned by `pm install-create`.
@@ -411,6 +525,13 @@ struct MockState {
     key_events: Vec<u32>,
     touch_events: Vec<GuestTouchPoint>,
     display_mode: Option<(u32, u32, u32, u32)>,
+    fps_limit: Option<(u32, bool)>,
+    location: Option<(f64, f64, f64)>,
+    battery_percent: u8,
+    battery_charging: bool,
+    airplane_mode: bool,
+    next_virtual_display_id: u32,
+    virtual_displays: BTreeMap<u32, VirtualDisplayInfo>,
 }
 
 impl MockAndroidSystem {
@@ -443,6 +564,9 @@ impl MockAndroidSystem {
             state: Mutex::new(MockState {
                 apps,
                 foreground: Some("com.android.launcher3".into()),
+                battery_percent: 100,
+                battery_charging: true,
+                next_virtual_display_id: 2,
                 ..MockState::default()
             }),
         }
@@ -458,6 +582,29 @@ impl MockAndroidSystem {
 
     pub async fn recorded_touch_events(&self) -> Vec<GuestTouchPoint> {
         self.state.lock().await.touch_events.clone()
+    }
+
+    pub async fn recorded_fps_limit(&self) -> Option<(u32, bool)> {
+        self.state.lock().await.fps_limit
+    }
+
+    pub async fn recorded_battery(&self) -> (u8, bool) {
+        let st = self.state.lock().await;
+        (st.battery_percent, st.battery_charging)
+    }
+
+    pub async fn recorded_airplane_mode(&self) -> bool {
+        self.state.lock().await.airplane_mode
+    }
+
+    pub async fn open_virtual_displays(&self) -> Vec<VirtualDisplayInfo> {
+        self.state
+            .lock()
+            .await
+            .virtual_displays
+            .values()
+            .cloned()
+            .collect()
     }
 }
 
@@ -521,10 +668,43 @@ impl AndroidSystem for MockAndroidSystem {
         &self,
         package_name: &str,
         _activity: Option<&str>,
-        _virtual_display: bool,
+        virtual_display: bool,
     ) -> Result<(), AgentError> {
+        if virtual_display {
+            let _ = self
+                .open_virtual_display_app(package_name, 1280, 720, 240)
+                .await?;
+            return Ok(());
+        }
         let mut st = self.state.lock().await;
         st.foreground = Some(package_name.to_string());
+        Ok(())
+    }
+
+    async fn open_virtual_display_app(
+        &self,
+        package_name: &str,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    ) -> Result<VirtualDisplayInfo, AgentError> {
+        let mut st = self.state.lock().await;
+        let display_id = st.next_virtual_display_id.max(2);
+        st.next_virtual_display_id = display_id.saturating_add(1);
+        let info = VirtualDisplayInfo {
+            display_id,
+            package_name: package_name.to_string(),
+            width,
+            height,
+            dpi,
+        };
+        st.virtual_displays.insert(display_id, info.clone());
+        st.foreground = Some(package_name.to_string());
+        Ok(info)
+    }
+
+    async fn close_virtual_display(&self, display_id: u32) -> Result<(), AgentError> {
+        self.state.lock().await.virtual_displays.remove(&display_id);
         Ok(())
     }
 
@@ -570,12 +750,30 @@ impl AndroidSystem for MockAndroidSystem {
         Ok(())
     }
 
+    async fn set_fps_limit(&self, fps_limit: u32, mute_audio: bool) -> Result<(), AgentError> {
+        self.state.lock().await.fps_limit = Some((fps_limit, mute_audio));
+        Ok(())
+    }
+
     async fn simulate_location(
         &self,
-        _latitude: f64,
-        _longitude: f64,
-        _altitude_m: f64,
+        latitude: f64,
+        longitude: f64,
+        altitude_m: f64,
     ) -> Result<(), AgentError> {
+        self.state.lock().await.location = Some((latitude, longitude, altitude_m));
+        Ok(())
+    }
+
+    async fn simulate_battery(&self, level_percent: u8, charging: bool) -> Result<(), AgentError> {
+        let mut st = self.state.lock().await;
+        st.battery_percent = level_percent.min(100);
+        st.battery_charging = charging;
+        Ok(())
+    }
+
+    async fn set_airplane_mode(&self, enabled: bool) -> Result<(), AgentError> {
+        self.state.lock().await.airplane_mode = enabled;
         Ok(())
     }
 
@@ -618,5 +816,12 @@ package:/data/app/~~abc/org.fdroid.fdroid-1/base.apk=org.fdroid.fdroid
             parse_foreground_package(sample).as_deref(),
             Some("com.supercell.brawlstars")
         );
+    }
+
+    #[test]
+    fn parses_secondary_virtual_display_id() {
+        let sample = "  Display Id=0\n  Display Id=2\n  Display Id=4\n";
+        assert_eq!(parse_virtual_display_id(sample), Some(4));
+        assert_eq!(parse_virtual_display_id("  Display Id=0\n"), None);
     }
 }

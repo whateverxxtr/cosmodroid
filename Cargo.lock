@@ -1300,8 +1300,10 @@ name = "cosmodroid-hypervisor"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "cosmodroid-core",
  "cosmodroid-doctor",
+ "ron 0.8.1",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

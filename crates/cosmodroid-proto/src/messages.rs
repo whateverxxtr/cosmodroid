@@ -80,6 +80,16 @@ pub struct GuestTouchPoint {
     pub action: GuestTouchAction,
 }
 
+/// Active Android `VirtualDisplay` backing a standalone single-app COSMIC/Wayland window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualDisplayInfo {
+    pub display_id: u32,
+    pub package_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+}
+
 /// Commands sent from the Linux host daemon to `cosmodroid-guest-agent`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -109,6 +119,15 @@ pub enum GuestRequest {
         /// When true, request a dedicated Android `VirtualDisplay` for single-app window mode.
         virtual_display: bool,
     },
+    OpenVirtualDisplayApp {
+        package_name: String,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    },
+    CloseVirtualDisplay {
+        display_id: u32,
+    },
     StopApp {
         package_name: String,
     },
@@ -128,10 +147,21 @@ pub enum GuestRequest {
         dpi: u32,
         refresh_rate_hz: u32,
     },
+    SetFpsLimit {
+        fps_limit: u32,
+        mute_audio: bool,
+    },
     SimulateLocation {
         latitude: f64,
         longitude: f64,
         altitude_m: f64,
+    },
+    SimulateBattery {
+        level_percent: u8,
+        charging: bool,
+    },
+    SetAirplaneMode {
+        enabled: bool,
     },
     Shutdown,
 }
@@ -154,6 +184,9 @@ pub enum GuestResponse {
     },
     ForegroundApp {
         package_name: Option<String>,
+    },
+    VirtualDisplayOpened {
+        info: VirtualDisplayInfo,
     },
     Ok,
     Error {

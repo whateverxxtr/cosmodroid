@@ -57,6 +57,49 @@ pub async fn handle_app(action: AppAction) -> Result<()> {
             )
             .await
         }
+        AppAction::SingleWindow {
+            instance,
+            package_name,
+            width,
+            height,
+            dpi,
+            pin_shortcut,
+        } => {
+            let inst = resolve_instance(&repo, &instance)?;
+            let mut client = DaemonClient::connect(&paths.daemon_socket(), "cosmodroid-cli")
+                .await
+                .context("start `cosmodroid-daemon` first")?;
+            match client
+                .call(DaemonRequest::OpenSingleAppWindow {
+                    instance_id: inst.id.to_string(),
+                    package_name,
+                    width,
+                    height,
+                    dpi,
+                    pin_shortcut,
+                })
+                .await?
+            {
+                DaemonResponse::SingleAppWindow { window } => {
+                    println!(
+                        "Opened Single-App VirtualDisplay #{} for '{}' ({}x{} @ {} DPI)",
+                        window.display_id,
+                        window.package_name,
+                        window.width,
+                        window.height,
+                        window.dpi
+                    );
+                    if let Some(sc) = window.shortcut_path {
+                        println!("  COSMIC Dock shortcut: {sc}");
+                    }
+                    Ok(())
+                }
+                DaemonResponse::Error { code, message } => {
+                    bail!("single-window failed ({code}): {message}")
+                }
+                other => bail!("unexpected daemon reply: {other:?}"),
+            }
+        }
         other => handle_app_control(&paths, &repo, other).await,
     }
 }
@@ -126,7 +169,10 @@ async fn handle_app_control(
             )
             .await
         }
-        AppAction::List { .. } | AppAction::Install { .. } | AppAction::Launch { .. } => {
+        AppAction::List { .. }
+        | AppAction::Install { .. }
+        | AppAction::Launch { .. }
+        | AppAction::SingleWindow { .. } => {
             unreachable!("handled in handle_app")
         }
     }

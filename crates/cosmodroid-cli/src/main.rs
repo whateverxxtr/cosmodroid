@@ -3,6 +3,7 @@
 mod app_commands;
 mod commands;
 mod input_commands;
+mod multi_instance_commands;
 mod overlay_commands;
 mod store_commands;
 
@@ -70,10 +71,20 @@ enum Commands {
         #[command(subcommand)]
         action: OverlayAction,
     },
-    #[command(about = "Create, inspect, and control multi-instance Android VMs")]
+    #[command(about = "Create, configure, snapshot, group, and control multi-instance Android VMs")]
     Instance {
         #[command(subcommand)]
         action: InstanceAction,
+    },
+    #[command(about = "Manage Multi-Instance Sync mirroring keyboard & proportional touch inputs")]
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
+    #[command(about = "Simulate per-instance GPS coordinates, battery level, and airplane mode")]
+    Sensor {
+        #[command(subcommand)]
+        action: SensorAction,
     },
     #[command(about = "Manage and control Android apps inside a running VM via guest-agent")]
     App {
@@ -332,7 +343,16 @@ pub enum InstanceAction {
         vcpus: Option<u32>,
         #[arg(long, help = "Override RAM allocation in MiB")]
         ram_mib: Option<u32>,
+        #[arg(long, help = "Hypervisor backend (qemu or crosvm)")]
+        hypervisor: Option<String>,
+        #[arg(
+            long,
+            help = "Optional group tag for batch operations (e.g. Main, Farm)"
+        )]
+        group: Option<String>,
     },
+    #[command(about = "Edit per-instance CPU, RAM, FPS, resolution, GPU, hypervisor, or group")]
+    Configure(Box<ConfigureInstanceArgs>),
     #[command(about = "Display full RON configuration of an instance by UUID or exact name")]
     Show {
         #[arg(help = "Instance UUID or exact instance name")]
@@ -361,12 +381,63 @@ pub enum InstanceAction {
         #[arg(long, help = "Exclude this overlay from mounting for this instance")]
         disable: bool,
     },
+    #[command(about = "Configure or toggle Eco-Mode (FPS cap / audio mute / pause policy)")]
+    Eco {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+        #[arg(long, help = "Enable Eco-Mode")]
+        on: bool,
+        #[arg(long, help = "Disable Eco-Mode")]
+        off: bool,
+        #[arg(long, help = "Target Eco-Mode FPS cap (5..=30)")]
+        fps: Option<u32>,
+        #[arg(long, help = "Eco-Mode policy (throttle or pause)")]
+        policy: Option<String>,
+        #[arg(long, help = "Mute audio while Eco-Mode is active")]
+        mute: bool,
+        #[arg(long, help = "Keep audio enabled while Eco-Mode is active")]
+        no_mute: bool,
+    },
+    #[command(about = "Run a batch action across all instances in a group (with staggered boot)")]
+    Group {
+        #[arg(help = "Group tag name (or `all` for every instance)")]
+        group: String,
+        #[arg(help = "Batch action: start, stop, pause, resume, eco_on, eco_off")]
+        action: String,
+        #[arg(
+            long,
+            help = "Delay in seconds between consecutive starts (default: config)"
+        )]
+        stagger_secs: Option<u64>,
+    },
+    #[command(about = "Create, list, restore, or delete named userdata snapshots")]
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotAction,
+    },
+    #[command(about = "Show live per-instance CPU, RAM (RSS), FPS, Eco-Mode & OOM budget guard")]
+    Telemetry,
+    #[command(about = "Compute COSMIC auto-arrange tiling rectangles for multi-instance windows")]
+    Layout {
+        #[arg(
+            long,
+            default_value = "2x2",
+            help = "Layout preset (2x2, 3x2, main_and_side, cascade)"
+        )]
+        preset: String,
+        #[arg(long, default_value_t = 1920, help = "Host monitor width in pixels")]
+        width: u32,
+        #[arg(long, default_value_t = 1080, help = "Host monitor height in pixels")]
+        height: u32,
+        #[arg(long, help = "Optional group filter")]
+        group: Option<String>,
+    },
     #[command(about = "Delete a saved instance configuration and its local directory")]
     Delete {
         #[arg(help = "Instance UUID or exact instance name")]
         target: String,
     },
-    #[command(about = "Print the exact QEMU/KVM command line resolved for an instance")]
+    #[command(about = "Print the exact QEMU or crosvm command line resolved for an instance")]
     DryRun {
         #[arg(help = "Instance UUID or exact instance name")]
         target: String,
@@ -375,26 +446,176 @@ pub enum InstanceAction {
             help = "Override GPU backend (auto, venus, gfxstream, virgl, swiftshader)"
         )]
         gpu: Option<String>,
+        #[arg(long, help = "Override hypervisor backend (qemu or crosvm)")]
+        hypervisor: Option<String>,
     },
     #[command(about = "Start an Android VM instance via cosmodroid-daemon")]
     Start {
         #[arg(help = "Instance UUID or exact instance name")]
         target: String,
     },
-    #[command(about = "Gracefully stop a running VM instance via QMP")]
+    #[command(about = "Gracefully stop a running VM instance")]
     Stop {
         #[arg(help = "Instance UUID or exact instance name")]
         target: String,
     },
-    #[command(about = "Pause a running VM instance (Eco-Mode) via QMP")]
+    #[command(about = "Pause a running VM instance (Eco-Mode)")]
     Pause {
         #[arg(help = "Instance UUID or exact instance name")]
         target: String,
     },
-    #[command(about = "Resume a paused VM instance via QMP")]
+    #[command(about = "Resume a paused VM instance")]
     Resume {
         #[arg(help = "Instance UUID or exact instance name")]
         target: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigureInstanceArgs {
+    #[arg(help = "Instance UUID or exact instance name")]
+    pub target: String,
+    #[arg(long, help = "Virtual CPU core count")]
+    pub vcpus: Option<u32>,
+    #[arg(long, help = "RAM allocation in MiB")]
+    pub ram_mib: Option<u32>,
+    #[arg(long, help = "Foreground FPS limit (5..=240)")]
+    pub fps_limit: Option<u32>,
+    #[arg(long, help = "Display width in pixels")]
+    pub width: Option<u32>,
+    #[arg(long, help = "Display height in pixels")]
+    pub height: Option<u32>,
+    #[arg(long, help = "Display density (DPI)")]
+    pub dpi: Option<u32>,
+    #[arg(long, help = "Device profile ID (see `cosmodroid profiles`)")]
+    pub profile: Option<String>,
+    #[arg(
+        long,
+        help = "GPU backend (auto, venus, gfxstream, virgl, swiftshader)"
+    )]
+    pub gpu: Option<String>,
+    #[arg(long, help = "Hypervisor backend (qemu or crosvm)")]
+    pub hypervisor: Option<String>,
+    #[arg(long, help = "Group tag (pass `none` to clear)")]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SnapshotAction {
+    #[command(about = "Capture a named userdata snapshot (instance must be stopped)")]
+    Create {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+        #[arg(help = "Snapshot name (e.g. before-patch)")]
+        name: String,
+        #[arg(
+            long,
+            default_value = "",
+            help = "Optional note describing the snapshot"
+        )]
+        description: String,
+    },
+    #[command(about = "List all saved snapshots for an instance")]
+    List {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+    },
+    #[command(about = "Restore a saved snapshot back onto the instance's userdata disk")]
+    Restore {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+        #[arg(help = "Snapshot name to restore")]
+        name: String,
+    },
+    #[command(about = "Permanently delete a saved snapshot")]
+    Delete {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+        #[arg(help = "Snapshot name to delete")]
+        name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SyncAction {
+    #[command(about = "Show active Multi-Instance Sync leader, followers, and jitter status")]
+    Status,
+    #[command(
+        about = "Start mirroring keyboard & proportionally scaled touch input from leader to followers"
+    )]
+    Start {
+        #[arg(help = "Leader instance UUID or exact name")]
+        leader: String,
+        #[arg(required = true, help = "One or more follower instance UUIDs or names")]
+        followers: Vec<String>,
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Max randomized human-like jitter delay in ms (0..=250)"
+        )]
+        jitter_ms: u32,
+        #[arg(long, help = "Disable keyboard mirroring")]
+        no_keyboard: bool,
+        #[arg(long, help = "Disable touch mirroring")]
+        no_touch: bool,
+        #[arg(
+            long,
+            help = "Android package IDs excluded from mirroring (repeatable)"
+        )]
+        exclude_pkg: Vec<String>,
+    },
+    #[command(about = "Stop the active Multi-Instance Sync session")]
+    Stop,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SensorAction {
+    #[command(about = "List built-in city GPS presets")]
+    Presets,
+    #[command(about = "Spoof per-instance GPS coordinates via city preset or explicit lat/lon")]
+    Gps {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+        #[arg(
+            long,
+            help = "City preset slug (istanbul, tokyo, new_york, london, san_francisco)"
+        )]
+        preset: Option<String>,
+        #[arg(long, allow_hyphen_values = true, help = "WGS-84 latitude (-90..=90)")]
+        lat: Option<f64>,
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            help = "WGS-84 longitude (-180..=180)"
+        )]
+        lon: Option<f64>,
+        #[arg(
+            long,
+            default_value_t = 20.0,
+            allow_hyphen_values = true,
+            help = "Altitude in meters"
+        )]
+        alt: f64,
+    },
+    #[command(about = "Simulate Android battery percentage and charger state")]
+    Battery {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+        #[arg(long, help = "Battery percentage (0..=100)")]
+        level: u8,
+        #[arg(long, help = "Simulate plugged-in AC charger")]
+        charging: bool,
+        #[arg(long, help = "Simulate discharging battery")]
+        discharging: bool,
+    },
+    #[command(about = "Toggle Android airplane / offline network mode")]
+    Airplane {
+        #[arg(help = "Instance UUID or exact instance name")]
+        target: String,
+        #[arg(long, help = "Enable airplane mode")]
+        on: bool,
+        #[arg(long, help = "Disable airplane mode")]
+        off: bool,
     },
 }
 
@@ -432,6 +653,26 @@ pub enum AppAction {
             help = "Request a dedicated VirtualDisplay for single-app window mode"
         )]
         single_window: bool,
+    },
+    #[command(
+        about = "Open an Android app in its own dedicated VirtualDisplay window & optional COSMIC Dock launcher"
+    )]
+    SingleWindow {
+        #[arg(help = "Instance UUID or exact instance name")]
+        instance: String,
+        #[arg(help = "Android package ID")]
+        package_name: String,
+        #[arg(long, help = "VirtualDisplay width in pixels")]
+        width: Option<u32>,
+        #[arg(long, help = "VirtualDisplay height in pixels")]
+        height: Option<u32>,
+        #[arg(long, help = "VirtualDisplay density (DPI)")]
+        dpi: Option<u32>,
+        #[arg(
+            long,
+            help = "Generate a pinnable COSMIC .desktop single-window launcher"
+        )]
+        pin_shortcut: bool,
     },
     #[command(about = "Force-stop a running Android app inside an instance")]
     Stop {
@@ -654,6 +895,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Image { action } => commands::handle_image(action).await?,
         Commands::Overlay { action } => overlay_commands::handle_overlay(action).await?,
         Commands::Instance { action } => commands::handle_instance(action).await?,
+        Commands::Sync { action } => multi_instance_commands::handle_sync(action).await?,
+        Commands::Sensor { action } => multi_instance_commands::handle_sensor(action).await?,
         Commands::App { action } => app_commands::handle_app(action).await?,
         Commands::Store { action } => store_commands::handle_store(action).await?,
         Commands::Keymap { action } => input_commands::handle_keymap(action)?,

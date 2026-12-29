@@ -26,10 +26,12 @@ pub struct GpuProbeResult {
     pub vulkan_check: DiagnosticCheck,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct HypervisorProbeResult {
     pub qemu_available: bool,
     pub qemu_supports_venus: bool,
     pub crosvm_available: bool,
+    pub crosvm_supports_gfxstream: bool,
     pub qemu_check: DiagnosticCheck,
     pub qemu_img_check: DiagnosticCheck,
     pub crosvm_check: DiagnosticCheck,
@@ -251,16 +253,17 @@ pub fn probe_gpus_and_vulkan() -> GpuProbeResult {
     }
 }
 
-/// Locates QEMU, `qemu-img`, and `crosvm` binaries on `PATH` and checks QEMU version >= 9.2.
+/// Locates QEMU, `qemu-img`, and `crosvm` binaries on `PATH` and checks QEMU/crosvm GPU features.
 pub fn probe_hypervisors() -> HypervisorProbeResult {
     let (qemu_available, qemu_supports_venus, qemu_check) = probe_qemu_binary();
     let qemu_img_check = probe_qemu_img();
-    let (crosvm_available, crosvm_check) = probe_crosvm_binary();
+    let (crosvm_available, crosvm_supports_gfxstream, crosvm_check) = probe_crosvm_binary();
 
     HypervisorProbeResult {
         qemu_available,
         qemu_supports_venus,
         crosvm_available,
+        crosvm_supports_gfxstream,
         qemu_check,
         qemu_img_check,
         crosvm_check,
@@ -358,33 +361,61 @@ fn probe_qemu_img() -> DiagnosticCheck {
     }
 }
 
-fn probe_crosvm_binary() -> (bool, DiagnosticCheck) {
-    match find_on_path("crosvm") {
-        Some(path) => (
-            true,
-            DiagnosticCheck {
-                id: "crosvm_bin".into(),
-                category: "VMM".into(),
-                title: "crosvm (Optional High-Perf VMM)".into(),
-                status: CheckStatus::Pass,
-                summary: format!("Found at {}", path.display()),
-                remediation: None,
-            },
-        ),
-        None => (
+fn probe_crosvm_binary() -> (bool, bool, DiagnosticCheck) {
+    let Some(path) = find_on_path("crosvm") else {
+        return (
+            false,
             false,
             DiagnosticCheck {
                 id: "crosvm_bin".into(),
                 category: "VMM".into(),
-                title: "crosvm (Optional High-Perf VMM)".into(),
+                title: "crosvm (High-Perf Rust VMM)".into(),
                 status: CheckStatus::Info,
                 summary:
-                    "Not installed (optional; scheduled for Phase 7 crosvm + gfxstream backend)"
+                    "Not installed (optional; install crosvm for lower memory footprint & gfxstream)"
                         .into(),
-                remediation: None,
+                remediation: Some(
+                    "Install `crosvm` (or build with `--features gfxstream,virgl_renderer`) to enable the crosvm hypervisor backend."
+                        .into(),
+                ),
             },
-        ),
-    }
+        );
+    };
+
+    let version_line = run_version_cmd(&path, "--version").unwrap_or_default();
+    let version = parse_crosvm_version(&version_line);
+    let help_text = Command::new(&path)
+        .args(["run", "--help"])
+        .output()
+        .ok()
+        .map(|o| {
+            format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        })
+        .unwrap_or_default();
+    let supports_gfxstream = crosvm_supports_gfxstream_from_help(&help_text);
+
+    let ver_label = version.as_deref().unwrap_or("unknown");
+    let gpu_label = if supports_gfxstream {
+        "gfxstream/virtio-gpu ready"
+    } else {
+        "virtio-gpu available (gfxstream flag not detected in help output)"
+    };
+    (
+        true,
+        supports_gfxstream,
+        DiagnosticCheck {
+            id: "crosvm_bin".into(),
+            category: "VMM".into(),
+            title: "crosvm (High-Perf Rust VMM)".into(),
+            status: CheckStatus::Pass,
+            summary: format!("Found {ver_label} at {} ({gpu_label})", path.display()),
+            remediation: None,
+        },
+    )
 }
 
 /// Inspects Wayland session, COSMIC desktop/theme configuration, and `PipeWire` audio socket.
@@ -753,6 +784,28 @@ pub fn parse_qemu_version(line: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// Parses a version string from `crosvm --version` output (e.g. `"crosvm 0.1.0-git"`).
+pub fn parse_crosvm_version(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("crosvm").map_or(trimmed, str::trim);
+    let token = rest.split_whitespace().next()?;
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+/// Inspects `crosvm run --help` text to check whether `gfxstream` or `virglrenderer`/`venus`
+/// GPU acceleration options were compiled into this `crosvm` binary.
+pub fn crosvm_supports_gfxstream_from_help(help: &str) -> bool {
+    let lower = help.to_ascii_lowercase();
+    lower.contains("gfxstream") || (lower.contains("--gpu") && lower.contains("venus"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,6 +833,18 @@ mod tests {
             parse_qemu_version("QEMU emulator version 10.1.0"),
             Some((10, 1))
         );
+    }
+
+    #[test]
+    fn parses_crosvm_version_and_gfxstream_help() {
+        assert_eq!(
+            parse_crosvm_version("crosvm 0.1.0-r123 (x86_64)"),
+            Some("0.1.0-r123".to_string())
+        );
+        assert!(crosvm_supports_gfxstream_from_help(
+            "--gpu backend=gfxstream,context-types=gfxstream-vulkan"
+        ));
+        assert!(!crosvm_supports_gfxstream_from_help("--cpus <N>"));
     }
 
     #[test]

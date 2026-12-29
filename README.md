@@ -4,7 +4,7 @@
 
 ## Temel Mimari İlkeler
 
-- **Gerçek Sanallaştırma (Waydroid Yok):** KVM + `QEMU 9.2+` (ve ileri fazda `crosvm`) üzerinde `VirtIO-GPU` (`Venus Vulkan` / `gfxstream` / `VirGL`) ile tam izolasyon ve yüksek grafik performansı.
+- **Gerçek Sanallaştırma (Waydroid Yok):** KVM + `QEMU 9.2+` ve Rust tabanlı `crosvm` üzerinde `VirtIO-GPU` (`Venus Vulkan` / `gfxstream` / `VirGL`) ile tam izolasyon ve yüksek grafik performansı.
 - **COSMIC Native Arayüz:** Rust + `libcosmic` ile COSMIC masaüstü renk, vurgu, köşe yarıçapı ve buzlu cam temalarına anlık canlı uyum (GNOME, KDE ve diğer Wayland masaüstlerinde de bağımsız çalışır).
 - **İlk Açılışta İmaj İndirme (`EROFS + CoW`):** Uygulama paketi hafif kalır; ilk açılışta SHA-256 doğrulamalı, salt-okunur `EROFS` Android imajı indirilir. Tüm çoklu örnekler aynı taban imajı paylaşıp yalnızca kendi Copy-on-Write `userdata` katmanını yazar.
 - **Sıfır ADB Bağımlılığı (`virtio-vsock`):** Host ile Android içindeki hafif Rust `guest-agent` arasında uzunluk önekli MessagePack RPC protokolü.
@@ -14,22 +14,22 @@
 
 | Crate | Sorumluluk |
 | :--- | :--- |
-| `cosmodroid-core` | Örnek ayarları, cihaz profilleri, imaj manifesti, COSMIC `.desktop` kısayol üreteci ve XDG dizin çözümleyici |
-| `cosmodroid-proto` | Host <-> Android `virtio-vsock` MessagePack RPC çerçeveleme ve mesaj şemaları |
-| `cosmodroid-doctor` | KVM, `vhost-vsock`, RAM, GPU/DRM/Vulkan, QEMU/`crosvm`, COSMIC ve PipeWire teşhis motoru |
-| `cosmodroid-hypervisor` | `HypervisorBackend` soyutlaması ve QEMU 9.2+ başlatma argüman oluşturucusu |
-| `cosmodroid-image` | İlk açılış `EROFS` imaj indiricisi, deterministik `manifest.json`/`catalog.json` paketleyicisi, çevrimdışı All-in-One içe aktarıcı ve modüler `microG`/ARM overlay yöneticisi |
+| `cosmodroid-core` | Örnek ayarları, Eco-Mode, Sync, sanal sensörler, düzen presetleri, RAM bütçe koruması, cihaz profilleri, COSMIC `.desktop` kısayol üreteci ve XDG dizin çözümleyici |
+| `cosmodroid-proto` | Host <-> Android `virtio-vsock` ve UI/CLI <-> Daemon MessagePack RPC çerçeveleme ve mesaj şemaları |
+| `cosmodroid-doctor` | KVM, `vhost-vsock`, RAM, GPU/DRM/Vulkan, QEMU 9.2+ & `crosvm`/`gfxstream`, COSMIC ve PipeWire teşhis motoru |
+| `cosmodroid-hypervisor` | `HypervisorBackend` soyutlaması (`QemuBackend`, `CrosvmBackend`, `MultiHypervisorBackend`), `CoW` disk yöneticisi, disk snapshot yöneticisi ve Linux `/proc` canlı telemetri okuyucusu |
+| `cosmodroid-image` | İlk açılış `EROFS` imaj indiricisi, deterministik `manifest.json`/`catalog.json` paketleyicisi, çevrimdışı All-in-One içe/dışa aktarıcı ve modüler `microG`/ARM overlay yöneticisi |
 | `cosmodroid-store` | Çok kaynaklı mağaza motoru (`Google Play` storefront + `FDFE` `Protobuf` Split-APK/OBB, `F-Droid` API, `.xapk`/`.apkm`/`.apks` çözücü, uyumluluk rozetleri, ikon önbelleği ve SHA-256 indirici) |
 | `cosmodroid-input` | 10-slot çakışmasız Multi-Touch sentezleyicisi, `KeymapperEngine` (WASD, 360° FPS fare kilidi, MOBA skillshot, makro), Wayland `pointer-constraints` denetleyicisi, Linux Gamepad motoru ve `.ron`/`.json` profil deposu |
-| `cosmodroid-guest-agent` | Android içinde `AF_VSOCK` (port 5500) / Unix-socket ile çalışan hafif Rust ajanı (`pm`/`am`/`wm`/`input`, Split-APK + OBB kurucu, multi-touch enjeksiyonu) |
-| `cosmodroid-daemon` | Unix-socket + `AF_VSOCK` VM yaşam döngüsü, imaj/overlay yönetimi, canlı mağaza & tek tıkla kurulum, keymapper profil/gamepad yönlendiricisi ve bildirim köprüsü (`cosmodroid-daemon`) |
-| `cosmodroid-ui` | `libcosmic` 1.0 tabanlı COSMIC native masaüstü uygulaması (canlı Mağaza, Kütüphane, Örnekler, Modüler Overlay Yöneticisi, Görsel COSMIC Keymapper & Gamepad Editörü) + QEMU `D-Bus`/`DMA-BUF` ekran köprüsü (`cosmodroid-ui`) |
-| `cosmodroid-cli` | `cosmodroid` komut satırı arayüzü (`doctor`, `paths`, `config`, `daemon`, `image`, `overlay`, `instance`, `app`, `store`, `keymap`, `gamepad`, `profiles`, `keymap-template`) |
+| `cosmodroid-guest-agent` | Android içinde `AF_VSOCK` (port 5500) / Unix-socket ile çalışan hafif Rust ajanı (`pm`/`am`/`wm`/`input`, Split-APK + OBB kurucu, multi-touch, `VirtualDisplay`, Eco FPS limiti ve GPS/pil/uçak modu) |
+| `cosmodroid-daemon` | Unix-socket + `AF_VSOCK` çoklu örnek (`QEMU` + `crosvm`), Eco-Mode, toplu grup işlemleri, oransal Multi-Instance Sync, disk snapshot, canlı telemetri/OOM koruması, imaj/overlay, mağaza ve keymapper orkestratörü (`cosmodroid-daemon`) |
+| `cosmodroid-ui` | `libcosmic` 1.0 tabanlı COSMIC native masaüstü uygulaması (canlı Mağaza, Kütüphane, Örnekler, Modüler Overlay Yöneticisi, Görsel COSMIC Keymapper Editörü, Çoklu Örnek/Eco/Sync/Snapshot/Sensör Yöneticisi) + `DMA-BUF` ekran köprüsü (`cosmodroid-ui`) |
+| `cosmodroid-cli` | `cosmodroid` komut satırı arayüzü (`doctor`, `paths`, `config`, `daemon`, `image`, `overlay`, `instance`, `sync`, `sensor`, `app`, `store`, `keymap`, `gamepad`, `profiles`, `keymap-template`) |
 
 ## Hızlı Başlangıç
 
 ```bash
-# Sisteminizin KVM, GPU/Vulkan, disk, grup izinleri, QEMU ve COSMIC hazırlığını kontrol edin:
+# Sisteminizin KVM, GPU/Vulkan, disk, grup izinleri, QEMU/crosvm ve COSMIC hazırlığını kontrol edin:
 cargo run -p cosmodroid-cli -- doctor
 
 # Makine tarafından okunabilir JSON çıktısı (bug raporları için) veya CI katı modu:
@@ -56,12 +56,18 @@ cargo run -p cosmodroid-cli -- overlay install microg-0.3.6 --kind microg --min-
 cargo run -p cosmodroid-cli -- overlay list
 cargo run -p cosmodroid-cli -- overlay verify --all
 
-# Çoklu Android VM örneği oluşturun, CoW klonlayın, fabrika sıfırlayın veya QEMU komutunu önizleyin:
-cargo run -p cosmodroid-cli -- instance create "Main Gaming" --profile asus-rog-phone-9
-cargo run -p cosmodroid-cli -- instance clone "Main Gaming" "Second Account"
-cargo run -p cosmodroid-cli -- instance reset "Second Account"
-cargo run -p cosmodroid-cli -- instance dry-run "Main Gaming" --gpu venus
-cargo run -p cosmodroid-cli -- instance start "Main Gaming"
+# Çoklu Android VM örneği oluşturun, crosvm'ye geçirin, Eco-Mode/Snapshot/Sync/Sensör kullanın:
+cargo run -p cosmodroid-cli -- instance create "Main Gaming" --profile asus-rog-phone-9 --group Main
+cargo run -p cosmodroid-cli -- instance clone "Main Gaming" "Farm Account"
+cargo run -p cosmodroid-cli -- instance configure "Farm Account" --hypervisor crosvm --gpu gfxstream --ram-mib 3072 --group Farm
+cargo run -p cosmodroid-cli -- instance dry-run "Farm Account" --hypervisor crosvm --gpu gfxstream
+cargo run -p cosmodroid-cli -- instance eco "Farm Account" --on --fps 10 --policy throttle
+cargo run -p cosmodroid-cli -- instance snapshot create "Main Gaming" before-patch --description "Güncelleme öncesi"
+cargo run -p cosmodroid-cli -- instance telemetry
+cargo run -p cosmodroid-cli -- instance layout --preset 2x2 --width 1920 --height 1080
+cargo run -p cosmodroid-cli -- sync start "Main Gaming" "Farm Account" --jitter-ms 25
+cargo run -p cosmodroid-cli -- sensor gps "Main Gaming" --preset istanbul
+cargo run -p cosmodroid-cli -- sensor battery "Main Gaming" --level 45 --discharging
 
 # Oyun bazlı Keymapper profilleri (FPS/MOBA/RPG) ve Linux Gamepad'leri yönetin:
 cargo run -p cosmodroid-cli -- keymap preset com.supercell.brawlstars --kind moba
@@ -78,10 +84,11 @@ cargo run -p cosmodroid-cli -- store updates "Main Gaming"
 cargo run -p cosmodroid-cli -- store auth status
 cargo run -p cosmodroid-cli -- store unpack ./game.xapk
 
-# Çalışan örnekteki Android uygulamalarını guest-agent (virtio-vsock) üzerinden yönetin:
+# Çalışan örnekteki Android uygulamalarını (veya Tek Pencere VirtualDisplay modunu) yönetin:
 cargo run -p cosmodroid-cli -- app list "Main Gaming"
 cargo run -p cosmodroid-cli -- app install "Main Gaming" com.example.game base.apk split_x86_64.apk
 cargo run -p cosmodroid-cli -- app launch "Main Gaming" com.example.game
+cargo run -p cosmodroid-cli -- app single-window "Main Gaming" org.fdroid.fdroid --pin-shortcut
 cargo run -p cosmodroid-cli -- app uninstall "Main Gaming" com.example.game
 cargo run -p cosmodroid-cli -- app key "Main Gaming" back
 cargo run -p cosmodroid-cli -- app clipboard "Main Gaming" "Selam COSMIC!"
@@ -100,7 +107,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - [x] **Faz 4:** Çok kaynaklı Mağaza Motoru (`Google Play` storefront + `FDFE` `Protobuf` Split-APK/OBB, `F-Droid` API, `.xapk`/`.apkm`/`.apks` çözücü, uyumluluk veritabanı, ikon önbelleği, güncelleme denetimi, Play oturumu), canlı COSMIC Mağaza UI ve otomatik `.desktop` kısayol üretimi
 - [x] **Faz 5:** Özel AOSP 15/16 `x86_64` `EROFS` imaj derleme hattı (`image-builder/`, `Ed25519` imzalama, 16 KB sayfa hazırlığı, gerçek `overlayfs` birleştirici, Docker/Podman tarifleri, artımlı güncellemeler), Çevrimdışı All-in-One içe/dışa aktarıcı, `CoW` klonlama/fabrika sıfırlama ve Modüler `microG`/Overlay Yöneticisi
 - [x] **Faz 6:** 10-slot Multi-Touch sentezleyicisi, `KeymapperEngine` (WASD, 360° FPS fare kilidi, MOBA skillshot, makro, otomatik profil geçişi), Wayland `pointer-constraints` kontrolcüsü, Linux Gamepad motoru (Dokunmatik Eşleme & Doğal Passthrough), `cosmodroid keymap|gamepad` CLI ve görsel COSMIC Keymapper Editörü
-- [ ] **Faz 7:** Çoklu Örnek Yöneticisi, Eco-Mode, Tek Uygulama Pencere Modu ve `crosvm` arka ucu
+- [x] **Faz 7:** `CrosvmBackend` (`gfxstream`/Venus) + `MultiHypervisorBackend` canlı `QEMU ↔ crosvm` geçişi, Çoklu Örnek Yöneticisi (gruplar, kademeli başlatma, profiller), Eco-Mode (FPS/ses/dondurma), oransal + jitter'lı Multi-Instance Sync, disk anlık görüntüleri (Snapshot), `/proc` canlı telemetri & OOM RAM bütçe koruması, sanal GPS/pil/uçak modu, COSMIC pencere düzenleri ve Tek Uygulama `VirtualDisplay` Pencere Modu
 - [ ] **Faz 8:** Flatpak / `.deb` / `.rpm` / AUR paketleme ve v1.0 yayını
 
 ## Lisans

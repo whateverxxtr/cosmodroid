@@ -39,6 +39,20 @@ pub struct InstanceSummary {
     pub vsock_cid: u32,
     pub display_width: u32,
     pub display_height: u32,
+    #[serde(default)]
+    pub hypervisor: String,
+    #[serde(default)]
+    pub vcpus: u32,
+    #[serde(default)]
+    pub memory_mib: u32,
+    #[serde(default)]
+    pub fps_limit: u32,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub eco_mode_enabled: bool,
+    #[serde(default)]
+    pub eco_target_fps: u32,
 }
 
 /// Compact search result card returned to the COSMIC Store UI.
@@ -135,6 +149,79 @@ pub struct GamepadInfo {
     pub layout: String,
     pub vendor_id: Option<u16>,
     pub product_id: Option<u16>,
+}
+
+/// Live per-instance CPU, RAM (RSS), FPS cap, and Eco-Mode telemetry sample.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceTelemetry {
+    pub instance_id: String,
+    pub name: String,
+    pub state: String,
+    pub hypervisor: String,
+    pub pid: Option<u32>,
+    pub allocated_ram_mib: u32,
+    pub rss_mib: u64,
+    pub cpu_percent: u8,
+    pub thread_count: u32,
+    pub effective_fps_cap: u32,
+    pub eco_mode_enabled: bool,
+}
+
+/// Host memory utilization and OOM Guard warning state across all running instances.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceBudgetInfo {
+    pub host_total_ram_mib: u64,
+    pub allocated_ram_mib: u64,
+    pub active_rss_mib: u64,
+    pub running_instances: usize,
+    pub utilization_percent: u8,
+    pub warn_threshold_percent: u8,
+    pub over_budget: bool,
+    pub recommend_eco_mode: bool,
+}
+
+/// Named per-instance `userdata` disk snapshot entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotSummary {
+    pub name: String,
+    pub created_at: String,
+    pub size_bytes: u64,
+    pub description: String,
+}
+
+/// Active Multi-Instance Sync session state reported by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatusInfo {
+    pub active: bool,
+    pub leader_id: Option<String>,
+    pub follower_ids: Vec<String>,
+    pub jitter_ms: u32,
+    pub mirror_keyboard: bool,
+    pub mirror_touch: bool,
+    pub excluded_packages: Vec<String>,
+}
+
+/// Computed auto-arrange window rectangle for a multi-instance tiling preset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRectInfo {
+    pub instance_id: String,
+    pub name: String,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Active single-app standalone `VirtualDisplay` session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SingleAppWindowInfo {
+    pub instance_id: String,
+    pub display_id: u32,
+    pub package_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub shortcut_path: Option<String>,
 }
 
 /// Requests sent from the `libcosmic` UI or `cosmodroid` CLI to the local daemon.
@@ -294,6 +381,97 @@ pub enum DaemonRequest {
         gsf_id: String,
     },
     ClearPlaySession,
+    UpdateInstanceConfig {
+        instance_id: String,
+        vcpus: Option<u32>,
+        memory_mib: Option<u32>,
+        fps_limit: Option<u32>,
+        display_width: Option<u32>,
+        display_height: Option<u32>,
+        display_dpi: Option<u32>,
+        device_profile_id: Option<String>,
+        gpu_backend: Option<String>,
+        hypervisor: Option<String>,
+        group: Option<Option<String>>,
+    },
+    SetEcoMode {
+        instance_id: String,
+        enabled: bool,
+        target_fps: Option<u32>,
+        mute_audio: Option<bool>,
+        policy: Option<String>,
+    },
+    SetAllEcoMode {
+        enabled: bool,
+        group: Option<String>,
+        target_fps: Option<u32>,
+    },
+    BatchGroupAction {
+        group: String,
+        action: String,
+        stagger_delay_secs: Option<u64>,
+    },
+    GetTelemetry,
+    GetSyncStatus,
+    ConfigureSync {
+        active: bool,
+        leader_id: String,
+        follower_ids: Vec<String>,
+        jitter_ms: u32,
+        mirror_keyboard: bool,
+        mirror_touch: bool,
+        excluded_packages: Vec<String>,
+    },
+    StopSync,
+    CreateSnapshot {
+        instance_id: String,
+        name: String,
+        description: String,
+    },
+    ListSnapshots {
+        instance_id: String,
+    },
+    RestoreSnapshot {
+        instance_id: String,
+        name: String,
+    },
+    DeleteSnapshot {
+        instance_id: String,
+        name: String,
+    },
+    SimulateLocation {
+        instance_id: String,
+        latitude_e6: i32,
+        longitude_e6: i32,
+        altitude_m: i32,
+    },
+    SimulateBattery {
+        instance_id: String,
+        level_percent: u8,
+        charging: bool,
+    },
+    SetAirplaneMode {
+        instance_id: String,
+        enabled: bool,
+    },
+    OpenSingleAppWindow {
+        instance_id: String,
+        package_name: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        dpi: Option<u32>,
+        pin_shortcut: bool,
+    },
+    CloseSingleAppWindow {
+        instance_id: String,
+        display_id: u32,
+    },
+    ComputeLayout {
+        preset: String,
+        screen_width: u32,
+        screen_height: u32,
+        group: Option<String>,
+    },
     SubscribeEvents,
 }
 
@@ -314,6 +492,9 @@ pub enum DaemonResponse {
         items: Vec<InstanceSummary>,
     },
     InstanceCreated {
+        summary: InstanceSummary,
+    },
+    InstanceUpdated {
         summary: InstanceSummary,
     },
     InstanceDisplayReady {
@@ -362,6 +543,32 @@ pub enum DaemonResponse {
         package_name: String,
         profile_name: Option<String>,
     },
+    BatchResult {
+        group: String,
+        action: String,
+        succeeded: Vec<String>,
+        failed: Vec<String>,
+    },
+    TelemetryReport {
+        instances: Vec<InstanceTelemetry>,
+        budget: ResourceBudgetInfo,
+    },
+    SyncStatus {
+        status: SyncStatusInfo,
+    },
+    Snapshots {
+        items: Vec<SnapshotSummary>,
+    },
+    SnapshotCreated {
+        snapshot: SnapshotSummary,
+    },
+    SingleAppWindow {
+        window: SingleAppWindowInfo,
+    },
+    WindowLayout {
+        preset: String,
+        rects: Vec<WindowRectInfo>,
+    },
     Ok,
     Error {
         code: String,
@@ -398,6 +605,16 @@ pub enum DaemonEvent {
     ForegroundPackageChanged {
         instance_id: String,
         package_name: String,
+    },
+    EcoModeChanged {
+        instance_id: String,
+        enabled: bool,
+        target_fps: u32,
+    },
+    ResourceBudgetWarning {
+        utilization_percent: u8,
+        allocated_ram_mib: u64,
+        host_total_ram_mib: u64,
     },
 }
 

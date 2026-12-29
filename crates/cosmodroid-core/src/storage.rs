@@ -26,6 +26,14 @@ fn default_store_country() -> String {
     "TR".into()
 }
 
+const fn default_stagger_boot_delay_secs() -> u64 {
+    4
+}
+
+const fn default_ram_budget_warn_percent() -> u8 {
+    80
+}
+
 /// Global user preferences persisted at `~/.config/cosmodroid/config.ron`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalConfig {
@@ -42,6 +50,12 @@ pub struct GlobalConfig {
     pub store_country: String,
     #[serde(default)]
     pub play_dispenser_url: Option<String>,
+    /// Delay in seconds between booting consecutive VMs during batch group starts.
+    #[serde(default = "default_stagger_boot_delay_secs")]
+    pub stagger_boot_delay_secs: u64,
+    /// Host RAM utilization percentage (`50..=95`) at which the OOM Guard warns & suggests Eco-Mode.
+    #[serde(default = "default_ram_budget_warn_percent")]
+    pub ram_budget_warn_percent: u8,
 }
 
 impl Default for GlobalConfig {
@@ -57,6 +71,8 @@ impl Default for GlobalConfig {
             store_locale: default_store_locale(),
             store_country: default_store_country(),
             play_dispenser_url: None,
+            stagger_boot_delay_secs: default_stagger_boot_delay_secs(),
+            ram_budget_warn_percent: default_ram_budget_warn_percent(),
         }
     }
 }

@@ -20,7 +20,17 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
 
     for inst in &state.instances {
         let is_selected = state.viewport.active_instance_id == Some(inst.id);
-        let label = format!("{} ({})", inst.name, state.runtime_state_for(inst.id));
+        let eco_tag = if inst.eco_mode.enabled {
+            " • ECO"
+        } else {
+            ""
+        };
+        let label = format!(
+            "{} [{}{eco_tag}] ({})",
+            inst.name,
+            inst.hypervisor.as_str(),
+            state.runtime_state_for(inst.id)
+        );
         let btn = if is_selected {
             widget::button::suggested(label)
         } else {
@@ -30,10 +40,16 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
         strip = strip.push(btn);
     }
 
-    strip = strip.push(h_spacer()).push(
-        widget::button::standard("+ Yeni Örnek")
-            .on_press(Message::ToggleContextPage(ContextPage::CreateInstance)),
-    );
+    strip =
+        strip
+            .push(h_spacer())
+            .push(widget::button::standard("Çoklu Örnek / Sync").on_press(
+                Message::ToggleContextPage(ContextPage::MultiInstanceManager),
+            ))
+            .push(
+                widget::button::standard("+ Yeni Örnek")
+                    .on_press(Message::ToggleContextPage(ContextPage::CreateInstance)),
+            );
 
     // Embedded Android viewport canvas (zero-copy DMA-BUF / RGBA target)
     let viewport_canvas = build_viewport_canvas(state);
@@ -63,12 +79,20 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
         .active_instance_id
         .and_then(|id| state.instances.iter().find(|i| i.id == id));
 
-    let mut content = widget::column::with_capacity(5)
+    let mut content = widget::column::with_capacity(6)
         .spacing(sp.space_s)
         .align_x(Alignment::Center);
 
     if state.viewport.show_fps_hud {
-        let hud = widget::row::with_capacity(4)
+        let sync_tag = if state.multi.sync_status.active {
+            format!(
+                "Sync: {} takipçi",
+                state.multi.sync_status.follower_ids.len()
+            )
+        } else {
+            "Sync: Kapalı".into()
+        };
+        let hud = widget::row::with_capacity(5)
             .push(widget::text::caption(format!(
                 "Aktarım: {}",
                 state.viewport.transport.label()
@@ -84,6 +108,7 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
                     Orientation::Portrait => "Dikey",
                 }
             )))
+            .push(widget::text::caption(sync_tag))
             .push(widget::text::caption(format!(
                 "Keymapper: {}",
                 if state.viewport.show_keymap_overlay {
@@ -98,14 +123,16 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
 
     if let Some(inst) = active {
         let status = state.runtime_state_for(inst.id);
+        let grp = inst.group.as_deref().unwrap_or("Genel");
         content = content
             .push(widget::text::title3(&inst.name))
             .push(widget::text::caption(format!(
-                "{} • {}x{} @ {}Hz • Durum: {status}",
+                "{} • Motor: {} • Grup: {grp} • {}x{} @ {} FPS • Durum: {status}",
                 inst.device_profile.display_name,
+                inst.hypervisor.as_str(),
                 inst.display.width,
                 inst.display.height,
-                inst.display.refresh_rate_hz
+                inst.effective_fps_cap()
             )))
             .push(widget::text::body(&state.viewport.status_banner));
 
@@ -181,7 +208,33 @@ fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
     }
     .on_press(Message::ToggleFpsPointerLock);
 
-    let col = widget::column::with_capacity(11)
+    let eco_btn = if let Some(inst) = state
+        .viewport
+        .active_instance_id
+        .and_then(|id| state.instances.iter().find(|i| i.id == id))
+    {
+        let label = if inst.eco_mode.enabled {
+            "Eco-Mode: Açık"
+        } else {
+            "Eco-Mode"
+        };
+        let b = if inst.eco_mode.enabled {
+            widget::button::suggested(label)
+        } else {
+            widget::button::standard(label)
+        };
+        b.on_press(Message::ToggleInstanceEcoMode(
+            inst.id,
+            !inst.eco_mode.enabled,
+            cosmodroid_core::EcoModePolicy::ThrottleFps,
+        ))
+    } else {
+        widget::button::standard("Eco-Mode").on_press(Message::ToggleContextPage(
+            ContextPage::MultiInstanceManager,
+        ))
+    };
+
+    let col = widget::column::with_capacity(13)
         .push(widget::text::caption("Kontrol"))
         .push(
             widget::button::standard(if state.viewport.orientation == Orientation::Landscape {
@@ -216,9 +269,15 @@ fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
             .on_press(Message::ToggleKeymapOverlay),
         )
         .push(fps_btn)
+        .push(eco_btn)
         .push(
             widget::button::suggested("Keymapper Editörü")
                 .on_press(Message::ToggleContextPage(ContextPage::KeymapperEditor)),
+        )
+        .push(
+            widget::button::standard("Çoklu Örnek").on_press(Message::ToggleContextPage(
+                ContextPage::MultiInstanceManager,
+            )),
         )
         .push(v_spacer())
         .push(widget::button::standard("Geri").on_press(Message::AndroidNavBack))

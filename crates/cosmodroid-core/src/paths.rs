@@ -76,6 +76,16 @@ impl CosmoDroidPaths {
         self.instances_dir().join(instance_id.to_string())
     }
 
+    /// Directory storing named `userdata` disk snapshots for an instance.
+    pub fn instance_snapshots_dir(&self, instance_id: Uuid) -> PathBuf {
+        self.instance_dir(instance_id).join("snapshots")
+    }
+
+    /// Control socket path used by `crosvm` (`suspend`/`resume`/`stop`) for an instance.
+    pub fn crosvm_control_socket(&self, instance_id: Uuid) -> PathBuf {
+        self.runtime_dir.join(format!("crosvm-{instance_id}.sock"))
+    }
+
     /// Directory where per-package RON/JSON keymapper profiles are stored.
     pub fn keymaps_dir(&self) -> PathBuf {
         self.config_dir.join("keymaps")

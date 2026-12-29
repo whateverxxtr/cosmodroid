@@ -92,6 +92,22 @@ pub async fn dispatch_request(
                 .launch_app(package_name, activity.as_deref(), *virtual_display)
                 .await,
         ),
+        GuestRequest::OpenVirtualDisplayApp {
+            package_name,
+            width,
+            height,
+            dpi,
+        } => match system
+            .open_virtual_display_app(package_name, *width, *height, *dpi)
+            .await
+        {
+            Ok(info) => GuestResponse::VirtualDisplayOpened { info },
+            Err(err) => agent_err("virtual_display_failed", &err),
+        },
+        GuestRequest::CloseVirtualDisplay { display_id } => ok_or_err(
+            "virtual_display_close_failed",
+            system.close_virtual_display(*display_id).await,
+        ),
         GuestRequest::StopApp { package_name } => {
             ok_or_err("stop_app_failed", system.stop_app(package_name).await)
         }
@@ -99,6 +115,15 @@ pub async fn dispatch_request(
             Ok(package_name) => GuestResponse::ForegroundApp { package_name },
             Err(err) => agent_err("foreground_query_failed", &err),
         },
+        other => dispatch_device_request(system, other).await,
+    }
+}
+
+async fn dispatch_device_request(
+    system: &dyn AndroidSystem,
+    request: &GuestRequest,
+) -> GuestResponse {
+    match request {
         GuestRequest::SetClipboard { text } => {
             ok_or_err("clipboard_failed", system.set_clipboard(text).await)
         }
@@ -120,6 +145,13 @@ pub async fn dispatch_request(
                 .set_display_mode(*width, *height, *dpi, *refresh_rate_hz)
                 .await,
         ),
+        GuestRequest::SetFpsLimit {
+            fps_limit,
+            mute_audio,
+        } => ok_or_err(
+            "fps_limit_failed",
+            system.set_fps_limit(*fps_limit, *mute_audio).await,
+        ),
         GuestRequest::SimulateLocation {
             latitude,
             longitude,
@@ -130,7 +162,22 @@ pub async fn dispatch_request(
                 .simulate_location(*latitude, *longitude, *altitude_m)
                 .await,
         ),
+        GuestRequest::SimulateBattery {
+            level_percent,
+            charging,
+        } => ok_or_err(
+            "battery_failed",
+            system.simulate_battery(*level_percent, *charging).await,
+        ),
+        GuestRequest::SetAirplaneMode { enabled } => ok_or_err(
+            "airplane_mode_failed",
+            system.set_airplane_mode(*enabled).await,
+        ),
         GuestRequest::Shutdown => ok_or_err("shutdown_failed", system.shutdown().await),
+        _ => GuestResponse::Error {
+            code: "unsupported_request".into(),
+            message: "unhandled guest request".into(),
+        },
     }
 }
 
@@ -498,6 +545,89 @@ mod tests {
         assert_eq!(mock.recorded_touch_events().await, touch_points);
 
         let _ = rpc(&mut host, 2, GuestRequest::Shutdown).await;
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn guest_agent_handles_virtual_display_eco_fps_and_sensors() {
+        let (mut host, guest) = tokio::io::duplex(4096);
+        let identity = AgentIdentity::default();
+        let mock = Arc::new(MockAndroidSystem::with_defaults());
+        let mock_server = Arc::clone(&mock);
+        let server_task =
+            tokio::spawn(
+                async move { serve_connection(guest, &identity, mock_server.as_ref()).await },
+            );
+
+        let opened = rpc(
+            &mut host,
+            1,
+            GuestRequest::OpenVirtualDisplayApp {
+                package_name: "org.fdroid.fdroid".into(),
+                width: 1280,
+                height: 720,
+                dpi: 240,
+            },
+        )
+        .await;
+        let display_id = match opened {
+            GuestResponse::VirtualDisplayOpened { info } => {
+                assert_eq!(info.package_name, "org.fdroid.fdroid");
+                assert_eq!(info.width, 1280);
+                info.display_id
+            }
+            other => panic!("expected VirtualDisplayOpened, got {other:?}"),
+        };
+
+        assert_eq!(
+            rpc(
+                &mut host,
+                2,
+                GuestRequest::SetFpsLimit {
+                    fps_limit: 10,
+                    mute_audio: true,
+                },
+            )
+            .await,
+            GuestResponse::Ok
+        );
+        assert_eq!(
+            rpc(
+                &mut host,
+                3,
+                GuestRequest::SimulateBattery {
+                    level_percent: 42,
+                    charging: false,
+                },
+            )
+            .await,
+            GuestResponse::Ok
+        );
+        assert_eq!(
+            rpc(
+                &mut host,
+                4,
+                GuestRequest::SetAirplaneMode { enabled: true },
+            )
+            .await,
+            GuestResponse::Ok
+        );
+        assert_eq!(
+            rpc(
+                &mut host,
+                5,
+                GuestRequest::CloseVirtualDisplay { display_id }
+            )
+            .await,
+            GuestResponse::Ok
+        );
+
+        assert_eq!(mock.recorded_fps_limit().await, Some((10, true)));
+        assert_eq!(mock.recorded_battery().await, (42, false));
+        assert!(mock.recorded_airplane_mode().await);
+        assert_eq!(mock.open_virtual_displays().await.len(), 0);
+
+        let _ = rpc(&mut host, 6, GuestRequest::Shutdown).await;
         server_task.await.unwrap().unwrap();
     }
 }

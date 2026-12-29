@@ -4,6 +4,7 @@ pub mod client;
 pub mod guest_client;
 mod guest_ops;
 mod input_ops;
+mod multi_instance_ops;
 pub mod notifications;
 mod overlay_ops;
 mod store_ops;
@@ -11,14 +12,16 @@ mod store_ops;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use cosmodroid_core::{
-    ConfigRepository, CosmoDroidPaths, DeviceProfile, InstanceConfig, InstanceState,
+    ConfigRepository, CosmoDroidPaths, DeviceProfile, HypervisorKind, InstanceConfig,
+    InstanceState, SyncSessionConfig,
 };
 use cosmodroid_doctor::{HostReport, run_diagnostics};
 use cosmodroid_hypervisor::{
-    HypervisorBackend, LaunchArtifacts, OverlayMount, QemuBackend, ensure_userdata_disk,
+    HypervisorBackend, LaunchArtifacts, MultiHypervisorBackend, OverlayMount, ensure_userdata_disk,
     resolve_gpu_backend,
 };
 use cosmodroid_image::{DownloadProgress, HttpImageManager, ImageManager, OverlayManager};
@@ -64,6 +67,10 @@ pub struct Orchestrator {
     overlays: OverlayManager,
     keymaps: KeymapRepository,
     input_engines: Mutex<HashMap<Uuid, KeymapperEngine>>,
+    sync_session: Mutex<Option<SyncSessionConfig>>,
+    sync_sequence: AtomicU64,
+    foreground_packages: Mutex<HashMap<Uuid, String>>,
+    prev_cpu_samples: Mutex<HashMap<Uuid, (u64, Instant)>>,
     store: StoreAggregator,
     icons: IconCache,
     auth_store: PlayAuthStore,
@@ -74,9 +81,9 @@ pub struct Orchestrator {
 }
 
 impl Orchestrator {
-    /// Builds a production [`Orchestrator`] using [`QemuBackend`], [`HttpImageManager`],
-    /// [`OverlayManager`], [`KeymapRepository`], [`StoreAggregator`], [`IconCache`],
-    /// [`PlayAuthStore`], and live host hardware diagnostics.
+    /// Builds a production [`Orchestrator`] using [`MultiHypervisorBackend`] (`QEMU` + `crosvm`),
+    /// [`HttpImageManager`], [`OverlayManager`], [`KeymapRepository`], [`StoreAggregator`],
+    /// [`IconCache`], [`PlayAuthStore`], and live host hardware diagnostics.
     pub fn new(paths: CosmoDroidPaths) -> Result<Self, DaemonError> {
         paths.ensure_all()?;
         let repo = ConfigRepository::new(paths.clone());
@@ -101,7 +108,7 @@ impl Orchestrator {
         Ok(Self::with_components(
             paths,
             repo,
-            Arc::new(QemuBackend::default()),
+            Arc::new(MultiHypervisorBackend::default()),
             images,
             host_report,
         )
@@ -133,6 +140,10 @@ impl Orchestrator {
             overlays,
             keymaps,
             input_engines: Mutex::new(HashMap::new()),
+            sync_session: Mutex::new(None),
+            sync_sequence: AtomicU64::new(0),
+            foreground_packages: Mutex::new(HashMap::new()),
+            prev_cpu_samples: Mutex::new(HashMap::new()),
             store,
             icons,
             auth_store,
@@ -339,8 +350,15 @@ impl Orchestrator {
                 instance_id,
                 keycode,
             } => {
-                self.handle_simple_guest_rpc(&instance_id, GuestRequest::InjectKeyEvent { keycode })
-                    .await
+                let resp = self
+                    .handle_simple_guest_rpc(&instance_id, GuestRequest::InjectKeyEvent { keycode })
+                    .await;
+                if resp == DaemonResponse::Ok
+                    && let Ok(uuid) = Uuid::parse_str(&instance_id)
+                {
+                    self.mirror_key_to_followers(uuid, keycode).await;
+                }
+                resp
             }
             DaemonRequest::SetGuestClipboard { instance_id, text } => {
                 self.handle_simple_guest_rpc(&instance_id, GuestRequest::SetClipboard { text })
@@ -377,10 +395,7 @@ impl Orchestrator {
                     .await
             }
             DaemonRequest::ClearPlaySession => self.handle_clear_play_session().await,
-            _ => DaemonResponse::Error {
-                code: "unexpected_request".into(),
-                message: "unhandled daemon request".into(),
-            },
+            other => self.handle_phase7_request(other).await,
         }
     }
 
@@ -559,7 +574,10 @@ impl Orchestrator {
                 .join(format!("display-{uuid}.sock"))
                 .display()
         );
-        let qmp_socket = self.paths.runtime_dir.join(format!("qmp-{uuid}.sock"));
+        let qmp_socket = match config.hypervisor {
+            HypervisorKind::Qemu => self.paths.runtime_dir.join(format!("qmp-{uuid}.sock")),
+            HypervisorKind::Crosvm => self.paths.crosvm_control_socket(uuid),
+        };
         let resolved_gpu = resolve_gpu_backend(config.gpu_backend, &self.host_report);
         let api_level = self
             .images
@@ -591,6 +609,7 @@ impl Orchestrator {
         match self.hypervisor.start(&config, &artifacts).await {
             Ok(()) => {
                 self.broadcast_state(uuid, "running");
+                self.check_and_emit_budget_warning().await;
                 DaemonResponse::InstanceDisplayReady {
                     instance_id: uuid.to_string(),
                     display_socket,
@@ -810,6 +829,13 @@ fn to_summary(inst: &InstanceConfig, state: InstanceState, report: &HostReport) 
         vsock_cid: inst.vsock_cid,
         display_width: inst.display.width,
         display_height: inst.display.height,
+        hypervisor: inst.hypervisor.as_str().to_string(),
+        vcpus: inst.resources.vcpus,
+        memory_mib: inst.resources.memory_mib,
+        fps_limit: inst.fps_limit,
+        group: inst.group.clone(),
+        eco_mode_enabled: inst.eco_mode.enabled,
+        eco_target_fps: inst.eco_mode.target_fps,
     }
 }
 
@@ -961,6 +987,9 @@ mod tests {
             recommended_vcpus: 4,
             recommended_memory_mib: 4096,
             cosmic_detected: true,
+            crosvm_available: true,
+            crosvm_supports_gfxstream: true,
+            total_host_ram_mib: 16_384,
             gpus: Vec::new(),
             checks: Vec::new(),
         }
@@ -1674,6 +1703,232 @@ mod tests {
 
         let _ = stop_tx.send(true);
         agent_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn make_phase7_orchestrator(tag: &str) -> (PathBuf, CosmoDroidPaths, Orchestrator) {
+        let short_tag = &Uuid::new_v4().to_string()[..8];
+        let root = std::env::temp_dir().join(format!("cd-{tag}-{short_tag}"));
+        let paths = CosmoDroidPaths::under_root(&root);
+        paths.ensure_all().unwrap();
+        seed_dummy_image(&paths, "aosp-15-x86_64");
+        let repo = ConfigRepository::new(paths.clone());
+        let orch = Orchestrator::with_components(
+            paths.clone(),
+            repo,
+            Arc::new(FakeHypervisor::new()),
+            HttpImageManager::with_catalog_url(paths.clone(), "http://127.0.0.1:9/catalog.json")
+                .unwrap(),
+            test_host_report(),
+        )
+        .with_applications_dir(Some(root.join("desktop-apps")));
+        (root, paths, orch)
+    }
+
+    fn spawn_mock_guest(
+        sock: PathBuf,
+        mock: Arc<cosmodroid_guest_agent::MockAndroidSystem>,
+        stop_rx: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<Result<(), std::io::Error>> {
+        tokio::spawn(async move {
+            cosmodroid_guest_agent::serve_unix_socket(
+                &sock,
+                cosmodroid_guest_agent::AgentIdentity::default(),
+                mock,
+                stop_rx,
+            )
+            .await
+        })
+    }
+
+    #[tokio::test]
+    async fn daemon_phase7_multi_instance_eco_groups_snapshots_and_layout() {
+        let (root, paths, orch) = make_phase7_orchestrator("p7a");
+        let inst1 = InstanceConfig::new_default("Farm Alpha", "aosp-15-x86_64", 10);
+        let inst2 = InstanceConfig::new_default("Farm Beta", "aosp-15-x86_64", 11);
+        orch.repo.save_instance(&inst1).unwrap();
+        orch.repo.save_instance(&inst2).unwrap();
+        std::fs::write(paths.instance_dir(inst1.id).join("userdata.qcow2"), b"V1").unwrap();
+        std::fs::write(paths.instance_dir(inst2.id).join("userdata.qcow2"), b"V2").unwrap();
+
+        let DaemonResponse::InstanceUpdated { summary } = orch
+            .handle_request(DaemonRequest::UpdateInstanceConfig {
+                instance_id: inst1.id.to_string(),
+                vcpus: Some(6),
+                memory_mib: Some(8192),
+                fps_limit: Some(120),
+                display_width: None,
+                display_height: None,
+                display_dpi: None,
+                device_profile_id: None,
+                gpu_backend: Some("gfxstream".into()),
+                hypervisor: Some("crosvm".into()),
+                group: Some(Some("Farm".into())),
+            })
+            .await
+        else {
+            panic!("expected InstanceUpdated");
+        };
+        assert_eq!(summary.hypervisor, "crosvm");
+        assert_eq!(summary.group.as_deref(), Some("Farm"));
+
+        let mut cfg2 = orch.repo.get_instance(inst2.id).unwrap();
+        cfg2.resources.memory_mib = 6144;
+        cfg2.group = Some("Farm".into());
+        orch.repo.save_instance(&cfg2).unwrap();
+
+        // Snapshot create + mutate + restore
+        assert!(matches!(
+            orch.handle_request(DaemonRequest::CreateSnapshot {
+                instance_id: inst1.id.to_string(),
+                name: "clean-farm".into(),
+                description: "Before reroll".into(),
+            })
+            .await,
+            DaemonResponse::SnapshotCreated { .. }
+        ));
+        std::fs::write(
+            paths.instance_dir(inst1.id).join("userdata.qcow2"),
+            b"DIRTY",
+        )
+        .unwrap();
+        assert_eq!(
+            orch.handle_request(DaemonRequest::RestoreSnapshot {
+                instance_id: inst1.id.to_string(),
+                name: "clean-farm".into(),
+            })
+            .await,
+            DaemonResponse::Ok
+        );
+        assert_eq!(
+            std::fs::read(paths.instance_dir(inst1.id).join("userdata.qcow2")).unwrap(),
+            b"V1"
+        );
+
+        let DaemonResponse::BatchResult { succeeded, .. } = orch
+            .handle_request(DaemonRequest::BatchGroupAction {
+                group: "Farm".into(),
+                action: "start".into(),
+                stagger_delay_secs: Some(0),
+            })
+            .await
+        else {
+            panic!("expected BatchResult");
+        };
+        assert_eq!(succeeded.len(), 2);
+
+        let DaemonResponse::TelemetryReport { instances, budget } =
+            orch.handle_request(DaemonRequest::GetTelemetry).await
+        else {
+            panic!("expected TelemetryReport");
+        };
+        assert_eq!(instances.len(), 2);
+        assert!(budget.over_budget && budget.recommend_eco_mode);
+
+        let DaemonResponse::WindowLayout { rects, .. } = orch
+            .handle_request(DaemonRequest::ComputeLayout {
+                preset: "2x2".into(),
+                screen_width: 1920,
+                screen_height: 1080,
+                group: Some("Farm".into()),
+            })
+            .await
+        else {
+            panic!("expected WindowLayout");
+        };
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[1].x, 960);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn daemon_phase7_proportional_sync_sensors_and_virtual_display() {
+        let (root, paths, orch) = make_phase7_orchestrator("p7b");
+        let leader = InstanceConfig::new_default("Leader 1080p", "aosp-15-x86_64", 20);
+        let mut follower = InstanceConfig::new_default("Follower 720p", "aosp-15-x86_64", 21);
+        follower.display.width = 1280;
+        follower.display.height = 720;
+        orch.repo.save_instance(&leader).unwrap();
+        orch.repo.save_instance(&follower).unwrap();
+
+        let mock_leader = Arc::new(cosmodroid_guest_agent::MockAndroidSystem::with_defaults());
+        let mock_follower = Arc::new(cosmodroid_guest_agent::MockAndroidSystem::with_defaults());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let t1 = spawn_mock_guest(
+            paths.runtime_dir.join(format!("guest-{}.sock", leader.id)),
+            Arc::clone(&mock_leader),
+            stop_rx.clone(),
+        );
+        let t2 = spawn_mock_guest(
+            paths
+                .runtime_dir
+                .join(format!("guest-{}.sock", follower.id)),
+            Arc::clone(&mock_follower),
+            stop_rx,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert!(matches!(
+            orch.handle_request(DaemonRequest::ConfigureSync {
+                active: true,
+                leader_id: leader.id.to_string(),
+                follower_ids: vec![follower.id.to_string()],
+                jitter_ms: 0,
+                mirror_keyboard: true,
+                mirror_touch: true,
+                excluded_packages: Vec::new(),
+            })
+            .await,
+            DaemonResponse::SyncStatus { status } if status.active
+        ));
+
+        assert_eq!(
+            orch.handle_request(DaemonRequest::InjectTouchEvents {
+                instance_id: leader.id.to_string(),
+                events: vec![cosmodroid_proto::GuestTouchPoint {
+                    slot: 0,
+                    tracking_id: 1,
+                    x_px: 960,
+                    y_px: 540,
+                    action: cosmodroid_proto::GuestTouchAction::Down,
+                }],
+            })
+            .await,
+            DaemonResponse::Ok
+        );
+        let mirrored = mock_follower.recorded_touch_events().await;
+        assert_eq!((mirrored[0].x_px, mirrored[0].y_px), (640, 360));
+
+        assert_eq!(
+            orch.handle_request(DaemonRequest::SimulateBattery {
+                instance_id: leader.id.to_string(),
+                level_percent: 33,
+                charging: false,
+            })
+            .await,
+            DaemonResponse::Ok
+        );
+        assert_eq!(mock_leader.recorded_battery().await, (33, false));
+
+        let DaemonResponse::SingleAppWindow { window } = orch
+            .handle_request(DaemonRequest::OpenSingleAppWindow {
+                instance_id: leader.id.to_string(),
+                package_name: "org.fdroid.fdroid".into(),
+                width: Some(1280),
+                height: Some(720),
+                dpi: Some(240),
+                pin_shortcut: true,
+            })
+            .await
+        else {
+            panic!("expected SingleAppWindow");
+        };
+        assert!(std::path::Path::new(window.shortcut_path.as_deref().unwrap()).is_file());
+
+        let _ = stop_tx.send(true);
+        t1.await.unwrap().unwrap();
+        t2.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

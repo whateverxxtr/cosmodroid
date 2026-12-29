@@ -1,22 +1,36 @@
 //! Hypervisor backend abstraction (`QEMU/KVM` + `QMP` and `crosvm`), `CoW` `qcow2` disk
-//! management, and runtime GPU backend resolution.
+//! management, per-instance disk snapshots, procfs telemetry, and runtime GPU backend resolution.
 
+pub mod crosvm;
 pub mod disk;
 pub mod gpu;
 pub mod qemu;
 pub mod qmp;
+pub mod snapshots;
+pub mod telemetry;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use cosmodroid_core::{GpuBackend, HypervisorKind, InstanceConfig, InstanceState};
 use thiserror::Error;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
+pub use crosvm::{CrosvmBackend, build_crosvm_args};
 pub use disk::{Qcow2DiskInfo, clone_userdata_cow, ensure_userdata_disk, inspect_disk};
 pub use gpu::{fallback_chain_for, resolve_gpu_backend};
 pub use qemu::{QemuBackend, build_qemu_args};
 pub use qmp::{QmpClient, QmpError, QmpStatus};
+pub use snapshots::{
+    create_snapshot, delete_snapshot, list_snapshots, restore_snapshot, validate_snapshot_name,
+};
+pub use telemetry::{
+    VmTelemetrySample, compute_cpu_percent, parse_proc_stat_cpu_ticks, parse_proc_status_rss_mib,
+    sample_process_telemetry,
+};
 
 /// Errors returned by hypervisor backends and disk managers.
 #[derive(Debug, Error)]
@@ -39,7 +53,7 @@ pub enum HypervisorError {
     #[error("hypervisor exited prematurely ({status}); inspect log at {log_path}")]
     ExitedEarly { status: String, log_path: PathBuf },
 
-    #[error("timed out waiting for hypervisor QMP control socket; inspect log at {log_path}")]
+    #[error("timed out waiting for hypervisor control socket; inspect log at {log_path}")]
     StartupTimeout { log_path: PathBuf },
 
     #[error("QMP error: {0}")]
@@ -79,8 +93,8 @@ pub struct LaunchArtifacts {
     pub resolved_gpu: GpuBackend,
 }
 
-/// Uniform async lifecycle contract implemented by both [`QemuBackend`] (Phase 1)
-/// and `CrosvmBackend` (Phase 7).
+/// Uniform async lifecycle contract implemented by [`QemuBackend`], [`CrosvmBackend`],
+/// and [`MultiHypervisorBackend`].
 #[async_trait]
 pub trait HypervisorBackend: Send + Sync {
     /// Returns which hypervisor engine backs this implementation.
@@ -104,4 +118,129 @@ pub trait HypervisorBackend: Send + Sync {
 
     /// Queries the current lifecycle state of an instance.
     async fn state(&self, instance_id: Uuid) -> Result<InstanceState, HypervisorError>;
+
+    /// Returns the host OS process ID for a running/paused VM (used for `/proc/<pid>` telemetry).
+    async fn pid(&self, _instance_id: Uuid) -> Option<u32> {
+        None
+    }
+}
+
+/// Composite hypervisor router allowing `QEMU` and `crosvm` instances to run side-by-side
+/// and letting individual instances switch engines without restarting the daemon.
+#[derive(Clone)]
+pub struct MultiHypervisorBackend {
+    qemu: Arc<dyn HypervisorBackend>,
+    crosvm: Arc<dyn HypervisorBackend>,
+    active_engines: Arc<Mutex<HashMap<Uuid, HypervisorKind>>>,
+}
+
+impl Default for MultiHypervisorBackend {
+    fn default() -> Self {
+        Self::new(
+            Arc::new(QemuBackend::default()),
+            Arc::new(CrosvmBackend::default()),
+        )
+    }
+}
+
+impl MultiHypervisorBackend {
+    /// Creates a composite hypervisor routing requests to the provided `QEMU` and `crosvm` backends.
+    pub fn new(qemu: Arc<dyn HypervisorBackend>, crosvm: Arc<dyn HypervisorBackend>) -> Self {
+        Self {
+            qemu,
+            crosvm,
+            active_engines: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn backend_for(&self, kind: HypervisorKind) -> &Arc<dyn HypervisorBackend> {
+        match kind {
+            HypervisorKind::Qemu => &self.qemu,
+            HypervisorKind::Crosvm => &self.crosvm,
+        }
+    }
+}
+
+#[async_trait]
+impl HypervisorBackend for MultiHypervisorBackend {
+    fn kind(&self) -> HypervisorKind {
+        HypervisorKind::Qemu
+    }
+
+    async fn start(
+        &self,
+        config: &InstanceConfig,
+        artifacts: &LaunchArtifacts,
+    ) -> Result<(), HypervisorError> {
+        let backend = self.backend_for(config.hypervisor);
+        backend.start(config, artifacts).await?;
+        let mut active = self.active_engines.lock().await;
+        active.insert(config.id, config.hypervisor);
+        Ok(())
+    }
+
+    async fn stop(&self, instance_id: Uuid) -> Result<(), HypervisorError> {
+        let kind = { self.active_engines.lock().await.get(&instance_id).copied() };
+        let res = match kind {
+            Some(k) => self.backend_for(k).stop(instance_id).await,
+            None => match self.qemu.stop(instance_id).await {
+                Ok(()) => Ok(()),
+                Err(HypervisorError::NotRunning(_)) => self.crosvm.stop(instance_id).await,
+                Err(err) => Err(err),
+            },
+        };
+        if res.is_ok() {
+            self.active_engines.lock().await.remove(&instance_id);
+        }
+        res
+    }
+
+    async fn pause(&self, instance_id: Uuid) -> Result<(), HypervisorError> {
+        let kind = self
+            .active_engines
+            .lock()
+            .await
+            .get(&instance_id)
+            .copied()
+            .unwrap_or(HypervisorKind::Qemu);
+        self.backend_for(kind).pause(instance_id).await
+    }
+
+    async fn resume(&self, instance_id: Uuid) -> Result<(), HypervisorError> {
+        let kind = self
+            .active_engines
+            .lock()
+            .await
+            .get(&instance_id)
+            .copied()
+            .unwrap_or(HypervisorKind::Qemu);
+        self.backend_for(kind).resume(instance_id).await
+    }
+
+    async fn state(&self, instance_id: Uuid) -> Result<InstanceState, HypervisorError> {
+        let kind = { self.active_engines.lock().await.get(&instance_id).copied() };
+        if let Some(k) = kind {
+            let st = self.backend_for(k).state(instance_id).await?;
+            if st == InstanceState::Stopped {
+                self.active_engines.lock().await.remove(&instance_id);
+            }
+            return Ok(st);
+        }
+        let qemu_state = self.qemu.state(instance_id).await?;
+        if qemu_state != InstanceState::Stopped {
+            return Ok(qemu_state);
+        }
+        self.crosvm.state(instance_id).await
+    }
+
+    async fn pid(&self, instance_id: Uuid) -> Option<u32> {
+        let kind = { self.active_engines.lock().await.get(&instance_id).copied() };
+        if let Some(k) = kind {
+            return self.backend_for(k).pid(instance_id).await;
+        }
+        if let Some(pid) = self.qemu.pid(instance_id).await {
+            return Some(pid);
+        }
+        self.crosvm.pid(instance_id).await
+    }
 }

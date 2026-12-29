@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use cosmodroid_core::{DeviceProfile, GlobalConfig, ImageManifest, InstanceConfig, Orientation};
 use cosmodroid_doctor::HostReport;
 use cosmodroid_proto::{
-    AppUpdateInfo, InstanceSummary, OverlaySummary, StoreDetailsInfo, StoreSearchSummary,
+    AppUpdateInfo, InstanceSummary, InstanceTelemetry, OverlaySummary, ResourceBudgetInfo,
+    SnapshotSummary, StoreDetailsInfo, StoreSearchSummary, SyncStatusInfo,
 };
 use cosmodroid_store::{CompatibilityBadge, StoreAppDetails, StoreSource};
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,7 @@ pub enum ContextPage {
     CreateInstance,
     AppDetails,
     KeymapperEditor,
+    MultiInstanceManager,
 }
 
 /// Store upstream source filter tabs.
@@ -204,6 +206,45 @@ impl Default for KeymapperUiState {
     }
 }
 
+/// Client-side state backing the Phase 7 Multi-Instance Manager, Telemetry, Sync,
+/// Snapshot, Virtual Sensor, and Single-App Window drawer.
+#[derive(Debug, Clone)]
+pub struct MultiInstanceUiState {
+    pub telemetry: Vec<InstanceTelemetry>,
+    pub budget: Option<ResourceBudgetInfo>,
+    pub sync_status: SyncStatusInfo,
+    pub sync_jitter_ms: u32,
+    pub sync_selected_followers: Vec<Uuid>,
+    pub snapshots: Vec<SnapshotSummary>,
+    pub snapshot_name_draft: String,
+    pub single_app_pkg_draft: String,
+    pub layout_preview_text: Option<String>,
+}
+
+impl Default for MultiInstanceUiState {
+    fn default() -> Self {
+        Self {
+            telemetry: Vec::new(),
+            budget: None,
+            sync_status: SyncStatusInfo {
+                active: false,
+                leader_id: None,
+                follower_ids: Vec::new(),
+                jitter_ms: 0,
+                mirror_keyboard: true,
+                mirror_touch: true,
+                excluded_packages: Vec::new(),
+            },
+            sync_jitter_ms: 25,
+            sync_selected_followers: Vec::new(),
+            snapshots: Vec::new(),
+            snapshot_name_draft: String::new(),
+            single_app_pkg_draft: "org.fdroid.fdroid".into(),
+            layout_preview_text: None,
+        }
+    }
+}
+
 /// Complete client-side view model backing the `libcosmic` application.
 pub struct UiState {
     pub daemon: DaemonConnectionState,
@@ -238,6 +279,7 @@ pub struct UiState {
     pub overlay_kind_index: usize,
     pub offline_bundle_path_draft: String,
     pub keymapper: KeymapperUiState,
+    pub multi: MultiInstanceUiState,
     pub last_toast: Option<String>,
 }
 
@@ -393,6 +435,9 @@ mod tests {
                 recommended_vcpus: 4,
                 recommended_memory_mib: 4096,
                 cosmic_detected: true,
+                crosvm_available: true,
+                crosvm_supports_gfxstream: true,
+                total_host_ram_mib: 16_384,
                 gpus: Vec::new(),
                 checks: Vec::new(),
             },
@@ -426,6 +471,7 @@ mod tests {
             overlay_kind_index: 0,
             offline_bundle_path_draft: String::new(),
             keymapper: KeymapperUiState::default(),
+            multi: MultiInstanceUiState::default(),
             last_toast: None,
         }
     }
