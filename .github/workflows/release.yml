@@ -66,17 +66,20 @@ jobs:
           cat dist/SHA256SUMS
 
       - name: Optional Ed25519 sign SHA256SUMS
-        if: ${{ secrets.COSMODROID_RELEASE_SIGNING_KEY_HEX != '' }}
         env:
           SIGNING_KEY_HEX: ${{ secrets.COSMODROID_RELEASE_SIGNING_KEY_HEX }}
         run: |
-          python3 -c '
+          if [[ -n "${SIGNING_KEY_HEX:-}" ]]; then
+            python3 -c '
           import os, pathlib
           from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
           key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(os.environ["SIGNING_KEY_HEX"].strip()))
           sig = key.sign(pathlib.Path("dist/SHA256SUMS").read_bytes())
           pathlib.Path("dist/SHA256SUMS.sig").write_text(sig.hex() + "\n")
           '
+          else
+            echo "COSMODROID_RELEASE_SIGNING_KEY_HEX secret not set; skipping optional Ed25519 signature."
+          fi
 
       - name: Publish GitHub Release
         env:
