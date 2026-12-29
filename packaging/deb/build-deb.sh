@@ -5,8 +5,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VERSION="${1:-1.0.0}"
-BIN_DIR="${2:-${ROOT_DIR}/target/release}"
-OUT_DIR="${3:-${ROOT_DIR}/dist}"
+BIN_DIR="$(cd "${2:-${ROOT_DIR}/target/release}" && pwd)"
+OUT_DIR_RAW="${3:-${ROOT_DIR}/dist}"
+mkdir -p "${OUT_DIR_RAW}"
+OUT_DIR="$(cd "${OUT_DIR_RAW}" && pwd)"
 
 ARCH_RAW="$(uname -m)"
 case "${ARCH_RAW}" in

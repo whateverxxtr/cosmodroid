@@ -168,7 +168,7 @@ pub fn import_backup(
 
     for idx in 0..zip.len() {
         let mut entry = zip.by_index(idx)?;
-        let entry_name = entry.name().to_string();
+        let entry_name = entry.name()?.into_owned();
         if entry_name == "backup-manifest.json" || entry.is_dir() {
             continue;
         }

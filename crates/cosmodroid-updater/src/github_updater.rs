@@ -469,7 +469,8 @@ fn extract_zip_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), Update
     let mut zip = ZipArchive::new(file)?;
     for idx in 0..zip.len() {
         let mut entry = zip.by_index(idx)?;
-        let rel = validate_relative_archive_path(entry.name())?;
+        let entry_name = entry.name()?;
+        let rel = validate_relative_archive_path(&entry_name)?;
         let out_path = dest_dir.join(rel);
         if entry.is_dir() {
             fs::create_dir_all(&out_path)?;

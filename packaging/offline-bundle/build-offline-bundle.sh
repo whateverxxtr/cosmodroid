@@ -24,6 +24,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+mkdir -p "${OUT_DIR}"
+BIN_DIR="$(cd "${BIN_DIR}" && pwd)"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
+if [[ -n "${EROFS_DIR}" ]]; then
+  EROFS_DIR="$(cd "${EROFS_DIR}" && pwd)"
+fi
+
 STAGE="$(mktemp -d)"
 trap 'rm -rf "${STAGE}"' EXIT
 

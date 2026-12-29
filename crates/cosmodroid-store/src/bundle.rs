@@ -84,9 +84,9 @@ pub fn unpack_package_bundle(
             .map_err(|err| StoreError::InvalidBundle(format!("failed reading zip entry: {err}")))?;
 
         let Some(rel_path) = entry.enclosed_name() else {
+            let raw = entry.name().unwrap_or(std::borrow::Cow::Borrowed("?"));
             return Err(StoreError::InvalidBundle(format!(
-                "unsafe path traversal detected in archive entry '{}'",
-                entry.name()
+                "unsafe path traversal detected in archive entry '{raw}'"
             )));
         };
 

@@ -10,10 +10,15 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; no drop-in replacement across transitive workspace deps yet" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend only; CosmoDroid does not enable the unstable avx512 backend" },
+]
 
 [licenses]
 version = 2
 confidence-threshold = 0.8
+unused-allowed-license = "allow"
 allow = [
     "MIT",
     "Apache-2.0",
@@ -28,11 +33,47 @@ allow = [
     "GPL-3.0-or-later",
     "LGPL-3.0-or-later",
     "CC0-1.0",
+    "Unlicense",
+    "CDLA-Permissive-2.0",
 ]
+
+# Sub-crates inside upstream libcosmic (MPL-2.0) and iced/window_clipboard (MIT)
+# git workspaces inherit their parent repository LICENSE without repeating `license`
+# in each nested Cargo.toml.
+[[licenses.clarify]]
+crate = "cosmic-config"
+expression = "MPL-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "cosmic-config-derive"
+expression = "MPL-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "cosmic-theme"
+expression = "MPL-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "iced_accessibility"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "dnd"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "mime"
+expression = "MIT"
+license-files = []
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

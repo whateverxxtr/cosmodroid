@@ -253,7 +253,7 @@ mod tests {
         let mut names = Vec::new();
         for i in 0..archive.len() {
             let mut f = archive.by_index(i).unwrap();
-            names.push(f.name().to_string());
+            names.push(f.name().unwrap().into_owned());
             let mut body = String::new();
             f.read_to_string(&mut body).unwrap();
             assert!(!body.contains("TOP_SECRET"));
