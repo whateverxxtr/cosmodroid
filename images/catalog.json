@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "images": [
+    {
+      "id": "bliss-os-16-x86_64",
+      "name": "Bliss OS 16.9.7 FOSS (Android 13 x86_64 + microG)",
+      "android_api_level": 33,
+      "android_version": "13",
+      "release_version": "16.9.7",
+      "channel": "stable",
+      "primary_abi": "x86_64",
+      "supports_16k_pages": false,
+      "published_at": "2024-10-11T00:00:00Z",
+      "artifacts": [
+        {
+          "role": "boot_iso",
+          "filename": "Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso",
+          "download_url": "https://sourceforge.net/projects/blissos-x86/files/Official/BlissOS16/FOSS/Generic/Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso/download",
+          "sha256": "735cb962ec6bd92b62eb82a812831a38d79a0dfdf12b7973d2d0f7ab001ba68e",
+          "compressed_bytes": 2342518784,
+          "uncompressed_bytes": 2342518784
+        }
+      ]
+    }
+  ]
+}

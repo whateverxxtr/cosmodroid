@@ -63,24 +63,24 @@ Baştan sona **Rust** ve **COSMIC (`libcosmic` 1.0)** ile geliştirilen CosmoDro
 ### Sistem Gereksinimleri
 - **64-bit Linux** (Pop!_OS / COSMIC, Ubuntu 24.04+, Fedora, Arch vb.)
 - BIOS/UEFI'de açık donanım sanallaştırma (**Intel VT-x** veya **AMD-V**)
-- Sanallaştırma motoru olarak `qemu-system-x86` *(veya NVIDIA için `crosvm`)*
+- Sanallaştırma motoru olarak `qemu-system-x86` ve `qemu-system-gui` *(veya NVIDIA için `crosvm`)*
 
 ---
 
 ### Seçenek 1 — Pop!_OS / Ubuntu / Debian (`.deb` — En Kolay ⭐)
 
-1. [**GitHub Releases**](https://github.com/whateverxxtr/cosmodroid/releases/latest) sayfasından `cosmodroid_1.0.0_amd64.deb` dosyasını indirin (veya terminalden tek komutla çekin):
+1. [**GitHub Releases**](https://github.com/whateverxxtr/cosmodroid/releases/latest) sayfasından `cosmodroid_1.0.1_amd64.deb` dosyasını indirin (veya terminalden tek komutla çekin):
    ```bash
-   curl -LO https://github.com/whateverxxtr/cosmodroid/releases/latest/download/cosmodroid_1.0.0_amd64.deb
-   sudo apt install ./cosmodroid_1.0.0_amd64.deb
+   curl -LO https://github.com/whateverxxtr/cosmodroid/releases/latest/download/cosmodroid_1.0.1_amd64.deb
+   sudo apt install ./cosmodroid_1.0.1_amd64.deb qemu-system-x86 qemu-system-gui qemu-utils
    ```
 2. Kullanıcı servisini ve KVM izinlerini tek seferde ayarlayın:
    ```bash
-   cosmodroid setup --apply-user
    cosmodroid setup --print-privileged-fix | bash
+   systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR
    systemctl --user daemon-reload && systemctl --user enable --now cosmodroid-daemon.service
    ```
-3. Uygulama menünüzden **CosmoDroid**'i açın *(veya terminalden `cosmodroid-ui` yazın)* — bitti!
+3. Uygulama menünüzden **CosmoDroid**'i açın *(veya terminalden `cosmodroid-ui` yazın)* — ilk açılışta **Bliss OS 16 FOSS (Android 13 + microG)** imajını tek tıkla indirip hemen başlatabilirsiniz!
 
 > **Not:** `kvm` / `render` grubuna yeni eklendiyseniz izinlerin geçerli olması için oturumu bir kez kapatıp açın.
 

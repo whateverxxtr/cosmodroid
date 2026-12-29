@@ -150,7 +150,8 @@ pub async fn build_release_bundle(
 }
 
 /// Imports an **Offline All-in-One `EROFS` Bundle** directory (`manifest.json` + either raw or
-/// `.zst` artifacts) into `paths.image_dir(&manifest.id)` and verifies every `SHA-256` digest.
+/// `.zst` artifacts) OR a single bootable `x86_64` Android `.iso` image file into
+/// `paths.image_dir(&manifest.id)` and verifies `SHA-256` integrity.
 pub async fn import_offline_bundle(
     paths: &CosmoDroidPaths,
     bundle_dir: &Path,
@@ -158,13 +159,27 @@ pub async fn import_offline_bundle(
     import_offline_bundle_verified(paths, bundle_dir, None).await
 }
 
-/// Imports an **Offline All-in-One `EROFS` Bundle**, optionally verifying its detached `Ed25519`
-/// signature (`manifest.json.sig`) against `public_key_or_path` before unpacking any files.
+/// Imports an **Offline All-in-One `EROFS` Bundle** directory (optionally verifying its detached
+/// `Ed25519` signature `manifest.json.sig`) OR a single bootable `x86_64` Android `.iso` file.
 pub async fn import_offline_bundle_verified(
     paths: &CosmoDroidPaths,
     bundle_dir: &Path,
     public_key_or_path: Option<&str>,
 ) -> Result<ImageManifest, ImageError> {
+    if bundle_dir.is_file()
+        && bundle_dir
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+    {
+        if public_key_or_path.is_some() {
+            return Err(ImageError::SignatureInvalid(
+                "detached Ed25519 signatures require a bundle directory containing manifest.json.sig"
+                    .into(),
+            ));
+        }
+        return import_single_iso_image(paths, bundle_dir).await;
+    }
+
     let manifest_path = bundle_dir.join("manifest.json");
     if !manifest_path.is_file() {
         return Err(ImageError::MissingArtifact(manifest_path));
@@ -384,6 +399,93 @@ fn decompress_file_zstd(src: &Path, dst: &Path) -> Result<(), ImageError> {
     Ok(())
 }
 
+async fn import_single_iso_image(
+    paths: &CosmoDroidPaths,
+    iso_path: &Path,
+) -> Result<ImageManifest, ImageError> {
+    let filename = iso_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ImageError::MissingArtifact(iso_path.to_path_buf()))?
+        .to_string();
+    let stem = iso_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("android-iso");
+    let slug = sanitize_image_slug(stem);
+
+    let target_dir = paths.image_dir(&slug);
+    tokio::fs::create_dir_all(&target_dir)
+        .await
+        .map_err(|source| ImageError::Io {
+            path: target_dir.clone(),
+            source,
+        })?;
+
+    let dst_iso = target_dir.join(&filename);
+    if dst_iso != iso_path {
+        tokio::fs::copy(iso_path, &dst_iso)
+            .await
+            .map_err(|source| ImageError::Io {
+                path: dst_iso.clone(),
+                source,
+            })?;
+    }
+
+    let size_bytes = tokio::fs::metadata(&dst_iso)
+        .await
+        .map_err(|source| ImageError::Io {
+            path: dst_iso.clone(),
+            source,
+        })?
+        .len();
+    let sha256 = compute_sha256_file(&dst_iso).await?;
+
+    let manifest = ImageManifest {
+        id: slug,
+        name: format!("Local Android ISO ({stem})"),
+        android_api_level: 33,
+        android_version: "13".into(),
+        release_version: Version::new(1, 0, 0),
+        channel: ImageChannel::Stable,
+        primary_abi: AndroidAbi::X86_64,
+        supports_16k_pages: false,
+        published_at: Utc::now(),
+        artifacts: vec![ImageArtifact {
+            role: ArtifactRole::BootIso,
+            filename,
+            download_url: format!("file://{}", dst_iso.display()),
+            sha256,
+            compressed_bytes: size_bytes,
+            uncompressed_bytes: size_bytes,
+        }],
+    };
+
+    write_json_atomic(&target_dir.join("manifest.json"), &manifest)?;
+    Ok(manifest)
+}
+
+fn sanitize_image_slug(raw: &str) -> String {
+    let mut slug = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "local-android-iso".into()
+    } else {
+        trimmed
+    }
+}
+
 fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), ImageError> {
     let body = serde_json::to_vec_pretty(value).map_err(|err| ImageError::ManifestParse {
         path: path.to_path_buf(),
@@ -463,8 +565,33 @@ mod tests {
 
         let mgr = HttpImageManager::new(paths).unwrap();
         let boot = mgr.resolve_boot_files("aosp-15-x86_64").unwrap();
+        assert!(boot.boot_iso_path.is_none());
         assert!(boot.system_erofs_path.is_file());
         assert!(boot.vendor_erofs_path.is_file());
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn imports_single_bootable_iso_file_and_resolves_boot_files() {
+        let root = std::env::temp_dir().join(format!("cd-iso-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let src_iso = root.join("Bliss-v16.9.7-FOSS.iso");
+        tokio::fs::write(&src_iso, b"fake-bootable-android-iso-bytes")
+            .await
+            .unwrap();
+
+        let paths = CosmoDroidPaths::under_root(root.join("installed"));
+        paths.ensure_all().unwrap();
+        let imported = import_offline_bundle(&paths, &src_iso).await.unwrap();
+        assert_eq!(imported.id, "bliss-v16-9-7-foss");
+        assert_eq!(imported.artifacts.len(), 1);
+        assert_eq!(imported.artifacts[0].role, ArtifactRole::BootIso);
+
+        let mgr = HttpImageManager::new(paths.clone()).unwrap();
+        let boot = mgr.resolve_boot_files(&imported.id).unwrap();
+        assert!(boot.boot_iso_path.as_deref().is_some_and(Path::is_file));
+        verify_installed_image(&paths, &imported).await.unwrap();
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

@@ -1,10 +1,10 @@
-# Maintainer: CosmoDroid Contributors <https://github.com/cosmodroid/cosmodroid>
+# Maintainer: CosmoDroid Contributors <https://github.com/whateverxxtr/cosmodroid>
 pkgname=cosmodroid
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=1
 pkgdesc='COSMIC-native, KVM + VirtIO-GPU Android emulator and gaming platform for Linux'
 arch=('x86_64' 'aarch64')
-url='https://github.com/cosmodroid/cosmodroid'
+url='https://github.com/whateverxxtr/cosmodroid'
 license=('GPL-3.0-or-later')
 depends=('wayland' 'libxkbcommon' 'hicolor-icon-theme')
 makedepends=('cargo' 'clang' 'pkgconf')

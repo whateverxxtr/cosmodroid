@@ -84,41 +84,7 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
         .align_x(Alignment::Center);
 
     if state.viewport.show_fps_hud {
-        let sync_tag = if state.multi.sync_status.active {
-            format!(
-                "Sync: {} takipçi",
-                state.multi.sync_status.follower_ids.len()
-            )
-        } else {
-            "Sync: Kapalı".into()
-        };
-        let hud = widget::row::with_capacity(5)
-            .push(widget::text::caption(format!(
-                "Aktarım: {}",
-                state.viewport.transport.label()
-            )))
-            .push(widget::text::caption(format!(
-                "FPS: {:.1} ({:.1} ms)",
-                state.viewport.fps, state.viewport.frame_time_ms
-            )))
-            .push(widget::text::caption(format!(
-                "Yön: {}",
-                match state.viewport.orientation {
-                    Orientation::Landscape => "Yatay",
-                    Orientation::Portrait => "Dikey",
-                }
-            )))
-            .push(widget::text::caption(sync_tag))
-            .push(widget::text::caption(format!(
-                "Keymapper: {}",
-                if state.viewport.show_keymap_overlay {
-                    "Açık"
-                } else {
-                    "Kapalı"
-                }
-            )))
-            .spacing(sp.space_m);
-        content = content.push(hud);
+        content = content.push(build_viewport_hud(state));
     }
 
     if let Some(inst) = active {
@@ -137,7 +103,12 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
             .push(widget::text::body(&state.viewport.status_banner));
 
         if let Some(sock) = &state.viewport.display_socket {
-            content = content.push(widget::text::caption(format!("D-Bus GL Soketi: {sock}")));
+            let label = if sock == "native-window" {
+                "Ekran Modu: Yerel QEMU/Wayland Penceresi (donanım hızlandırmalı)".to_string()
+            } else {
+                format!("D-Bus GL Soketi: {sock}")
+            };
+            content = content.push(widget::text::caption(label));
         }
 
         let controls = widget::row::with_capacity(6)
@@ -175,6 +146,45 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
         .align_y(Vertical::Center)
         .padding(sp.space_l)
         .class(cosmic::style::Container::Card)
+        .into()
+}
+
+fn build_viewport_hud(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
+    let sync_tag = if state.multi.sync_status.active {
+        format!(
+            "Sync: {} takipçi",
+            state.multi.sync_status.follower_ids.len()
+        )
+    } else {
+        "Sync: Kapalı".into()
+    };
+    widget::row::with_capacity(5)
+        .push(widget::text::caption(format!(
+            "Aktarım: {}",
+            state.viewport.transport.label()
+        )))
+        .push(widget::text::caption(format!(
+            "FPS: {:.1} ({:.1} ms)",
+            state.viewport.fps, state.viewport.frame_time_ms
+        )))
+        .push(widget::text::caption(format!(
+            "Yön: {}",
+            match state.viewport.orientation {
+                Orientation::Landscape => "Yatay",
+                Orientation::Portrait => "Dikey",
+            }
+        )))
+        .push(widget::text::caption(sync_tag))
+        .push(widget::text::caption(format!(
+            "Keymapper: {}",
+            if state.viewport.show_keymap_overlay {
+                "Açık"
+            } else {
+                "Kapalı"
+            }
+        )))
+        .spacing(sp.space_m)
         .into()
 }
 

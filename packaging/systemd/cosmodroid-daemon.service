@@ -1,6 +1,6 @@
 [Unit]
 Description=CosmoDroid Android VM Orchestrator Daemon
-Documentation=https://github.com/cosmodroid/cosmodroid
+Documentation=https://github.com/whateverxxtr/cosmodroid
 After=graphical-session.target pipewire.service
 
 [Service]
@@ -9,6 +9,7 @@ ExecStart=%h/.local/bin/cosmodroid-daemon
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=info
+PassEnvironment=WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR
 
 [Install]
 WantedBy=graphical-session.target

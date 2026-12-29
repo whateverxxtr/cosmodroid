@@ -42,9 +42,15 @@ pub fn print_hypervisor_dry_run(
 
     let img_dir = paths.image_dir(&instance.image_id);
     let inst_dir = paths.instance_dir(instance.id);
-    let api_level = HttpImageManager::new(paths.clone())
-        .and_then(|mgr| mgr.load_installed_manifest(&instance.image_id))
+    let img_mgr = HttpImageManager::new(paths.clone()).ok();
+    let api_level = img_mgr
+        .as_ref()
+        .and_then(|mgr| mgr.load_installed_manifest(&instance.image_id).ok())
         .map_or(instance.device_profile.sdk_version, |m| m.android_api_level);
+    let boot_iso_path = img_mgr
+        .as_ref()
+        .and_then(|mgr| mgr.resolve_boot_files(&instance.image_id).ok())
+        .and_then(|b| b.boot_iso_path);
     let overlay_erofs_mounts = OverlayManager::new(paths.clone())
         .and_then(|mgr| mgr.compatible_overlays_for(api_level, &instance.disabled_overlays))
         .unwrap_or_default()
@@ -61,16 +67,21 @@ pub fn print_hypervisor_dry_run(
         initrd_path: img_dir.join("initrd.img"),
         system_erofs_path: img_dir.join("system.erofs"),
         vendor_erofs_path: img_dir.join("vendor.erofs"),
+        boot_iso_path: boot_iso_path.clone(),
         userdata_disk_path: inst_dir.join("userdata.qcow2"),
         overlay_erofs_mounts,
         qmp_socket_path: ctrl_socket,
-        display_dbus_addr: Some(format!(
-            "unix:path={}",
-            paths
-                .runtime_dir
-                .join(format!("display-{}.sock", instance.id))
-                .display()
-        )),
+        display_dbus_addr: if boot_iso_path.is_some() {
+            None
+        } else {
+            Some(format!(
+                "unix:path={}",
+                paths
+                    .runtime_dir
+                    .join(format!("display-{}.sock", instance.id))
+                    .display()
+            ))
+        },
         virtiofs_socket_path: None,
         passt_socket_path: None,
         resolved_gpu,

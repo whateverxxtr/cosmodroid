@@ -476,7 +476,8 @@ impl CosmoDroidApp {
     pub(crate) fn spawn_import_offline_image(&mut self) -> Task<cosmic::Action<Message>> {
         let bundle_dir = self.state.offline_bundle_path_draft.trim().to_string();
         if bundle_dir.is_empty() {
-            self.state.last_toast = Some("Önce çevrimdışı EROFS klasör yolunu girin.".into());
+            self.state.last_toast =
+                Some("Önce bir .iso dosyası veya çevrimdışı EROFS klasör yolu girin.".into());
             return Task::none();
         }
         let socket = self.paths.daemon_socket();
@@ -493,7 +494,7 @@ impl CosmoDroidApp {
                         .map_err(|e| e.to_string())?
                     {
                         DaemonResponse::Ok => {
-                            Ok("Çevrimdışı EROFS imajı doğrulandı ve kuruldu.".into())
+                            Ok("Yerel Android imajı SHA-256 ile doğrulandı ve kuruldu.".into())
                         }
                         DaemonResponse::Error { message, .. } => Err(message),
                         other => Err(format!("beklenmeyen yanıt: {other:?}")),
@@ -504,7 +505,7 @@ impl CosmoDroidApp {
                         .await
                         .map_err(|e| e.to_string())?;
                 Ok(format!(
-                    "Çevrimdışı imaj '{}' doğrulandı ve kuruldu.",
+                    "Yerel Android imajı '{}' doğrulandı ve kuruldu.",
                     manifest.id
                 ))
             },

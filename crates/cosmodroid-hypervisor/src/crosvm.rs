@@ -276,6 +276,12 @@ pub fn build_crosvm_args(
         .validate()
         .map_err(|e| HypervisorError::InvalidConfig(e.to_string()))?;
 
+    if artifacts.boot_iso_path.is_some() {
+        return Err(HypervisorError::InvalidConfig(
+            "crosvm requires direct-boot EROFS images; set this instance's hypervisor to 'qemu' to boot an Android .iso image".into(),
+        ));
+    }
+
     let cmdline = build_android_kernel_cmdline(config, artifacts);
     let mut args = vec![
         "run".into(),
@@ -378,6 +384,7 @@ mod tests {
             initrd_path: PathBuf::from("/images/initrd.img"),
             system_erofs_path: PathBuf::from("/images/system.erofs"),
             vendor_erofs_path: PathBuf::from("/images/vendor.erofs"),
+            boot_iso_path: None,
             userdata_disk_path: PathBuf::from("/instances/1/userdata.qcow2"),
             overlay_erofs_mounts: vec![OverlayMount {
                 id: "microg".into(),

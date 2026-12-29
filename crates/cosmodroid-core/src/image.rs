@@ -60,7 +60,7 @@ impl ImageChannel {
     }
 }
 
-/// Functional role of each file in a downloadable `EROFS` Android image bundle.
+/// Functional role of each file in a downloadable Android image bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactRole {
@@ -72,6 +72,8 @@ pub enum ArtifactRole {
     BootKernel,
     /// Initial ramdisk (`initrd.img`) mounting EROFS partitions and overlay userdata.
     Initrd,
+    /// Bootable `x86_64` Android Live/Installer `.iso` image (e.g. Bliss OS FOSS).
+    BootIso,
 }
 
 /// Single verifiable file inside an Android image release bundle.

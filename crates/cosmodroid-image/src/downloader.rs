@@ -3,11 +3,12 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cosmodroid_core::{ArtifactRole, CosmoDroidPaths, ImageArtifact, ImageChannel, ImageManifest};
 use futures_util::StreamExt;
-use reqwest::header::RANGE;
+use reqwest::header::{CONTENT_TYPE, RANGE};
 use reqwest::{Client, StatusCode};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -17,8 +18,12 @@ use tracing::{info, warn};
 
 use crate::{DownloadProgress, ImageError, ImageManager, compute_sha256_file};
 
-/// Default remote catalog URL for official `CosmoDroid` `EROFS` releases.
-pub const DEFAULT_CATALOG_URL: &str = "https://releases.cosmodroid.org/images/v1/catalog.json";
+/// Default remote catalog URL for official `CosmoDroid` Android image releases.
+pub const DEFAULT_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/whateverxxtr/cosmodroid/main/images/catalog.json";
+
+/// Default Android system image identifier in [`DEFAULT_CATALOG_URL`].
+pub const DEFAULT_IMAGE_ID: &str = "bliss-os-16-x86_64";
 
 /// Optional environment variable overriding [`DEFAULT_CATALOG_URL`] for local mirrors or testing.
 pub const CATALOG_URL_ENV: &str = "COSMODROID_IMAGE_CATALOG";
@@ -30,7 +35,7 @@ pub struct ImageCatalog {
     pub images: Vec<ImageManifest>,
 }
 
-/// Summary of an available incremental update for a locally installed Android `EROFS` image.
+/// Summary of an available incremental update for a locally installed Android image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageUpdateInfo {
     pub image_id: String,
@@ -43,13 +48,17 @@ pub struct ImageUpdateInfo {
     pub incremental_download_bytes: u64,
 }
 
-/// Resolved local paths of the four core boot artifacts for an installed image.
+/// Resolved local paths of boot artifacts for an installed image (either a bootable `x86_64`
+/// `.iso` or a 4-file direct-boot `EROFS` bundle).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledBootFiles {
     pub kernel_path: PathBuf,
     pub initrd_path: PathBuf,
     pub system_erofs_path: PathBuf,
     pub vendor_erofs_path: PathBuf,
+    /// Present when the installed image boots from a single `x86_64` Android `.iso`
+    /// (e.g. Bliss OS FOSS) paired with a persistent `userdata.qcow2` disk.
+    pub boot_iso_path: Option<PathBuf>,
 }
 
 /// Production [`ImageManager`] backed by `reqwest` (`rustls`), streaming `zstd`, and `SHA-256`.
@@ -194,10 +203,30 @@ impl HttpImageManager {
         })
     }
 
-    /// Resolves `kernel`, `initrd`, `system.erofs`, and `vendor.erofs` paths for an installed image.
+    /// Resolves boot files for an installed image: either a single bootable `x86_64` `.iso`
+    /// (`ArtifactRole::BootIso`) or the four direct-boot `EROFS` artifacts (`kernel`, `initrd`,
+    /// `system.erofs`, `vendor.erofs`).
     pub fn resolve_boot_files(&self, image_id: &str) -> Result<InstalledBootFiles, ImageError> {
         let manifest = self.load_installed_manifest(image_id)?;
         let dir = self.paths.image_dir(image_id);
+
+        if let Some(iso_artifact) = manifest
+            .artifacts
+            .iter()
+            .find(|a| a.role == ArtifactRole::BootIso)
+        {
+            let iso_path = dir.join(&iso_artifact.filename);
+            if !iso_path.is_file() {
+                return Err(ImageError::MissingArtifact(iso_path));
+            }
+            return Ok(InstalledBootFiles {
+                kernel_path: PathBuf::new(),
+                initrd_path: PathBuf::new(),
+                system_erofs_path: PathBuf::new(),
+                vendor_erofs_path: PathBuf::new(),
+                boot_iso_path: Some(iso_path),
+            });
+        }
 
         let find_role = |role: ArtifactRole| -> Result<PathBuf, ImageError> {
             let artifact = manifest
@@ -220,6 +249,7 @@ impl HttpImageManager {
             initrd_path: find_role(ArtifactRole::Initrd)?,
             system_erofs_path: find_role(ArtifactRole::SystemErofs)?,
             vendor_erofs_path: find_role(ArtifactRole::VendorErofs)?,
+            boot_iso_path: None,
         })
     }
 
@@ -323,12 +353,7 @@ impl HttpImageManager {
             decompress_zstd_file(&part_path, &staging_path).await?;
             let _ = tokio::fs::remove_file(&part_path).await;
         } else {
-            tokio::fs::rename(&part_path, &staging_path)
-                .await
-                .map_err(|source| ImageError::Io {
-                    path: staging_path.clone(),
-                    source,
-                })?;
+            move_file_with_fallback(&part_path, &staging_path).await?;
         }
 
         let actual = compute_sha256_file(&staging_path).await?;
@@ -376,6 +401,17 @@ impl HttpImageManager {
             .await
             .map_err(|e| ImageError::Http(e.to_string()))?;
 
+        if resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
+        {
+            return Err(ImageError::Http(format!(
+                "mirror returned HTML page instead of binary image for {url}"
+            )));
+        }
+
         let (mut file, mut downloaded) = match resp.status() {
             StatusCode::PARTIAL_CONTENT if existing_len > 0 => {
                 let f = tokio::fs::OpenOptions::new()
@@ -413,6 +449,10 @@ impl HttpImageManager {
             .content_length()
             .map_or(artifact.compressed_bytes, |len| downloaded + len);
 
+        emit_progress(progress_tx, &artifact.filename, downloaded, total_bytes);
+        let mut last_emit = Instant::now();
+        let emit_interval = Duration::from_millis(200);
+
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| ImageError::Http(e.to_string()))?;
@@ -423,9 +463,13 @@ impl HttpImageManager {
                     source,
                 })?;
             downloaded = downloaded.saturating_add(chunk.len() as u64);
-            emit_progress(progress_tx, &artifact.filename, downloaded, total_bytes);
+            if downloaded >= total_bytes || last_emit.elapsed() >= emit_interval {
+                emit_progress(progress_tx, &artifact.filename, downloaded, total_bytes);
+                last_emit = Instant::now();
+            }
         }
 
+        emit_progress(progress_tx, &artifact.filename, downloaded, total_bytes);
         file.flush().await.map_err(|source| ImageError::Io {
             path: part_path.to_path_buf(),
             source,
@@ -515,6 +559,20 @@ fn emit_progress(
             total_bytes,
         });
     }
+}
+
+async fn move_file_with_fallback(src: &Path, dst: &Path) -> Result<(), ImageError> {
+    if tokio::fs::rename(src, dst).await.is_ok() {
+        return Ok(());
+    }
+    tokio::fs::copy(src, dst)
+        .await
+        .map_err(|source| ImageError::Io {
+            path: dst.to_path_buf(),
+            source,
+        })?;
+    let _ = tokio::fs::remove_file(src).await;
+    Ok(())
 }
 
 async fn decompress_zstd_file(src: &Path, dst: &Path) -> Result<(), ImageError> {
@@ -787,6 +845,51 @@ mod tests {
             .count();
         assert_eq!(system_hits, 1);
         assert_eq!(v2_hits, 1);
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn parses_repo_catalog_and_downloads_boot_iso_manifest() {
+        let repo_catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images/catalog.json");
+        let root = std::env::temp_dir().join(format!("cosmodroid-iso-cat-{}", Uuid::new_v4()));
+        let paths = CosmoDroidPaths::under_root(&root);
+
+        let cat_mgr = HttpImageManager::with_catalog_url(
+            paths.clone(),
+            repo_catalog.to_string_lossy().to_string(),
+        )
+        .unwrap();
+        let catalog = cat_mgr.fetch_catalog().await.unwrap();
+        let default_img = catalog
+            .iter()
+            .find(|m| m.id == DEFAULT_IMAGE_ID)
+            .expect("repository catalog must include DEFAULT_IMAGE_ID");
+        assert_eq!(default_img.channel, ImageChannel::Stable);
+        assert!(
+            default_img
+                .artifacts
+                .iter()
+                .any(|a| a.role == ArtifactRole::BootIso)
+        );
+
+        let iso_payload = b"cosmodroid-mock-bliss-os-iso-image".repeat(64);
+        let iso_hash = hex::encode(Sha256::digest(&iso_payload));
+        let (base_url, _hits) =
+            spawn_mock_http_server(vec![("/bliss.iso/download".into(), iso_payload.clone())]).await;
+
+        let mut test_manifest = default_img.clone();
+        test_manifest.artifacts[0].download_url = format!("{base_url}/bliss.iso/download");
+        test_manifest.artifacts[0].sha256 = iso_hash;
+        test_manifest.artifacts[0].compressed_bytes = iso_payload.len() as u64;
+        test_manifest.artifacts[0].uncompressed_bytes = iso_payload.len() as u64;
+
+        cat_mgr
+            .ensure_image_installed(&test_manifest)
+            .await
+            .unwrap();
+        let boot = cat_mgr.resolve_boot_files(DEFAULT_IMAGE_ID).unwrap();
+        assert!(boot.boot_iso_path.as_deref().is_some_and(Path::is_file));
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

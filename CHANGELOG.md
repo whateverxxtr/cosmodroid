@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-29
+
+### Fixed & Added — Live Android Image Catalog, Bootable `.iso` Support & Native COSMIC/Wayland QEMU Window
+- Hosted a live `images/catalog.json` directly in `whateverxxtr/cosmodroid` and updated `DEFAULT_CATALOG_URL` from the unhosted placeholder domain to `https://raw.githubusercontent.com/whateverxxtr/cosmodroid/main/images/catalog.json`, shipping official SHA-256 verified **Bliss OS 16.9.7 FOSS (Android 13 x86_64 + microG)** out of the box.
+- Added `ArtifactRole::BootIso`, single `.iso` local import (`import_offline_bundle` now accepts both a standalone `.iso` file and an `EROFS` bundle directory), cross-filesystem download staging fallback (`EXDEV`), HTML mirror guard, and throttled download progress broadcasts.
+- Upgraded `QemuBackend` with full bootable `.iso` + persistent CoW `userdata.qcow2` (`-boot order=cd,menu=on`, `virtio-vga-gl`/`virtio-vga`, USB tablet/keyboard, HDA audio) and runtime probing of `qemu-system-x86_64` display (`gtk`/`sdl`), audio (`pipewire`/`pa`/`alsa`), GPU (`virtio-vga-gl`/`venus`/`rutabaga`), `/dev/vhost-vsock` availability, Wayland socket auto-detection for `systemd --user` services, and `qemu.log` tail diagnostics on early exit.
+- Fixed Debian `.deb` packaging so `/usr/lib/systemd/user/cosmodroid-daemon.service` invokes `/usr/bin/cosmodroid-daemon` with `PassEnvironment=WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR` and recommends `qemu-system-gui`.
+- Updated `cosmodroid-ui` Library, Onboarding Wizard, and Create Instance drawer to download Bliss OS 16 FOSS in one click and let users select any installed `.iso` or `EROFS` image.
+
 ## [1.0.0] - 2026-12-29
 
 ### Added — Phase 8 (v1.0.0 Release, GitHub Releases Self-Updater, Packaging, COSMIC Onboarding Wizard, Support Bundles, Backups & Benchmarks)

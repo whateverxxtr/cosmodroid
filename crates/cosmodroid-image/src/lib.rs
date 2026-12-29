@@ -19,8 +19,8 @@ pub use builder::{
     import_offline_bundle_verified,
 };
 pub use downloader::{
-    CATALOG_URL_ENV, DEFAULT_CATALOG_URL, HttpImageManager, ImageCatalog, ImageUpdateInfo,
-    InstalledBootFiles,
+    CATALOG_URL_ENV, DEFAULT_CATALOG_URL, DEFAULT_IMAGE_ID, HttpImageManager, ImageCatalog,
+    ImageUpdateInfo, InstalledBootFiles,
 };
 pub use overlay::{
     OverlayInstallSpec, OverlayManager, OverlayRecord, overlay_kind_code, parse_overlay_kind,

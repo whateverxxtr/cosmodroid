@@ -191,10 +191,10 @@ fn step_gpu_hypervisor(state: &UiState) -> Element<'_, Message> {
 fn step_android_image(state: &UiState) -> Element<'_, Message> {
     let sp = cosmic::theme::spacing();
     let img_status = if state.installed_images.is_empty() {
-        "Henüz Android EROFS imajı indirilmedi. Uygulama .iso gömmez; ilk kurulumda SHA-256 doğrulamalı imaj indirir veya çevrimdışı paketten içe aktarır.".to_string()
+        "Henüz Android sistem imajı indirilmedi. İlk kurulumda SHA-256 doğrulamalı açık kaynak Bliss OS 16 FOSS (Android 13 + microG) indirebilir veya kendi .iso / EROFS imajınızı içe aktarabilirsiniz.".to_string()
     } else {
         format!(
-            "{} adet Android EROFS imajı hazır: {}",
+            "{} adet Android imajı hazır: {}",
             state.installed_images.len(),
             state
                 .installed_images
@@ -206,17 +206,17 @@ fn step_android_image(state: &UiState) -> Element<'_, Message> {
     };
 
     let mut col = widget::column::with_capacity(5)
-        .push(widget::text::title4("Adım 3: İlk Android EROFS İmajı"))
+        .push(widget::text::title4("Adım 3: İlk Android Sistem İmajı"))
         .push(widget::text::body(img_status))
         .push(
-            widget::button::suggested("Varsayılan Android 15 İmajını İndir")
+            widget::button::suggested("Bliss OS 16 FOSS (Android 13) İmajını İndir")
                 .on_press(Message::DownloadDefaultImage),
         )
         .push(
             widget::row::with_capacity(2)
                 .push(
                     widget::text_input(
-                        "Çevrimdışı EROFS paket klasörü...",
+                        "Yerel .iso dosyası veya EROFS klasörü yolu...",
                         &state.offline_bundle_path_draft,
                     )
                     .on_input(Message::OfflineBundlePathChanged)

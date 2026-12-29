@@ -165,7 +165,7 @@ impl Default for CreateInstanceDraft {
     fn default() -> Self {
         Self {
             name: "Main Gaming".into(),
-            image_id: "aosp-15-x86_64".into(),
+            image_id: cosmodroid_image::DEFAULT_IMAGE_ID.into(),
             profile_index: 0,
             vcpus: 4,
             memory_mib: 4096,

@@ -104,9 +104,9 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
 fn first_launch_image_card(state: &UiState) -> Element<'_, Message> {
     let sp = cosmic::theme::spacing();
     let mut inner = widget::column::with_capacity(4)
-        .push(widget::text::title3("İlk Kurulum: Android EROFS Sistem İmajı"))
+        .push(widget::text::title3("İlk Kurulum: Android Sistem İmajı"))
         .push(widget::text::body(
-            "CosmoDroid paket boyutunu hafif tutmak için Android imajını ilk açılışta indirir. Salt-okunur EROFS imajı SHA-256 ile doğrulanır ve tüm örnekler arasında paylaşılır.",
+            "CosmoDroid kurulum paketini hafif tutmak için Android imajını ilk açılışta indirir. Açık kaynaklı Bliss OS 16.9.7 FOSS (Android 13 + microG) SHA-256 ile doğrulanır ve tüm örnekler arasında paylaşılır.",
         ))
         .spacing(sp.space_s);
 
@@ -125,8 +125,10 @@ fn first_launch_image_card(state: &UiState) -> Element<'_, Message> {
             .push(
                 widget::row::with_capacity(2)
                     .push(
-                        widget::button::suggested("Android 15 EROFS İmajını İndir")
-                            .on_press(Message::DownloadDefaultImage),
+                        widget::button::suggested(
+                            "Android İmajını İndir (Bliss OS 16 FOSS • 2.2 GB)",
+                        )
+                        .on_press(Message::DownloadDefaultImage),
                     )
                     .push(
                         widget::button::standard("Sistem Gereksinimlerini Gör")
@@ -138,7 +140,7 @@ fn first_launch_image_card(state: &UiState) -> Element<'_, Message> {
                 widget::row::with_capacity(2)
                     .push(
                         widget::text_input(
-                            "Veya Çevrimdışı All-in-One EROFS klasör yolu...",
+                            "Veya yerel .iso dosyası / EROFS paket klasörü yolu...",
                             &state.offline_bundle_path_draft,
                         )
                         .on_input(Message::OfflineBundlePathChanged)
@@ -146,7 +148,7 @@ fn first_launch_image_card(state: &UiState) -> Element<'_, Message> {
                         .width(Length::Fill),
                     )
                     .push(
-                        widget::button::standard("Çevrimdışı İçe Aktar")
+                        widget::button::standard("Yerel İmajı İçe Aktar")
                             .on_press(Message::SubmitImportOfflineImage),
                     )
                     .spacing(sp.space_s)

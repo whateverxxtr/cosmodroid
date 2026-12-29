@@ -105,6 +105,7 @@ pub enum Message {
     InstanceActionFinished(Result<InstanceActionOutcome, String>),
     DraftNameChanged(String),
     DraftProfileSelected(usize),
+    DraftImageSelected(String),
     CreateInstanceSubmit,
     StoreQueryChanged(String),
     SubmitStoreSearch,
@@ -583,6 +584,10 @@ impl CosmoDroidApp {
         let host_report = run_diagnostics();
         let active_instance_id = instances.first().map(|i| i.id);
         let updater = UpdaterUiState::from_repo(global_config.github_repo.clone());
+        let mut create_draft = CreateInstanceDraft::default();
+        if let Some(first_img) = installed_images.first() {
+            create_draft.image_id.clone_from(&first_img.id);
+        }
 
         UiState {
             daemon: DaemonConnectionState::Checking,
@@ -593,7 +598,7 @@ impl CosmoDroidApp {
             instances,
             live_summaries: Vec::new(),
             device_profiles: DeviceProfile::built_in_presets(),
-            create_draft: CreateInstanceDraft::default(),
+            create_draft,
             viewport: ViewportState {
                 active_instance_id,
                 ..ViewportState::default()
@@ -710,6 +715,7 @@ impl CosmoDroidApp {
             }
             Message::DraftNameChanged(name) => self.state.create_draft.name = name,
             Message::DraftProfileSelected(idx) => self.state.create_draft.profile_index = idx,
+            Message::DraftImageSelected(image_id) => self.state.create_draft.image_id = image_id,
             Message::CreateInstanceSubmit => self.submit_new_instance(),
             Message::StoreQueryChanged(q) => self.state.store_query = q,
             Message::ClearStoreSearch => {
@@ -810,6 +816,20 @@ impl CosmoDroidApp {
     fn on_daemon_polled(&mut self, res: Result<DaemonSnapshot, String>) {
         match res {
             Ok(snap) => {
+                if snap.installed_images != self.state.installed_images.len() {
+                    self.state.installed_images = HttpImageManager::new(self.paths.clone())
+                        .and_then(|mgr| mgr.list_installed_manifests())
+                        .unwrap_or_default();
+                    if !self
+                        .state
+                        .installed_images
+                        .iter()
+                        .any(|m| m.id == self.state.create_draft.image_id)
+                        && let Some(first) = self.state.installed_images.first()
+                    {
+                        self.state.create_draft.image_id.clone_from(&first.id);
+                    }
+                }
                 self.state.daemon = DaemonConnectionState::Connected {
                     uptime_secs: snap.uptime_secs,
                     running_instances: snap.running_instances,
@@ -921,6 +941,15 @@ impl CosmoDroidApp {
                 self.state.installed_images = HttpImageManager::new(self.paths.clone())
                     .and_then(|mgr| mgr.list_installed_manifests())
                     .unwrap_or_default();
+                if !self
+                    .state
+                    .installed_images
+                    .iter()
+                    .any(|m| m.id == self.state.create_draft.image_id)
+                    && let Some(first) = self.state.installed_images.first()
+                {
+                    self.state.create_draft.image_id.clone_from(&first.id);
+                }
                 self.state.last_toast = Some(msg);
             }
             Err(err) => {
@@ -1167,12 +1196,12 @@ impl CosmoDroidApp {
     }
 
     fn spawn_image_download(&mut self) -> Task<cosmic::Action<Message>> {
-        let image_id = "aosp-15-x86_64".to_string();
+        let image_id = cosmodroid_image::DEFAULT_IMAGE_ID.to_string();
         self.state.download_progress = Some(ImageDownloadProgressUi {
             image_id: image_id.clone(),
             artifact: "catalog.json".into(),
-            percent: 5,
-            status_text: "Daemon üzerinden indirme başlatılıyor...".into(),
+            percent: 1,
+            status_text: "GitHub kataloğu alınıyor ve indirme başlatılıyor...".into(),
         });
         let socket = self.paths.daemon_socket();
         Task::perform(
@@ -1185,7 +1214,9 @@ impl CosmoDroidApp {
                     .await
                     .map_err(|e| e.to_string())?
                 {
-                    DaemonResponse::Ok => Ok("Android EROFS imajı indirildi ve doğrulandı.".into()),
+                    DaemonResponse::Ok => Ok(
+                        "Bliss OS 16.9.7 FOSS imajı indirildi ve SHA-256 ile doğrulandı.".into(),
+                    ),
                     DaemonResponse::Error { message, .. } => Err(message),
                     other => Err(format!("beklenmeyen yanıt: {other:?}")),
                 }
@@ -1207,9 +1238,14 @@ impl CosmoDroidApp {
                     .map_err(|e| e.to_string())?;
                 match client.call(request).await.map_err(|e| e.to_string())? {
                     DaemonResponse::InstanceDisplayReady { display_socket, .. } => {
+                        let message = if display_socket == "native-window" {
+                            "Android örneği başlatıldı — QEMU penceresi açılıyor.".into()
+                        } else {
+                            "Android örneği başlatıldı ve ekran soketi hazır.".into()
+                        };
                         Ok(InstanceActionOutcome {
                             instance_id,
-                            message: "Android örneği başlatıldı ve ekran soketi hazır.".into(),
+                            message,
                             display_socket: Some(display_socket),
                         })
                     }
@@ -1269,7 +1305,29 @@ impl CosmoDroidApp {
             profiles_col = profiles_col.push(btn);
         }
 
-        widget::column::with_capacity(6)
+        let mut images_col =
+            widget::column::with_capacity(self.state.installed_images.len().max(1))
+                .spacing(sp.space_xxs);
+        if self.state.installed_images.is_empty() {
+            images_col = images_col.push(widget::text::caption(format!(
+                "Varsayılan: {} (Kütüphane sekmesinden indirilir)",
+                self.state.create_draft.image_id
+            )));
+        } else {
+            for img in &self.state.installed_images {
+                let selected = img.id == self.state.create_draft.image_id;
+                let label = format!("{} (Android {})", img.name, img.android_version);
+                let btn = if selected {
+                    widget::button::suggested(label)
+                } else {
+                    widget::button::standard(label)
+                }
+                .on_press(Message::DraftImageSelected(img.id.clone()));
+                images_col = images_col.push(btn);
+            }
+        }
+
+        widget::column::with_capacity(7)
             .push(widget::text::caption("Örnek Adı"))
             .push(
                 widget::text_input("Örn: Main Gaming", &self.state.create_draft.name)
@@ -1277,10 +1335,8 @@ impl CosmoDroidApp {
             )
             .push(widget::text::caption("Cihaz Profili (Play Store & Ekran)"))
             .push(profiles_col)
-            .push(widget::text::caption(format!(
-                "Taban İmaj: {} (Salt-Okunur EROFS + CoW)",
-                self.state.create_draft.image_id
-            )))
+            .push(widget::text::caption("Taban Android İmajı"))
+            .push(images_col)
             .push(
                 widget::button::suggested("Örneği Kaydet").on_press(Message::CreateInstanceSubmit),
             )

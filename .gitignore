@@ -20,6 +20,7 @@
 *.apkm
 *.apks
 *.obb
-/images/
+/images/*
+!/images/catalog.json
 /instances/
 /cache/

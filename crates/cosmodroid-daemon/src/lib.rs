@@ -552,7 +552,7 @@ impl Orchestrator {
                 return DaemonResponse::Error {
                     code: "image_not_ready".into(),
                     message: format!(
-                        "{err}. Run `cosmodroid image pull` to download the Android EROFS image first."
+                        "{err}. Download an Android image from the Library view or run `cosmodroid image pull` first."
                     ),
                 };
             }
@@ -568,13 +568,20 @@ impl Orchestrator {
             };
         }
 
-        let display_socket = format!(
-            "unix:path={}",
-            self.paths
-                .runtime_dir
-                .join(format!("display-{uuid}.sock"))
-                .display()
-        );
+        let use_dbus_display =
+            std::env::var("COSMODROID_DISPLAY_MODE").is_ok_and(|v| v.eq_ignore_ascii_case("dbus"));
+        let (display_dbus_addr, display_socket) = if use_dbus_display {
+            let sock = format!(
+                "unix:path={}",
+                self.paths
+                    .runtime_dir
+                    .join(format!("display-{uuid}.sock"))
+                    .display()
+            );
+            (Some(sock.clone()), sock)
+        } else {
+            (None, "native-window".to_string())
+        };
         let qmp_socket = match config.hypervisor {
             HypervisorKind::Qemu => self.paths.runtime_dir.join(format!("qmp-{uuid}.sock")),
             HypervisorKind::Crosvm => self.paths.crosvm_control_socket(uuid),
@@ -597,10 +604,11 @@ impl Orchestrator {
             initrd_path: boot_files.initrd_path,
             system_erofs_path: boot_files.system_erofs_path,
             vendor_erofs_path: boot_files.vendor_erofs_path,
+            boot_iso_path: boot_files.boot_iso_path,
             userdata_disk_path: userdata_disk,
             overlay_erofs_mounts,
             qmp_socket_path: qmp_socket,
-            display_dbus_addr: Some(display_socket.clone()),
+            display_dbus_addr,
             virtiofs_socket_path: None,
             passt_socket_path: None,
             resolved_gpu,
@@ -686,7 +694,22 @@ impl Orchestrator {
             }
         };
 
-        let Some(manifest) = catalog.into_iter().find(|m| m.id == image_id) else {
+        let manifest = catalog
+            .iter()
+            .find(|m| m.id == image_id)
+            .or_else(|| {
+                if image_id.is_empty() || image_id == "default" || image_id == "aosp-15-x86_64" {
+                    catalog
+                        .iter()
+                        .find(|m| m.channel == cosmodroid_core::ImageChannel::Stable)
+                        .or_else(|| catalog.first())
+                } else {
+                    None
+                }
+            })
+            .cloned();
+
+        let Some(manifest) = manifest else {
             return DaemonResponse::Error {
                 code: "image_not_found".into(),
                 message: format!("image '{image_id}' not found in catalog"),

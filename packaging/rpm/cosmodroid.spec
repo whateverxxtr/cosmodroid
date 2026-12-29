@@ -1,9 +1,9 @@
 Name:           cosmodroid
-Version:        1.0.0
+Version:        1.0.1
 Release:        1%{?dist}
 Summary:        COSMIC-native, KVM + VirtIO-GPU Android emulator for Linux
 License:        GPL-3.0-or-later
-URL:            https://github.com/cosmodroid/cosmodroid
+URL:            https://github.com/whateverxxtr/cosmodroid
 Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz
 
 BuildRequires:  cargo >= 1.85

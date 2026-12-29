@@ -83,7 +83,8 @@ pub fn apply_user_setup(
          ExecStart={}\n\
          Restart=on-failure\n\
          RestartSec=3\n\
-         Environment=RUST_LOG=info\n\n\
+         Environment=RUST_LOG=info\n\
+         PassEnvironment=WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR\n\n\
          [Install]\n\
          WantedBy=graphical-session.target\n",
         daemon_bin.display()
@@ -113,7 +114,7 @@ pub fn apply_user_setup(
     Ok(UserSetupOutcome {
         systemd_service_path: service_path,
         desktop_entry_path: desktop_path,
-        next_command_hint: "systemctl --user daemon-reload && systemctl --user enable --now cosmodroid-daemon.service".into(),
+        next_command_hint: "systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR && systemctl --user daemon-reload && systemctl --user enable --now cosmodroid-daemon.service".into(),
     })
 }
 

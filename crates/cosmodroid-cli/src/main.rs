@@ -384,7 +384,7 @@ pub enum InstanceAction {
         name: String,
         #[arg(
             long,
-            default_value = "aosp-15-x86_64",
+            default_value = "bliss-os-16-x86_64",
             help = "Shared read-only base Android image ID"
         )]
         image: String,

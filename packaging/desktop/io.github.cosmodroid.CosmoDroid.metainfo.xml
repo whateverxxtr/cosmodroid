@@ -29,9 +29,9 @@
     </ul>
   </description>
   <launchable type="desktop-id">io.github.cosmodroid.CosmoDroid.desktop</launchable>
-  <url type="homepage">https://github.com/cosmodroid/cosmodroid</url>
-  <url type="bugtracker">https://github.com/cosmodroid/cosmodroid/issues</url>
-  <url type="vcs-browser">https://github.com/cosmodroid/cosmodroid</url>
+  <url type="homepage">https://github.com/whateverxxtr/cosmodroid</url>
+  <url type="bugtracker">https://github.com/whateverxxtr/cosmodroid/issues</url>
+  <url type="vcs-browser">https://github.com/whateverxxtr/cosmodroid</url>
   <branding>
     <color type="primary" scheme_preference="light">#3584e4</color>
     <color type="primary" scheme_preference="dark">#1c71d8</color>
@@ -59,6 +59,17 @@
   </requires>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.0.1" date="2026-12-29">
+      <description>
+        <p>Live Android image catalog, bootable ISO support, and native Wayland/COSMIC QEMU display window.</p>
+        <ul>
+          <li>Switched default image catalog to the live GitHub-hosted catalog with official SHA-256 verified Bliss OS 16.9.7 FOSS (Android 13 x86_64 + microG)</li>
+          <li>Added bootable .iso support for both one-click downloads and local .iso offline imports</li>
+          <li>Added runtime QEMU display, audio, GPU, and Wayland socket probing so VMs open directly in a hardware-accelerated window on COSMIC desktop</li>
+          <li>Fixed Debian package systemd user service path (/usr/bin/cosmodroid-daemon) and added qemu-system-gui recommendation</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-29">
       <description>
         <p>First stable v1.0.0 release of CosmoDroid.</p>

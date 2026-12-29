@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${1:-1.0.0}"
+VERSION="${1:-1.0.1}"
 BIN_DIR="$(cd "${2:-${ROOT_DIR}/target/release}" && pwd)"
 OUT_DIR_RAW="${3:-${ROOT_DIR}/dist}"
 mkdir -p "${OUT_DIR_RAW}"
@@ -47,8 +47,10 @@ install -m644 "${ROOT_DIR}/packaging/desktop/io.github.cosmodroid.CosmoDroid.met
   "${PKG_ROOT}/usr/share/metainfo/io.github.cosmodroid.CosmoDroid.metainfo.xml"
 install -m644 "${ROOT_DIR}/crates/cosmodroid-ui/resources/icons/cosmodroid.svg" \
   "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps/io.github.cosmodroid.CosmoDroid.svg"
-install -m644 "${ROOT_DIR}/packaging/systemd/cosmodroid-daemon.service" \
-  "${PKG_ROOT}/usr/lib/systemd/user/cosmodroid-daemon.service"
+sed 's|%h/.local/bin/cosmodroid-daemon|/usr/bin/cosmodroid-daemon|g' \
+  "${ROOT_DIR}/packaging/systemd/cosmodroid-daemon.service" \
+  > "${PKG_ROOT}/usr/lib/systemd/user/cosmodroid-daemon.service"
+chmod 644 "${PKG_ROOT}/usr/lib/systemd/user/cosmodroid-daemon.service"
 install -m644 "${ROOT_DIR}/packaging/udev/70-cosmodroid.rules" \
   "${PKG_ROOT}/usr/lib/udev/rules.d/70-cosmodroid.rules"
 
@@ -62,10 +64,10 @@ Version: ${VERSION}
 Section: misc
 Priority: optional
 Architecture: ${DEB_ARCH}
-Maintainer: CosmoDroid Contributors <https://github.com/cosmodroid/cosmodroid>
-Homepage: https://github.com/cosmodroid/cosmodroid
+Maintainer: CosmoDroid Contributors <https://github.com/whateverxxtr/cosmodroid>
+Homepage: https://github.com/whateverxxtr/cosmodroid
 Depends: libc6, libwayland-client0, libxkbcommon0
-Recommends: qemu-system-x86, qemu-utils, mesa-vulkan-drivers, pipewire
+Recommends: qemu-system-x86, qemu-system-gui, qemu-utils, mesa-vulkan-drivers, pipewire
 Description: COSMIC-native, KVM + VirtIO-GPU Android emulator for Linux
  CosmoDroid is an open-source (GPL-3.0-or-later) Android gaming and application
  platform for Linux built with Rust and libcosmic. It runs isolated Android VMs

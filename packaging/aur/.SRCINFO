@@ -1,8 +1,8 @@
 pkgbase = cosmodroid
 	pkgdesc = COSMIC-native, KVM + VirtIO-GPU Android emulator and gaming platform for Linux
-	pkgver = 1.0.0
+	pkgver = 1.0.1
 	pkgrel = 1
-	url = https://github.com/cosmodroid/cosmodroid
+	url = https://github.com/whateverxxtr/cosmodroid
 	arch = x86_64
 	arch = aarch64
 	license = GPL-3.0-or-later
@@ -16,7 +16,7 @@ pkgbase = cosmodroid
 	optdepends = crosvm: Lightweight multi-instance hypervisor with NVIDIA gfxstream support
 	optdepends = mesa: Vulkan VirtIO-GPU Venus driver for AMD and Intel GPUs
 	optdepends = pipewire: Low-latency host audio bridge
-	source = cosmodroid-1.0.0.tar.gz::https://github.com/cosmodroid/cosmodroid/archive/refs/tags/v1.0.0.tar.gz
+	source = cosmodroid-1.0.1.tar.gz::https://github.com/whateverxxtr/cosmodroid/archive/refs/tags/v1.0.1.tar.gz
 	sha256sums = SKIP
 
 pkgname = cosmodroid

@@ -83,6 +83,10 @@ pub struct LaunchArtifacts {
     pub initrd_path: PathBuf,
     pub system_erofs_path: PathBuf,
     pub vendor_erofs_path: PathBuf,
+    /// Optional bootable `x86_64` Android `.iso` image (e.g. Bliss OS FOSS).
+    /// When set, `QEMU` boots from the ISO + persistent `userdata_disk_path` instead of
+    /// direct-boot `kernel`/`initrd`/`EROFS` partitions.
+    pub boot_iso_path: Option<PathBuf>,
     pub userdata_disk_path: PathBuf,
     /// Optional read-only `EROFS` overlay modules (`microG`, ARM translator, etc.).
     pub overlay_erofs_mounts: Vec<OverlayMount>,

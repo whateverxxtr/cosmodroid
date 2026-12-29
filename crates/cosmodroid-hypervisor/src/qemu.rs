@@ -1,8 +1,10 @@
-//! Real `QEMU 9.2+` / KVM implementation of [`HypervisorBackend`] with `QMP` lifecycle control.
+//! Real `QEMU 8.2+` / KVM implementation of [`HypervisorBackend`] with `QMP` lifecycle control,
+//! direct-boot `EROFS` & bootable `x86_64` `.iso` support, and runtime display/audio/GPU probing.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::path::PathBuf;
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +27,34 @@ struct RunningVm {
     child: Child,
     qmp_socket: PathBuf,
     qemu_log: PathBuf,
+}
+
+/// Probed runtime capabilities of the host's `qemu-system-x86_64` binary and kernel devices.
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct QemuCapabilities {
+    pub has_gtk: bool,
+    pub has_sdl: bool,
+    pub has_virtio_vga_gl: bool,
+    pub has_venus: bool,
+    pub has_rutabaga: bool,
+    pub audio_driver: Option<&'static str>,
+    pub vhost_vsock_accessible: bool,
+}
+
+impl QemuCapabilities {
+    /// Full capability baseline used by deterministic dry-run previews and unit tests.
+    const fn assumed_full() -> Self {
+        Self {
+            has_gtk: true,
+            has_sdl: true,
+            has_virtio_vga_gl: true,
+            has_venus: true,
+            has_rutabaga: true,
+            audio_driver: Some("pipewire"),
+            vhost_vsock_accessible: true,
+        }
+    }
 }
 
 /// Manages active `qemu-system-x86_64` VM processes using `QMP` sockets for control.
@@ -74,7 +104,8 @@ impl HypervisorBackend for QemuBackend {
         }
 
         verify_launch_files(artifacts)?;
-        let args = build_qemu_args(config, artifacts)?;
+        let caps = probe_qemu_capabilities(&self.qemu_binary).await?;
+        let args = build_qemu_args_with_caps(config, artifacts, &caps)?;
 
         if let Some(parent) = artifacts.qmp_socket_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -93,7 +124,8 @@ impl HypervisorBackend for QemuBackend {
 
         let stdout_log = OpenOptions::new()
             .create(true)
-            .append(true)
+            .truncate(true)
+            .write(true)
             .open(&log_path)?;
         let stderr_log = stdout_log.try_clone()?;
 
@@ -101,32 +133,43 @@ impl HypervisorBackend for QemuBackend {
             instance_id = %config.id,
             name = %config.name,
             gpu = ?artifacts.resolved_gpu,
+            iso_boot = artifacts.boot_iso_path.is_some(),
+            audio = ?caps.audio_driver,
             "launching QEMU Android VM"
         );
 
-        let mut child = Command::new(&self.qemu_binary)
-            .args(&args)
+        let mut cmd = Command::new(&self.qemu_binary);
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout_log))
             .stderr(Stdio::from(stderr_log))
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    HypervisorError::BinaryNotFound {
-                        binary: self.qemu_binary.clone(),
-                    }
-                } else {
-                    HypervisorError::Io(err)
+            .kill_on_drop(true);
+        if artifacts.display_dbus_addr.is_none() {
+            inject_wayland_display_env(&mut cmd);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                HypervisorError::BinaryNotFound {
+                    binary: self.qemu_binary.clone(),
                 }
-            })?;
+            } else {
+                HypervisorError::Io(err)
+            }
+        })?;
 
         // Wait until QMP responds or detect early QEMU exit
         let deadline = Instant::now() + QMP_READY_TIMEOUT;
         loop {
             if let Some(status) = child.try_wait()? {
+                let tail = read_log_tail(&log_path);
+                let detail = if tail.is_empty() {
+                    status.to_string()
+                } else {
+                    format!("{status}: {tail}")
+                };
                 return Err(HypervisorError::ExitedEarly {
-                    status: status.to_string(),
+                    status: detail,
                     log_path,
                 });
             }
@@ -247,6 +290,21 @@ impl HypervisorBackend for QemuBackend {
 }
 
 pub(crate) fn verify_launch_files(artifacts: &LaunchArtifacts) -> Result<(), HypervisorError> {
+    if let Some(iso_path) = &artifacts.boot_iso_path {
+        for (label, path) in [
+            ("boot_iso", iso_path),
+            ("userdata.qcow2", &artifacts.userdata_disk_path),
+        ] {
+            if !path.is_file() {
+                return Err(HypervisorError::MissingArtifact {
+                    role: label.into(),
+                    path: path.clone(),
+                });
+            }
+        }
+        return Ok(());
+    }
+
     for (label, path) in [
         ("kernel", &artifacts.kernel_path),
         ("initrd", &artifacts.initrd_path),
@@ -303,14 +361,26 @@ pub(crate) fn build_android_kernel_cmdline(
 }
 
 /// Constructs a hardened, GPU-accelerated `qemu-system-x86_64` command-line argument list
-/// for a read-only `EROFS` + `CoW` `userdata` Android guest.
+/// for either a bootable `x86_64` Android `.iso` image or a read-only `EROFS` + `CoW` `userdata` guest.
 pub fn build_qemu_args(
     config: &InstanceConfig,
     artifacts: &LaunchArtifacts,
 ) -> Result<Vec<String>, HypervisorError> {
+    build_qemu_args_with_caps(config, artifacts, &QemuCapabilities::assumed_full())
+}
+
+fn build_qemu_args_with_caps(
+    config: &InstanceConfig,
+    artifacts: &LaunchArtifacts,
+    caps: &QemuCapabilities,
+) -> Result<Vec<String>, HypervisorError> {
     config
         .validate()
         .map_err(|e| HypervisorError::InvalidConfig(e.to_string()))?;
+
+    if let Some(iso_path) = &artifacts.boot_iso_path {
+        return build_iso_qemu_args(config, artifacts, iso_path, caps);
+    }
 
     let cmdline = build_android_kernel_cmdline(config, artifacts);
 
@@ -361,9 +431,14 @@ pub fn build_qemu_args(
         ));
     }
 
+    if caps.vhost_vsock_accessible {
+        args.push("-device".into());
+        args.push(format!("vhost-vsock-pci,guest-cid={}", config.vsock_cid));
+    } else {
+        warn!("skipping vhost-vsock-pci because /dev/vhost-vsock is not accessible");
+    }
+
     args.extend([
-        "-device".into(),
-        format!("vhost-vsock-pci,guest-cid={}", config.vsock_cid),
         "-device".into(),
         "virtio-keyboard-pci".into(),
         "-device".into(),
@@ -376,34 +451,120 @@ pub fn build_qemu_args(
         "-nodefaults".into(),
     ]);
 
-    push_gpu_and_display_args(&mut args, config, artifacts);
-    push_audio_net_fs_args(&mut args, config, artifacts);
+    push_erofs_gpu_and_display_args(&mut args, config, artifacts, caps)?;
+    push_audio_net_fs_args(&mut args, config, artifacts, caps, false);
 
     Ok(args)
 }
 
-fn push_gpu_and_display_args(
+fn build_iso_qemu_args(
+    config: &InstanceConfig,
+    artifacts: &LaunchArtifacts,
+    iso_path: &Path,
+    caps: &QemuCapabilities,
+) -> Result<Vec<String>, HypervisorError> {
+    let mut args = vec![
+        "-name".into(),
+        format!("CosmoDroid - {}", config.name),
+        "-machine".into(),
+        "q35,accel=kvm,memory-backend=mem".into(),
+        "-cpu".into(),
+        "host".into(),
+        "-smp".into(),
+        config.resources.vcpus.to_string(),
+        "-m".into(),
+        format!("{}M", config.resources.memory_mib),
+        "-object".into(),
+        format!(
+            "memory-backend-memfd,id=mem,size={}M,share=on",
+            config.resources.memory_mib
+        ),
+        "-drive".into(),
+        format!("file={},media=cdrom,readonly=on", iso_path.display()),
+        "-drive".into(),
+        format!(
+            "file={},format=qcow2,if=virtio,discard=unmap",
+            artifacts.userdata_disk_path.display()
+        ),
+        "-boot".into(),
+        "order=cd,menu=on".into(),
+        "-device".into(),
+        "qemu-xhci".into(),
+        "-device".into(),
+        "usb-tablet".into(),
+        "-device".into(),
+        "usb-kbd".into(),
+        "-qmp".into(),
+        format!(
+            "unix:{},server=on,wait=off",
+            artifacts.qmp_socket_path.display()
+        ),
+        "-nodefaults".into(),
+    ];
+
+    if caps.vhost_vsock_accessible {
+        args.push("-device".into());
+        args.push(format!("vhost-vsock-pci,guest-cid={}", config.vsock_cid));
+    }
+
+    push_iso_gpu_and_display_args(&mut args, config, artifacts, caps)?;
+    push_audio_net_fs_args(&mut args, config, artifacts, caps, true);
+    Ok(args)
+}
+
+fn push_iso_gpu_and_display_args(
     args: &mut Vec<String>,
     config: &InstanceConfig,
     artifacts: &LaunchArtifacts,
-) {
+    caps: &QemuCapabilities,
+) -> Result<(), HypervisorError> {
+    let want_gl = artifacts.resolved_gpu != GpuBackend::SwiftShader && caps.has_virtio_vga_gl;
+    let display_arg = resolve_display_arg(artifacts, caps, want_gl)?;
+    let gl_enabled = display_arg.contains("gl=on");
+
+    args.push("-device".into());
+    if want_gl && gl_enabled {
+        args.push(format!(
+            "virtio-vga-gl,xres={},yres={}",
+            config.display.width, config.display.height
+        ));
+    } else {
+        args.push(format!(
+            "virtio-vga,xres={},yres={}",
+            config.display.width, config.display.height
+        ));
+    }
+
+    args.push("-display".into());
+    args.push(display_arg);
+    Ok(())
+}
+
+fn push_erofs_gpu_and_display_args(
+    args: &mut Vec<String>,
+    config: &InstanceConfig,
+    artifacts: &LaunchArtifacts,
+    caps: &QemuCapabilities,
+) -> Result<(), HypervisorError> {
     let gpu = match artifacts.resolved_gpu {
         GpuBackend::Auto => GpuBackend::Virgl,
         other => other,
     };
     let hostmem_gib = (config.resources.gpu_hostmem_mib / 1024).max(1);
+    let want_gl = gpu != GpuBackend::SwiftShader;
+    let display_arg = resolve_display_arg(artifacts, caps, want_gl)?;
 
     args.push("-device".into());
     match gpu {
-        GpuBackend::Venus => args.push(format!(
+        GpuBackend::Venus if caps.has_venus => args.push(format!(
             "virtio-gpu-gl-pci,blob=true,hostmem={hostmem_gib}G,venus=true,xres={},yres={}",
             config.display.width, config.display.height
         )),
-        GpuBackend::Gfxstream => args.push(format!(
+        GpuBackend::Gfxstream if caps.has_rutabaga => args.push(format!(
             "virtio-gpu-rutabaga,gfxstream-vulkan=on,hostmem={hostmem_gib}G,xres={},yres={}",
             config.display.width, config.display.height
         )),
-        GpuBackend::Virgl => args.push(format!(
+        GpuBackend::Venus | GpuBackend::Gfxstream | GpuBackend::Virgl => args.push(format!(
             "virtio-gpu-gl-pci,blob=true,hostmem={hostmem_gib}G,xres={},yres={}",
             config.display.width, config.display.height
         )),
@@ -414,26 +575,67 @@ fn push_gpu_and_display_args(
     }
 
     args.push("-display".into());
+    args.push(display_arg);
+    Ok(())
+}
+
+fn resolve_display_arg(
+    artifacts: &LaunchArtifacts,
+    caps: &QemuCapabilities,
+    want_gl: bool,
+) -> Result<String, HypervisorError> {
     if let Some(addr) = &artifacts.display_dbus_addr {
-        args.push(format!("dbus,addr={addr},gl=on"));
-    } else {
-        args.push("egl-headless".into());
+        return Ok(if want_gl {
+            format!("dbus,addr={addr},gl=on")
+        } else {
+            format!("dbus,addr={addr}")
+        });
     }
+    if caps.has_gtk {
+        return Ok(if want_gl {
+            "gtk,gl=on".into()
+        } else {
+            "gtk".into()
+        });
+    }
+    if caps.has_sdl {
+        return Ok(if want_gl {
+            "sdl,gl=on".into()
+        } else {
+            "sdl".into()
+        });
+    }
+    Err(HypervisorError::InvalidConfig(
+        "QEMU GUI display backend (gtk/sdl) is not installed; run `sudo apt install qemu-system-gui`"
+            .into(),
+    ))
 }
 
 fn push_audio_net_fs_args(
     args: &mut Vec<String>,
     config: &InstanceConfig,
     artifacts: &LaunchArtifacts,
+    caps: &QemuCapabilities,
+    iso_mode: bool,
 ) {
-    if config.enable_audio {
+    if config.enable_audio
+        && let Some(driver) = caps.audio_driver
+    {
         args.push("-audiodev".into());
-        args.push("pipewire,id=snd0".into());
-        args.push("-device".into());
-        args.push("virtio-sound-pci,audiodev=snd0".into());
+        args.push(format!("{driver},id=snd0"));
+        if iso_mode {
+            args.push("-device".into());
+            args.push("intel-hda".into());
+            args.push("-device".into());
+            args.push("hda-duplex,audiodev=snd0".into());
+        } else {
+            args.push("-device".into());
+            args.push("virtio-sound-pci,audiodev=snd0".into());
+        }
     }
 
-    if let Some(fs_sock) = &artifacts.virtiofs_socket_path
+    if !iso_mode
+        && let Some(fs_sock) = &artifacts.virtiofs_socket_path
         && config.enable_shared_folder
     {
         args.push("-chardev".into());
@@ -454,6 +656,111 @@ fn push_audio_net_fs_args(
     }
     args.push("-device".into());
     args.push("virtio-net-pci,netdev=net0".into());
+}
+
+async fn probe_qemu_capabilities(qemu_binary: &str) -> Result<QemuCapabilities, HypervisorError> {
+    let display_out = run_qemu_probe(qemu_binary, &["-display", "help"]).await?;
+    let audio_out = run_qemu_probe(qemu_binary, &["-audiodev", "help"])
+        .await
+        .unwrap_or_default();
+    let device_out = run_qemu_probe(qemu_binary, &["-device", "help"])
+        .await
+        .unwrap_or_default();
+    let gl_dev_out = run_qemu_probe(qemu_binary, &["-device", "virtio-gpu-gl-pci,help"])
+        .await
+        .unwrap_or_default();
+
+    let has_line = |text: &str, token: &str| text.lines().any(|l| l.trim() == token);
+    let audio_driver = ["pipewire", "pa", "alsa", "sdl"]
+        .into_iter()
+        .find(|drv| has_line(&audio_out, drv));
+
+    let vhost_vsock_accessible = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/vhost-vsock")
+        .is_ok();
+
+    Ok(QemuCapabilities {
+        has_gtk: has_line(&display_out, "gtk"),
+        has_sdl: has_line(&display_out, "sdl"),
+        has_virtio_vga_gl: device_out.contains("\"virtio-vga-gl\""),
+        has_venus: gl_dev_out.contains("venus="),
+        has_rutabaga: device_out.contains("\"virtio-gpu-rutabaga\""),
+        audio_driver,
+        vhost_vsock_accessible,
+    })
+}
+
+async fn run_qemu_probe(qemu_binary: &str, args: &[&str]) -> Result<String, HypervisorError> {
+    let output = Command::new(qemu_binary)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                HypervisorError::BinaryNotFound {
+                    binary: qemu_binary.to_string(),
+                }
+            } else {
+                HypervisorError::Io(err)
+            }
+        })?;
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        combined.push('\n');
+        combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(combined)
+}
+
+fn inject_wayland_display_env(cmd: &mut Command) {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
+        return;
+    }
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .or_else(detect_xdg_runtime_dir_from_proc);
+    if let Some(dir) = runtime_dir {
+        cmd.env("XDG_RUNTIME_DIR", &dir);
+        for candidate in ["wayland-1", "wayland-0", "wayland-2"] {
+            let sock = dir.join(candidate);
+            if StdUnixStream::connect(&sock).is_ok() {
+                cmd.env("WAYLAND_DISPLAY", candidate);
+                info!(
+                    wayland_display = candidate,
+                    runtime_dir = %dir.display(),
+                    "auto-detected active Wayland socket for QEMU window"
+                );
+                return;
+            }
+        }
+    }
+}
+
+fn detect_xdg_runtime_dir_from_proc() -> Option<PathBuf> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let uid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?;
+    let path = PathBuf::from(format!("/run/user/{uid}"));
+    path.is_dir().then_some(path)
+}
+
+fn read_log_tail(path: &Path) -> String {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(3);
+    lines[start..].join(" | ")
 }
 
 fn sanitize_cmdline_token(raw: &str) -> String {
@@ -482,6 +789,7 @@ mod tests {
             initrd_path: PathBuf::from("/images/initrd.img"),
             system_erofs_path: PathBuf::from("/images/system.erofs"),
             vendor_erofs_path: PathBuf::from("/images/vendor.erofs"),
+            boot_iso_path: None,
             userdata_disk_path: PathBuf::from("/instances/1/userdata.qcow2"),
             overlay_erofs_mounts: Vec::new(),
             qmp_socket_path: PathBuf::from("/run/cosmodroid/qmp-1.sock"),
@@ -559,6 +867,51 @@ mod tests {
 
         assert!(joined.contains("virtio-gpu-rutabaga,gfxstream-vulkan=on"));
         assert!(joined.contains("stream,id=net0,server=off,addr.type=unix"));
+    }
+
+    #[test]
+    fn qemu_iso_boot_uses_virtio_vga_gl_native_gtk_display_and_usb_input() {
+        let cfg = InstanceConfig::new_default("Bliss Gaming", "bliss-os-16-x86_64", 16);
+        let mut artifacts = sample_artifacts(GpuBackend::Virgl);
+        artifacts.boot_iso_path = Some(PathBuf::from("/images/Bliss-v16.9.7.iso"));
+        artifacts.display_dbus_addr = None;
+
+        let args = build_qemu_args(&cfg, &artifacts).unwrap();
+        let joined = args.join(" ");
+
+        assert!(joined.contains("file=/images/Bliss-v16.9.7.iso,media=cdrom,readonly=on"));
+        assert!(joined.contains("-boot order=cd,menu=on"));
+        assert!(joined.contains("virtio-vga-gl,xres=1920,yres=1080"));
+        assert!(joined.contains("-display gtk,gl=on"));
+        assert!(joined.contains("usb-tablet"));
+        assert!(joined.contains("intel-hda"));
+        assert!(!joined.contains("-kernel"));
+    }
+
+    #[test]
+    fn qemu_iso_boot_falls_back_to_sdl_non_gl_when_gtk_and_virgl_absent() {
+        let cfg = InstanceConfig::new_default("Fallback ISO", "bliss-os-16-x86_64", 17);
+        let mut artifacts = sample_artifacts(GpuBackend::SwiftShader);
+        artifacts.boot_iso_path = Some(PathBuf::from("/images/Bliss.iso"));
+        artifacts.display_dbus_addr = None;
+        let limited = QemuCapabilities {
+            has_gtk: false,
+            has_sdl: true,
+            has_virtio_vga_gl: false,
+            has_venus: false,
+            has_rutabaga: false,
+            audio_driver: Some("pa"),
+            vhost_vsock_accessible: false,
+        };
+
+        let args = build_qemu_args_with_caps(&cfg, &artifacts, &limited).unwrap();
+        let joined = args.join(" ");
+
+        assert!(joined.contains("virtio-vga,xres=1920,yres=1080"));
+        assert!(joined.contains("-display sdl"));
+        assert!(!joined.contains("gl=on"));
+        assert!(joined.contains("pa,id=snd0"));
+        assert!(!joined.contains("vhost-vsock-pci"));
     }
 
     #[tokio::test]
