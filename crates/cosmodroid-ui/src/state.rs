@@ -57,6 +57,7 @@ pub enum ContextPage {
     QuickControls,
     CreateInstance,
     AppDetails,
+    KeymapperEditor,
 }
 
 /// Store upstream source filter tabs.
@@ -168,6 +169,41 @@ impl Default for CreateInstanceDraft {
     }
 }
 
+/// Client-side state for the visual COSMIC Keymapper Editor, Wayland FPS lock, and Gamepads.
+#[derive(Debug, Clone)]
+pub struct KeymapperUiState {
+    pub saved_profiles: Vec<cosmodroid_input::KeymapProfile>,
+    pub active_profile: cosmodroid_input::KeymapProfile,
+    pub package_input: String,
+    pub new_binding_kind: usize,
+    pub new_key_input: String,
+    pub new_label_input: String,
+    pub new_x_input: String,
+    pub new_y_input: String,
+    pub fps_pointer_locked: bool,
+    pub wayland_fps_summary: String,
+    pub gamepads: Vec<cosmodroid_input::GamepadDeviceInfo>,
+}
+
+impl Default for KeymapperUiState {
+    fn default() -> Self {
+        let default_pkg = "com.supercell.brawlstars".to_string();
+        Self {
+            saved_profiles: Vec::new(),
+            active_profile: cosmodroid_input::KeymapProfile::fps_template(default_pkg.clone()),
+            package_input: default_pkg,
+            new_binding_kind: 0,
+            new_key_input: "KeyE".into(),
+            new_label_input: "Yetenek".into(),
+            new_x_input: "0.78".into(),
+            new_y_input: "0.72".into(),
+            fps_pointer_locked: false,
+            wayland_fps_summary: cosmodroid_input::probe_wayland_pointer_support().summary,
+            gamepads: Vec::new(),
+        }
+    }
+}
+
 /// Complete client-side view model backing the `libcosmic` application.
 pub struct UiState {
     pub daemon: DaemonConnectionState,
@@ -201,6 +237,7 @@ pub struct UiState {
     pub overlay_source_draft: String,
     pub overlay_kind_index: usize,
     pub offline_bundle_path_draft: String,
+    pub keymapper: KeymapperUiState,
     pub last_toast: Option<String>,
 }
 
@@ -388,6 +425,7 @@ mod tests {
             overlay_source_draft: String::new(),
             overlay_kind_index: 0,
             offline_bundle_path_draft: String::new(),
+            keymapper: KeymapperUiState::default(),
             last_toast: None,
         }
     }

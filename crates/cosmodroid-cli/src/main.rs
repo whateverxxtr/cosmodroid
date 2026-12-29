@@ -2,6 +2,7 @@
 
 mod app_commands;
 mod commands;
+mod input_commands;
 mod overlay_commands;
 mod store_commands;
 
@@ -85,6 +86,16 @@ enum Commands {
     Store {
         #[command(subcommand)]
         action: StoreAction,
+    },
+    #[command(about = "Manage per-app RON/JSON keymapper profiles and FPS/MOBA/RPG presets")]
+    Keymap {
+        #[command(subcommand)]
+        action: KeymapAction,
+    },
+    #[command(about = "Inspect connected Linux gamepads and Wayland FPS pointer-lock readiness")]
+    Gamepad {
+        #[command(subcommand)]
+        action: GamepadAction,
     },
     #[command(
         about = "List built-in Android device profiles used for VM identity & Play Store queries"
@@ -544,6 +555,55 @@ pub enum StoreAuthAction {
     Logout,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum KeymapAction {
+    #[command(about = "List all saved per-package keymapper profiles")]
+    List,
+    #[command(about = "Print a saved keymap profile as RON (or --json)")]
+    Show {
+        #[arg(help = "Target Android package ID")]
+        package_name: String,
+        #[arg(long, help = "Print as community JSON instead of RON")]
+        json: bool,
+    },
+    #[command(about = "Generate and save an FPS, MOBA, or RPG starter preset for a package")]
+    Preset {
+        #[arg(help = "Target Android package ID")]
+        package_name: String,
+        #[arg(
+            long,
+            default_value = "fps",
+            help = "Preset archetype (fps, moba, or rpg)"
+        )]
+        kind: String,
+    },
+    #[command(about = "Export a saved keymap profile to a .ron or community .json file")]
+    Export {
+        #[arg(help = "Target Android package ID")]
+        package_name: String,
+        #[arg(long, help = "Destination file path")]
+        out: PathBuf,
+        #[arg(long, default_value = "ron", help = "Export format (ron or json)")]
+        format: String,
+    },
+    #[command(about = "Import a community .ron or .json keymap profile into CosmoDroid")]
+    Import {
+        #[arg(help = "Path to .ron or .json keymap profile file")]
+        file: PathBuf,
+    },
+    #[command(about = "Delete a saved keymap profile")]
+    Delete {
+        #[arg(help = "Target Android package ID")]
+        package_name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub enum GamepadAction {
+    #[command(about = "List connected Linux gamepads and Wayland FPS pointer-lock status")]
+    List,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -596,6 +656,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Instance { action } => commands::handle_instance(action).await?,
         Commands::App { action } => app_commands::handle_app(action).await?,
         Commands::Store { action } => store_commands::handle_store(action).await?,
+        Commands::Keymap { action } => input_commands::handle_keymap(action)?,
+        Commands::Gamepad { action } => input_commands::handle_gamepad(action),
         Commands::Profiles => {
             for profile in DeviceProfile::built_in_presets() {
                 println!(

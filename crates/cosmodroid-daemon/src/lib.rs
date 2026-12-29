@@ -3,10 +3,12 @@
 pub mod client;
 pub mod guest_client;
 mod guest_ops;
+mod input_ops;
 pub mod notifications;
 mod overlay_ops;
 mod store_ops;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,6 +22,7 @@ use cosmodroid_hypervisor::{
     resolve_gpu_backend,
 };
 use cosmodroid_image::{DownloadProgress, HttpImageManager, ImageManager, OverlayManager};
+use cosmodroid_input::{KeymapRepository, KeymapperEngine};
 use cosmodroid_proto::{
     DAEMON_PROTOCOL_VERSION, DaemonEnvelope, DaemonEvent, DaemonPayload, DaemonRequest,
     DaemonResponse, GuestRequest, InstanceSummary, ProtoError, read_typed_frame, write_typed_frame,
@@ -29,7 +32,7 @@ use cosmodroid_store::{
 };
 use thiserror::Error;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -59,6 +62,8 @@ pub struct Orchestrator {
     hypervisor: Arc<dyn HypervisorBackend>,
     images: HttpImageManager,
     overlays: OverlayManager,
+    keymaps: KeymapRepository,
+    input_engines: Mutex<HashMap<Uuid, KeymapperEngine>>,
     store: StoreAggregator,
     icons: IconCache,
     auth_store: PlayAuthStore,
@@ -70,8 +75,8 @@ pub struct Orchestrator {
 
 impl Orchestrator {
     /// Builds a production [`Orchestrator`] using [`QemuBackend`], [`HttpImageManager`],
-    /// [`OverlayManager`], [`StoreAggregator`], [`IconCache`], [`PlayAuthStore`], and live host
-    /// hardware diagnostics.
+    /// [`OverlayManager`], [`KeymapRepository`], [`StoreAggregator`], [`IconCache`],
+    /// [`PlayAuthStore`], and live host hardware diagnostics.
     pub fn new(paths: CosmoDroidPaths) -> Result<Self, DaemonError> {
         paths.ensure_all()?;
         let repo = ConfigRepository::new(paths.clone());
@@ -114,6 +119,7 @@ impl Orchestrator {
     ) -> Self {
         let (events, _) = broadcast::channel(128);
         let overlays = OverlayManager::new(paths.clone()).expect("overlay manager initializes");
+        let keymaps = KeymapRepository::new(paths.clone());
         let store = StoreAggregator::new(Vec::new(), Some(paths.store_cache_dir()))
             .expect("empty store aggregator initializes cleanly");
         let icons = IconCache::in_store_cache(&paths.store_cache_dir())
@@ -125,6 +131,8 @@ impl Orchestrator {
             hypervisor,
             images,
             overlays,
+            keymaps,
+            input_engines: Mutex::new(HashMap::new()),
             store,
             icons,
             auth_store,
@@ -253,6 +261,34 @@ impl Orchestrator {
                 self.handle_set_overlay_enabled(&id, enabled)
             }
             DaemonRequest::RemoveOverlay { id } => self.handle_remove_overlay(&id),
+            other => self.handle_input_or_guest_request(other).await,
+        }
+    }
+
+    async fn handle_input_or_guest_request(&self, request: DaemonRequest) -> DaemonResponse {
+        match request {
+            DaemonRequest::ListKeymapProfiles => self.handle_list_keymap_profiles(),
+            DaemonRequest::GetKeymapProfile { package_name } => {
+                self.handle_get_keymap_profile(&package_name)
+            }
+            DaemonRequest::SaveKeymapProfile { profile_ron } => {
+                self.handle_save_keymap_profile(&profile_ron)
+            }
+            DaemonRequest::DeleteKeymapProfile { package_name } => {
+                self.handle_delete_keymap_profile(&package_name)
+            }
+            DaemonRequest::ListGamepads => self.handle_list_gamepads(),
+            DaemonRequest::InjectTouchEvents {
+                instance_id,
+                events,
+            } => self.handle_inject_touch_events(&instance_id, events).await,
+            DaemonRequest::NotifyForegroundPackage {
+                instance_id,
+                package_name,
+            } => {
+                self.handle_notify_foreground_package(&instance_id, package_name)
+                    .await
+            }
             other => self.handle_guest_or_store_request(other).await,
         }
     }
@@ -1543,6 +1579,101 @@ mod tests {
         };
         assert_eq!(removed_ids, vec!["aosp-14-orphan"]);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn daemon_keymapper_profiles_auto_switch_and_touch_injection() {
+        let short_tag = &Uuid::new_v4().to_string()[..8];
+        let root = std::env::temp_dir().join(format!("cd-p6-{short_tag}"));
+        let paths = CosmoDroidPaths::under_root(&root);
+        paths.ensure_all().unwrap();
+        let repo = ConfigRepository::new(paths.clone());
+
+        let inst = InstanceConfig::new_default("FPS Box", "aosp-15", 7);
+        repo.save_instance(&inst).unwrap();
+        let guest_sock = paths.runtime_dir.join(format!("guest-{}.sock", inst.id));
+
+        let mock = Arc::new(cosmodroid_guest_agent::MockAndroidSystem::with_defaults());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let sock_clone = guest_sock.clone();
+        let mock_server = Arc::clone(&mock);
+        let agent_task = tokio::spawn(async move {
+            cosmodroid_guest_agent::serve_unix_socket(
+                &sock_clone,
+                cosmodroid_guest_agent::AgentIdentity::default(),
+                mock_server,
+                stop_rx,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let orch = Orchestrator::with_components(
+            paths.clone(),
+            repo,
+            Arc::new(FakeHypervisor::new()),
+            HttpImageManager::with_catalog_url(paths, "http://127.0.0.1:9/catalog.json").unwrap(),
+            test_host_report(),
+        );
+
+        let fps_ron = cosmodroid_input::KeymapProfile::fps_template("com.example.fps")
+            .to_ron_pretty()
+            .unwrap();
+        let DaemonResponse::KeymapProfiles { items } = orch
+            .handle_request(DaemonRequest::SaveKeymapProfile {
+                profile_ron: fps_ron,
+            })
+            .await
+        else {
+            panic!("expected KeymapProfiles");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].package_name, "com.example.fps");
+
+        let DaemonResponse::ActiveKeymapChanged { profile_name, .. } = orch
+            .handle_request(DaemonRequest::NotifyForegroundPackage {
+                instance_id: inst.id.to_string(),
+                package_name: "com.example.fps".into(),
+            })
+            .await
+        else {
+            panic!("expected ActiveKeymapChanged");
+        };
+        assert!(profile_name.is_some());
+
+        assert_eq!(
+            orch.handle_request(DaemonRequest::InjectTouchEvents {
+                instance_id: inst.id.to_string(),
+                events: vec![cosmodroid_proto::GuestTouchPoint {
+                    slot: 0,
+                    tracking_id: 1,
+                    x_px: 310,
+                    y_px: 810,
+                    action: cosmodroid_proto::GuestTouchAction::Down,
+                }],
+            })
+            .await,
+            DaemonResponse::Ok
+        );
+        assert_eq!(mock.recorded_touch_events().await.len(), 1);
+
+        assert!(matches!(
+            orch.handle_request(DaemonRequest::ListGamepads).await,
+            DaemonResponse::Gamepads { .. }
+        ));
+        let DaemonResponse::KeymapProfiles { items } = orch
+            .handle_request(DaemonRequest::DeleteKeymapProfile {
+                package_name: "com.example.fps".into(),
+            })
+            .await
+        else {
+            panic!("expected KeymapProfiles after delete");
+        };
+        assert_eq!(items.len(), 0);
+
+        let _ = stop_tx.send(true);
+        agent_task.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

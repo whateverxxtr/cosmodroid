@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use async_trait::async_trait;
-use cosmodroid_proto::{InstalledAppInfo, PackagePart, PackagePartKind};
+use cosmodroid_proto::{
+    GuestTouchAction, GuestTouchPoint, InstalledAppInfo, PackagePart, PackagePartKind,
+};
 use thiserror::Error;
 use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc};
@@ -62,6 +64,8 @@ pub trait AndroidSystem: Send + Sync {
     async fn set_clipboard(&self, text: &str) -> Result<(), AgentError>;
 
     async fn inject_key_event(&self, keycode: u32) -> Result<(), AgentError>;
+
+    async fn inject_touch_events(&self, events: &[GuestTouchPoint]) -> Result<(), AgentError>;
 
     async fn set_display_mode(
         &self,
@@ -256,6 +260,20 @@ impl AndroidSystem for ShellAndroidSystem {
         Ok(())
     }
 
+    async fn inject_touch_events(&self, events: &[GuestTouchPoint]) -> Result<(), AgentError> {
+        for pt in events {
+            let verb = match pt.action {
+                GuestTouchAction::Down => "DOWN",
+                GuestTouchAction::Move => "MOVE",
+                GuestTouchAction::Up => "UP",
+            };
+            let x = pt.x_px.to_string();
+            let y = pt.y_px.to_string();
+            let _ = Self::run_cmd("input", &["touchscreen", "motionevent", verb, &x, &y]).await?;
+        }
+        Ok(())
+    }
+
     async fn set_display_mode(
         &self,
         width: u32,
@@ -391,6 +409,7 @@ struct MockState {
     foreground: Option<String>,
     clipboard: String,
     key_events: Vec<u32>,
+    touch_events: Vec<GuestTouchPoint>,
     display_mode: Option<(u32, u32, u32, u32)>,
 }
 
@@ -435,6 +454,10 @@ impl MockAndroidSystem {
 
     pub async fn recorded_key_events(&self) -> Vec<u32> {
         self.state.lock().await.key_events.clone()
+    }
+
+    pub async fn recorded_touch_events(&self) -> Vec<GuestTouchPoint> {
+        self.state.lock().await.touch_events.clone()
     }
 }
 
@@ -524,6 +547,15 @@ impl AndroidSystem for MockAndroidSystem {
 
     async fn inject_key_event(&self, keycode: u32) -> Result<(), AgentError> {
         self.state.lock().await.key_events.push(keycode);
+        Ok(())
+    }
+
+    async fn inject_touch_events(&self, events: &[GuestTouchPoint]) -> Result<(), AgentError> {
+        self.state
+            .lock()
+            .await
+            .touch_events
+            .extend_from_slice(events);
         Ok(())
     }
 

@@ -19,6 +19,7 @@ cosmodroid-core.workspace = true
 cosmodroid-daemon.workspace = true
 cosmodroid-doctor.workspace = true
 cosmodroid-image.workspace = true
+cosmodroid-input.workspace = true
 cosmodroid-proto.workspace = true
 cosmodroid-store.workspace = true
 futures-util.workspace = true

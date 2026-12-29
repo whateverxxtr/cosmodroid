@@ -9,15 +9,15 @@ pub mod messages;
 
 pub use daemon::{
     AppUpdateInfo, DAEMON_PROTOCOL_VERSION, DaemonEnvelope, DaemonEvent, DaemonPayload,
-    DaemonRequest, DaemonResponse, ImageUpdateSummary, InstanceSummary, OverlaySummary,
-    StoreDetailsInfo, StoreSearchSummary,
+    DaemonRequest, DaemonResponse, GamepadInfo, ImageUpdateSummary, InstanceSummary, KeymapSummary,
+    OverlaySummary, StoreDetailsInfo, StoreSearchSummary,
 };
 pub use framing::{
     MAX_FRAME_SIZE, ProtoError, read_frame, read_typed_frame, write_frame, write_typed_frame,
 };
 pub use messages::{
-    Envelope, GuestEvent, GuestRequest, GuestResponse, InstalledAppInfo, PackagePart,
-    PackagePartKind, Payload, keycodes,
+    Envelope, GuestEvent, GuestRequest, GuestResponse, GuestTouchAction, GuestTouchPoint,
+    InstalledAppInfo, PackagePart, PackagePartKind, Payload, keycodes,
 };
 
 /// Current wire protocol version negotiated during `Handshake`.

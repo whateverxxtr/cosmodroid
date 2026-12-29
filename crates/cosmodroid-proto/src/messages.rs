@@ -61,6 +61,25 @@ pub mod keycodes {
     pub const KEYCODE_APP_SWITCH: u32 = 187;
 }
 
+/// Phase of a synthesized multi-touch finger contact injected into Android.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestTouchAction {
+    Down,
+    Move,
+    Up,
+}
+
+/// Pixel-space virtual multi-touch contact sent from the host keymapper to `cosmodroid-guest-agent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestTouchPoint {
+    pub slot: u8,
+    pub tracking_id: i32,
+    pub x_px: u32,
+    pub y_px: u32,
+    pub action: GuestTouchAction,
+}
+
 /// Commands sent from the Linux host daemon to `cosmodroid-guest-agent`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -99,6 +118,9 @@ pub enum GuestRequest {
     },
     InjectKeyEvent {
         keycode: u32,
+    },
+    InjectTouchEvents {
+        events: Vec<GuestTouchPoint>,
     },
     SetDisplayMode {
         width: u32,

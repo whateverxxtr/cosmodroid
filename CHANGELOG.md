@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Phase 6 (Keymapper Engine, 10-Slot Multi-Touch, Wayland FPS Pointer Lock, Gamepad Engine & Visual COSMIC Editor)
+- Built deterministic 10-slot `MultiTouchSynthesizer` (`cosmodroid-input::multitouch`) with Linux Multi-Touch Protocol Type B (`ABS_MT_SLOT`, `ABS_MT_TRACKING_ID`, `ABS_MT_POSITION_X/Y`, `BTN_TOUCH`, `SYN_REPORT`) `evdev` frame generation ensuring zero slot collisions across simultaneous WASD, FPS mouse aim, fire, and skill taps.
+- Built stateful `KeymapperEngine` (`cosmodroid-input::engine`) with 8-direction normalized `WASD` (`1/sqrt(2)` diagonal clamping), infinite 360-degree FPS camera look with automatic viewport-edge recentering, cursor-aimed `MOBA` skillshots (`MobaSkillShot`), `RepeatTap`, timed `Macro` sequences, and automatic per-package profile switching on Android foreground changes.
+- Added Wayland FPS pointer-lock controller (`cosmodroid-input::wayland_pointer`) for `zwp_pointer_constraints_v1` / `zwp_relative_pointer_v1` with safe `F1` toggle, `Escape` emergency release, focus-loss unlock, and COSMIC compositor capability probing.
+- Added pure-Rust Linux Gamepad enumerator (`/sys/class/input/js*` detecting Xbox, `DualSense`, and Switch Pro controllers) and dual-mode `GamepadMapper` (`TouchMapped` with radial deadzone + `NativePassthrough`) under `cosmodroid-input::gamepad`.
+- Added atomic `KeymapRepository` (`cosmodroid-input::repository`) storing per-package `.ron` profiles under `~/.config/cosmodroid/keymaps/`, built-in `FPS`/`MOBA`/`RPG` presets, and community `.json`/`.ron` import/export.
+- Extended `cosmodroid-proto`, `cosmodroid-guest-agent` (`InjectTouchEvents` via Android `input touchscreen motionevent` + `MockAndroidSystem` recording), and `cosmodroid-daemon` (`input_ops.rs` managing keymap CRUD, gamepad discovery, foreground auto-switching, and multi-touch forwarding).
+- Added `cosmodroid keymap list|show|preset|export|import|delete` and `cosmodroid gamepad list` CLI subcommands.
+- Built the visual COSMIC Keymapper & Gamepad Editor (`ContextPage::KeymapperEditor` + translucent viewport Keymapper HUD overlay + side toolbar FPS Pointer Lock toggle) in `cosmodroid-ui`.
+
 ### Added — Phase 5 (AOSP x86_64 `EROFS` Image Pipeline, Offline Bundle Importer & Modular Overlays)
 - Added `cosmodroid-image::signing` (`Ed25519` keypair generation with `0600` private key permissions, detached `manifest.json.sig` signing and verification) plus `cosmodroid image keygen`, `build-manifest --sign-key`, `import-offline --public-key`, `verify --public-key`, and `export-offline`.
 - Added incremental channel-aware image updates (`fetch_catalog_for_channel`, `check_image_updates` skipping unchanged `system.erofs` partitions), safe image removal (`remove_image`), and orphan pruning (`cosmodroid image updates|remove|prune`) with UI channel switching (`Stable`/`Beta`/`Nightly`) & image management in Settings.

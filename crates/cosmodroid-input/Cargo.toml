@@ -1,6 +1,6 @@
 [package]
 name = "cosmodroid-input"
-description = "Keymapper profile schema, multi-touch mapping, FPS mouse lock, and gamepad translation for CosmoDroid"
+description = "Keymapper engine, 10-slot multi-touch synthesizer, Wayland FPS pointer lock, and gamepad translation for CosmoDroid"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,11 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+cosmodroid-core.workspace = true
 ron.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

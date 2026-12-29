@@ -105,6 +105,10 @@ pub async fn dispatch_request(
         GuestRequest::InjectKeyEvent { keycode } => {
             ok_or_err("keyevent_failed", system.inject_key_event(*keycode).await)
         }
+        GuestRequest::InjectTouchEvents { events } => ok_or_err(
+            "touch_inject_failed",
+            system.inject_touch_events(events).await,
+        ),
         GuestRequest::SetDisplayMode {
             width,
             height,
@@ -449,6 +453,51 @@ mod tests {
         );
 
         let _ = rpc(&mut host, 7, GuestRequest::Shutdown).await;
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn guest_agent_injects_multitouch_events() {
+        let (mut host, guest) = tokio::io::duplex(4096);
+        let identity = AgentIdentity::default();
+        let mock = Arc::new(MockAndroidSystem::with_defaults());
+        let mock_server = Arc::clone(&mock);
+        let server_task =
+            tokio::spawn(
+                async move { serve_connection(guest, &identity, mock_server.as_ref()).await },
+            );
+
+        let touch_points = vec![
+            cosmodroid_proto::GuestTouchPoint {
+                slot: 0,
+                tracking_id: 1,
+                x_px: 320,
+                y_px: 810,
+                action: cosmodroid_proto::GuestTouchAction::Down,
+            },
+            cosmodroid_proto::GuestTouchPoint {
+                slot: 1,
+                tracking_id: 2,
+                x_px: 1440,
+                y_px: 540,
+                action: cosmodroid_proto::GuestTouchAction::Move,
+            },
+        ];
+
+        assert_eq!(
+            rpc(
+                &mut host,
+                1,
+                GuestRequest::InjectTouchEvents {
+                    events: touch_points.clone(),
+                },
+            )
+            .await,
+            GuestResponse::Ok
+        );
+        assert_eq!(mock.recorded_touch_events().await, touch_points);
+
+        let _ = rpc(&mut host, 2, GuestRequest::Shutdown).await;
         server_task.await.unwrap().unwrap();
     }
 }

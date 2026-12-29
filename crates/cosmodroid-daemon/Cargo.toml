@@ -21,6 +21,7 @@ cosmodroid-core.workspace = true
 cosmodroid-doctor.workspace = true
 cosmodroid-hypervisor.workspace = true
 cosmodroid-image.workspace = true
+cosmodroid-input.workspace = true
 cosmodroid-proto.workspace = true
 cosmodroid-store.workspace = true
 thiserror.workspace = true

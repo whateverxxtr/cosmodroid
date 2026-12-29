@@ -1258,6 +1258,7 @@ dependencies = [
  "cosmodroid-guest-agent",
  "cosmodroid-hypervisor",
  "cosmodroid-image",
+ "cosmodroid-input",
  "cosmodroid-proto",
  "cosmodroid-store",
  "semver",
@@ -1336,9 +1337,12 @@ dependencies = [
 name = "cosmodroid-input"
 version = "0.1.0"
 dependencies = [
+ "cosmodroid-core",
  "ron 0.8.1",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -1378,6 +1382,7 @@ dependencies = [
  "cosmodroid-daemon",
  "cosmodroid-doctor",
  "cosmodroid-image",
+ "cosmodroid-input",
  "cosmodroid-proto",
  "cosmodroid-store",
  "futures-util",

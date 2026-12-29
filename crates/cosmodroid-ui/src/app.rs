@@ -14,6 +14,10 @@ use cosmodroid_core::{
 use cosmodroid_daemon::DaemonClient;
 use cosmodroid_doctor::{HostReport, run_diagnostics};
 use cosmodroid_image::{HttpImageManager, OverlayManager};
+use cosmodroid_input::{
+    GamepadMode, KeymapPresetKind, KeymapRepository, enumerate_linux_gamepads,
+    probe_wayland_pointer_support,
+};
 use cosmodroid_proto::{
     AppUpdateInfo, DaemonEvent, DaemonRequest, DaemonResponse, InstanceSummary, OverlaySummary,
     StoreDetailsInfo, StoreSearchSummary,
@@ -24,8 +28,8 @@ use uuid::Uuid;
 use crate::display_bridge::TransportMode;
 use crate::state::{
     AppSection, CompatFilter, ContextPage, CreateInstanceDraft, DaemonConnectionState,
-    ImageDownloadProgressUi, InstallProgressUi, PlayAuthUiState, StoreSourceFilter, UiState,
-    ViewportState,
+    ImageDownloadProgressUi, InstallProgressUi, KeymapperUiState, PlayAuthUiState,
+    StoreSourceFilter, UiState, ViewportState,
 };
 use crate::views;
 
@@ -36,6 +40,7 @@ const APP_ICON: &[u8] = include_bytes!("../resources/icons/cosmodroid.svg");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     NewInstance,
+    KeymapperEditor,
     RunDoctor,
     About,
 }
@@ -46,6 +51,7 @@ impl menu::action::MenuAction for MenuAction {
     fn message(&self) -> Self::Message {
         match self {
             Self::NewInstance => Message::ToggleContextPage(ContextPage::CreateInstance),
+            Self::KeymapperEditor => Message::ToggleContextPage(ContextPage::KeymapperEditor),
             Self::RunDoctor => Message::RunDoctor,
             Self::About => Message::ToggleContextPage(ContextPage::About),
         }
@@ -125,6 +131,23 @@ pub enum Message {
     ToggleMute,
     ToggleFpsHud,
     ToggleKeymapOverlay,
+    KeymapPackageChanged(String),
+    ApplyKeymapPreset(KeymapPresetKind),
+    SelectSavedKeymap(String),
+    KeymapNewKindSelected(usize),
+    KeymapNewKeyChanged(String),
+    KeymapNewLabelChanged(String),
+    KeymapNewXChanged(String),
+    KeymapNewYChanged(String),
+    AddKeymapBinding,
+    RemoveKeymapBinding(usize),
+    AdjustFpsSensitivity(f32),
+    SetGamepadMode(GamepadMode),
+    ToggleFpsPointerLock,
+    RefreshGamepads,
+    SaveKeymapProfile,
+    DeleteKeymapProfile(String),
+    KeymapSaved(Result<String, String>),
     AndroidNavBack,
     AndroidNavHome,
     DismissToast,
@@ -213,6 +236,19 @@ impl cosmic::Application for CosmoDroidApp {
             .ok()
             .and_then(|mgr| crate::store_tasks::list_local_overlay_summaries(&mgr).ok())
             .unwrap_or_default();
+        let saved_keymaps = KeymapRepository::new(paths.clone())
+            .list_profiles()
+            .unwrap_or_default();
+        let mut keymapper = KeymapperUiState {
+            saved_profiles: saved_keymaps.clone(),
+            wayland_fps_summary: probe_wayland_pointer_support().summary,
+            gamepads: enumerate_linux_gamepads(),
+            ..KeymapperUiState::default()
+        };
+        if let Some(first_prof) = saved_keymaps.into_iter().next() {
+            keymapper.package_input.clone_from(&first_prof.package_name);
+            keymapper.active_profile = first_prof;
+        }
         let host_report = run_diagnostics();
 
         let active_instance_id = instances.first().map(|i| i.id);
@@ -251,6 +287,7 @@ impl cosmic::Application for CosmoDroidApp {
             overlay_source_draft: String::new(),
             overlay_kind_index: 0,
             offline_bundle_path_draft: String::new(),
+            keymapper,
             last_toast: None,
         };
 
@@ -276,6 +313,7 @@ impl cosmic::Application for CosmoDroidApp {
                 &self.key_binds,
                 vec![
                     menu::Item::Button("Yeni Örnek Oluştur", None, MenuAction::NewInstance),
+                    menu::Item::Button("Keymapper Editörü", None, MenuAction::KeymapperEditor),
                     menu::Item::Button("Sistemi Tara (Doctor)", None, MenuAction::RunDoctor),
                     menu::Item::Divider,
                     menu::Item::Button("Hakkında", None, MenuAction::About),
@@ -294,6 +332,9 @@ impl cosmic::Application for CosmoDroidApp {
         vec![
             widget::button::standard(daemon_badge)
                 .on_press(Message::RefreshDaemon)
+                .into(),
+            widget::button::standard("Keymapper")
+                .on_press(Message::ToggleContextPage(ContextPage::KeymapperEditor))
                 .into(),
             widget::button::standard("Kontroller")
                 .on_press(Message::ToggleContextPage(ContextPage::QuickControls))
@@ -331,6 +372,11 @@ impl cosmic::Application for CosmoDroidApp {
                 Message::ToggleContextPage(ContextPage::AppDetails),
             )
             .title("Uygulama Detayları"),
+            ContextPage::KeymapperEditor => widget::context_drawer(
+                views::keymapper::drawer_view(&self.state),
+                Message::ToggleContextPage(ContextPage::KeymapperEditor),
+            )
+            .title("COSMIC Keymapper & Gamepad"),
         }
     }
 
@@ -451,6 +497,8 @@ impl cosmic::Application for CosmoDroidApp {
             Message::RequestUninstallApp(pkg) => self.spawn_uninstall_app(pkg),
             Message::AuthenticatePlayAnonymous => self.spawn_play_auth_anonymous(),
             Message::LogoutPlay => self.spawn_play_logout(),
+            Message::SaveKeymapProfile => self.spawn_save_keymap_profile(),
+            Message::DeleteKeymapProfile(pkg) => self.spawn_delete_keymap_profile(pkg),
             Message::InstanceActionFinished(Ok(outcome)) => {
                 self.state.last_toast = Some(outcome.message.clone());
                 self.state.viewport.status_banner = outcome.message;
@@ -551,6 +599,27 @@ impl CosmoDroidApp {
             }
             Message::DismissToast => self.state.last_toast = None,
             Message::OpenUrl(url) => self.state.last_toast = Some(format!("Bağlantı: {url}")),
+            other => self.handle_keymapper_sync_message(other),
+        }
+    }
+
+    fn handle_keymapper_sync_message(&mut self, message: Message) {
+        match message {
+            Message::KeymapPackageChanged(p) => self.state.keymapper.package_input = p,
+            Message::ApplyKeymapPreset(kind) => self.on_apply_keymap_preset(kind),
+            Message::SelectSavedKeymap(pkg) => self.on_select_saved_keymap(&pkg),
+            Message::KeymapNewKindSelected(idx) => self.state.keymapper.new_binding_kind = idx,
+            Message::KeymapNewKeyChanged(k) => self.state.keymapper.new_key_input = k,
+            Message::KeymapNewLabelChanged(l) => self.state.keymapper.new_label_input = l,
+            Message::KeymapNewXChanged(x) => self.state.keymapper.new_x_input = x,
+            Message::KeymapNewYChanged(y) => self.state.keymapper.new_y_input = y,
+            Message::AddKeymapBinding => self.on_add_keymap_binding(),
+            Message::RemoveKeymapBinding(idx) => self.on_remove_keymap_binding(idx),
+            Message::AdjustFpsSensitivity(delta) => self.on_adjust_fps_sensitivity(delta),
+            Message::SetGamepadMode(mode) => self.on_set_gamepad_mode(mode),
+            Message::ToggleFpsPointerLock => self.on_toggle_fps_pointer_lock(),
+            Message::RefreshGamepads => self.on_refresh_gamepads(),
+            Message::KeymapSaved(res) => self.on_keymap_saved(res),
             _ => {}
         }
     }
@@ -634,7 +703,26 @@ impl CosmoDroidApp {
                 });
             }
             DaemonEvent::ForegroundPackageChanged { package_name, .. } => {
-                self.state.viewport.status_banner = format!("Ön plan uygulaması: {package_name}");
+                if let Some(found) = self
+                    .state
+                    .keymapper
+                    .saved_profiles
+                    .iter()
+                    .find(|p| p.package_name == package_name)
+                    .cloned()
+                {
+                    let prof_name = found.profile_name.clone();
+                    self.state
+                        .keymapper
+                        .package_input
+                        .clone_from(&found.package_name);
+                    self.state.keymapper.active_profile = found;
+                    self.state.viewport.status_banner =
+                        format!("Ön plan: {package_name} • Aktif Keymap: {prof_name}");
+                } else {
+                    self.state.viewport.status_banner =
+                        format!("Ön plan uygulaması: {package_name}");
+                }
             }
             DaemonEvent::InstanceStateChanged { .. } | DaemonEvent::AndroidNotification { .. } => {}
         }

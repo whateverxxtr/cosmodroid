@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::messages::InstalledAppInfo;
+use crate::messages::{GuestTouchPoint, InstalledAppInfo};
 
 /// Current UI/CLI <-> Daemon IPC protocol version.
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
@@ -117,6 +117,26 @@ pub struct ImageUpdateSummary {
     pub incremental_download_bytes: u64,
 }
 
+/// Summary of a saved per-package `.ron` keymapper profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeymapSummary {
+    pub package_name: String,
+    pub profile_name: String,
+    pub binding_count: usize,
+    pub gamepad_mode: String,
+}
+
+/// Connected Linux gamepad discovered from `/sys/class/input/js*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamepadInfo {
+    pub id: String,
+    pub name: String,
+    pub device_path: String,
+    pub layout: String,
+    pub vendor_id: Option<u16>,
+    pub product_id: Option<u16>,
+}
+
 /// Requests sent from the `libcosmic` UI or `cosmodroid` CLI to the local daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -197,6 +217,25 @@ pub enum DaemonRequest {
     },
     RemoveOverlay {
         id: String,
+    },
+    ListKeymapProfiles,
+    GetKeymapProfile {
+        package_name: String,
+    },
+    SaveKeymapProfile {
+        profile_ron: String,
+    },
+    DeleteKeymapProfile {
+        package_name: String,
+    },
+    ListGamepads,
+    InjectTouchEvents {
+        instance_id: String,
+        events: Vec<GuestTouchPoint>,
+    },
+    NotifyForegroundPackage {
+        instance_id: String,
+        package_name: String,
     },
     SearchStore {
         query: String,
@@ -308,6 +347,20 @@ pub enum DaemonResponse {
     },
     PrunedImages {
         removed_ids: Vec<String>,
+    },
+    KeymapProfiles {
+        items: Vec<KeymapSummary>,
+    },
+    KeymapProfileRon {
+        package_name: String,
+        profile_ron: String,
+    },
+    Gamepads {
+        items: Vec<GamepadInfo>,
+    },
+    ActiveKeymapChanged {
+        package_name: String,
+        profile_name: Option<String>,
     },
     Ok,
     Error {

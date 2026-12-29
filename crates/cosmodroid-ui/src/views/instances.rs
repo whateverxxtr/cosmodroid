@@ -137,6 +137,10 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
             );
     }
 
+    if state.viewport.show_keymap_overlay {
+        content = content.push(build_keymap_overlay_card(state));
+    }
+
     widget::container(content)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -147,9 +151,37 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
         .into()
 }
 
+fn build_keymap_overlay_card(state: &UiState) -> Element<'_, Message> {
+    let km = &state.keymapper;
+    let lock_badge = if km.fps_pointer_locked {
+        "FPS Kilidi: AÇIK"
+    } else {
+        "FPS Kilidi: Kapalı (F1)"
+    };
+    let mut overlay_col = widget::column::with_capacity(km.active_profile.bindings.len() + 2)
+        .push(widget::text::caption(format!(
+            "Keymapper Katmanı: {} ({}) • {lock_badge} • Gamepad: {:?}",
+            km.active_profile.profile_name,
+            km.active_profile.package_name,
+            km.active_profile.gamepad_mode
+        )))
+        .spacing(2);
+    for binding in km.active_profile.bindings.iter().take(6) {
+        overlay_col = overlay_col.push(widget::text::caption(format!("  • {}", binding.summary())));
+    }
+    cosmic_card(overlay_col)
+}
+
 fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
     let sp = cosmic::theme::spacing();
-    let col = widget::column::with_capacity(9)
+    let fps_btn = if state.keymapper.fps_pointer_locked {
+        widget::button::suggested("FPS Kilidi: Açık")
+    } else {
+        widget::button::standard("FPS Kilidi (F1)")
+    }
+    .on_press(Message::ToggleFpsPointerLock);
+
+    let col = widget::column::with_capacity(11)
         .push(widget::text::caption("Kontrol"))
         .push(
             widget::button::standard(if state.viewport.orientation == Orientation::Landscape {
@@ -177,11 +209,16 @@ fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
         )
         .push(
             widget::button::standard(if state.viewport.show_keymap_overlay {
-                "Tuşlar: Açık"
+                "Katman: Açık"
             } else {
-                "Tuşlar: Kapalı"
+                "Katman: Kapalı"
             })
             .on_press(Message::ToggleKeymapOverlay),
+        )
+        .push(fps_btn)
+        .push(
+            widget::button::suggested("Keymapper Editörü")
+                .on_press(Message::ToggleContextPage(ContextPage::KeymapperEditor)),
         )
         .push(v_spacer())
         .push(widget::button::standard("Geri").on_press(Message::AndroidNavBack))
@@ -194,7 +231,7 @@ fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
         .align_x(Alignment::Center);
 
     widget::container(cosmic_card(col))
-        .width(Length::Fixed(138.0))
+        .width(Length::Fixed(148.0))
         .height(Length::Fill)
         .into()
 }
