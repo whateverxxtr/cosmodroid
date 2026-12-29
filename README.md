@@ -1,135 +1,251 @@
+<div align="center">
+
+<img src="crates/cosmodroid-ui/resources/icons/cosmodroid.svg" alt="CosmoDroid Logo" width="112" height="112" />
+
 # CosmoDroid
 
-**CosmoDroid**, Linux için **Waydroid (LXC konteyner) tabanlı olmayan**, **KVM donanım sanallaştırması** kullanan, **COSMIC masaüstü temalarına (`libcosmic`) doğal uyumlu** ve yerleşik mağaza/tek tıkla kurulum hedefleyen açık kaynaklı (GPL-3.0) bir Android emülatörüdür.
+**Linux için yeni nesil, ışık hızında Android oyun ve uygulama platformu.**  
+*Waydroid yok. Kernel yaması yok. Saf KVM gücü, Vulkan GPU hızlandırma ve COSMIC masaüstüne doğuştan uyum.*
 
-## Temel Mimari İlkeler
+[![Release](https://img.shields.io/github/v/release/whateverxxtr/cosmodroid?style=for-the-badge&color=3584e4&label=Sürüm)](https://github.com/whateverxxtr/cosmodroid/releases/latest)
+[![License](https://img.shields.io/badge/Lisans-GPL--3.0-2ec27e?style=for-the-badge)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/Rust%20%2B%20libcosmic-1.0-f66151?style=for-the-badge&logo=rust&logoColor=white)](https://github.com/pop-os/libcosmic)
+[![Platform](https://img.shields.io/badge/Linux-Wayland%20%7C%20COSMIC%20%7C%20GNOME%20%7C%20KDE-9141ac?style=for-the-badge&logo=linux&logoColor=white)](#kurulum)
 
-- **Gerçek Sanallaştırma (Waydroid Yok):** KVM + `QEMU 9.2+` ve Rust tabanlı `crosvm` üzerinde `VirtIO-GPU` (`Venus Vulkan` / `gfxstream` / `VirGL`) ile tam izolasyon ve yüksek grafik performansı.
-- **COSMIC Native Arayüz:** Rust + `libcosmic` ile COSMIC masaüstü renk, vurgu, köşe yarıçapı ve buzlu cam temalarına anlık canlı uyum (GNOME, KDE ve diğer Wayland masaüstlerinde de bağımsız çalışır).
-- **İlk Açılışta İmaj İndirme (`EROFS + CoW`):** Uygulama paketi hafif kalır; ilk açılışta SHA-256 doğrulamalı, salt-okunur `EROFS` Android imajı indirilir. Tüm çoklu örnekler aynı taban imajı paylaşıp yalnızca kendi Copy-on-Write `userdata` katmanını yazar.
-- **Sıfır ADB Bağımlılığı (`virtio-vsock`):** Host ile Android içindeki hafif Rust `guest-agent` arasında uzunluk önekli MessagePack RPC protokolü.
-- **Açık Kaynak Temizliği:** Repoda hiçbir kapalı kaynak ikili dosya (GApps, `libhoudini`, `libndk_translation`) barındırılmaz; varsayılan katman tamamen açık kaynak AOSP + `microG` olarak kurgulanır.
+[🚀 Hemen Kur](#kurulum) · [✨ Neden CosmoDroid?](#neden-cosmodroid) · [⚔️ Karşılaştırma](#karsilastirma) · [🔄 Otomatik Güncelleme](#otomatik-guncelleme) · [🛠️ Geliştiriciler](#gelistiriciler)
 
-## Workspace Yapısı
+</div>
+
+---
+
+## 🎯 Linux'ta BlueStacks Kalitesinde Android Deneyimi — Ama %100 Açık Kaynak
+
+Linux kullanıcıları yıllarca ya çekirdek (kernel) uyumluluğuyla boğuşan konteyner çözümleriyle uğraştı ya da hantal, masaüstüne hiç uymayan emülatörlerle yetindi.
+
+**CosmoDroid bu oyunu değiştiriyor.**  
+Baştan sona **Rust** ve **COSMIC (`libcosmic` 1.0)** ile geliştirilen CosmoDroid, gerçek **KVM donanım sanallaştırması** ve **VirtIO-GPU Vulkan** hızlandırması sayesinde Android oyunlarını ve uygulamalarını sanki yerel bir Linux uygulamasıymış gibi çalıştırır — üstelik **tek tıkla mağaza kurulumu, yerleşik Keymapper, Gamepad desteği ve Çoklu Örnek (Multi-Instance)** gücüyle!
+
+---
+
+<a id="neden-cosmodroid"></a>
+## ✨ Neden CosmoDroid?
+
+| Özellik | Sana Ne Kazandırır? |
+| :--- | :--- |
+| ⚡ **Saf KVM + Vulkan GPU Gücü** | AMD & Intel'de **Mesa Venus (Zero-Copy DMA-BUF)**, NVIDIA'da **crosvm + gfxstream** ile takılmasız, yüksek FPS oyun performansı. Özel Linux kernel'ına gerek yok! |
+| 🎮 **Pro Seviye Keymapper & Gamepad** | 10 parmak çakışmasız Multi-Touch motoru, **WASD**, **360° FPS fare kilidi** (`Wayland pointer-constraints`), MOBA skillshot, makrolar ve **Xbox / DualSense / Switch Pro** desteği. |
+| 🎨 **COSMIC Masaüstünün Doğal Parçası** | Karanlık/aydınlık tema, vurgu rengi, köşe yarıçapı ve buzlu cam yüzeylerini anlık senkronize eder. GNOME ve KDE Plasma (Wayland) üzerinde de harika görünür. |
+| 🛍️ **Yerleşik Google Play & F-Droid Mağazası** | Tarayıcıda APK aramaya son. Tek tıkla ara, uyumluluk rozetini gör, Split-APK / OBB / `.xapk` / `.apkm` kur ve doğrudan masaüstü menüne kısayol ekle. |
+| 🧩 **Çoklu Örnek, Eco-Mode & Sync** | Aynı anda birden fazla hesap/cihaz aç, arka plandakileri **Eco-Mode** ile soğut, **Multi-Instance Sync** ile tek elden kontrol et, tek tıkla **Snapshot** al veya bir uygulamayı bağımsız pencerede aç. |
+| 🪶 **Hafif Paket, Şeffaf Mimari** | Kurulum dosyasına GB'larca `.iso` gömmez. İlk açılışta `SHA-256` doğrulamalı salt-okunur `EROFS` Android imajını indirir; tüm örnekler aynı tabanı paylaşır, disk alanını sömürmez. |
+| 🔄 **GitHub'dan Tek Tıkla Güncelleme** | Yeni sürüm çıktığında uygulama sana haber verir; `SHA256SUMS` doğrulamasıyla indirip kendini atomik olarak günceller. |
+
+---
+
+<a id="karsilastirma"></a>
+## ⚔️ Neden Waydroid veya Diğerleri Değil?
+
+| Kriter | **CosmoDroid** | Waydroid (LXC) | Geleneksel Emülatörler |
+| :--- | :---: | :---: | :---: |
+| **Standart Linux Kernel ile Çalışır (Özel Kernel Yok)** | ✅ | ❌ *(binder/ashmem gerekir)* | ✅ |
+| **NVIDIA GPU Hızlandırma (`crosvm + gfxstream`)** | ✅ | ⚠️ *(çoğunlukla yazılım)* | ⚠️ |
+| **Gerçek Çoklu Örnek + Eco-Mode + Multi-Sync** | ✅ | ❌ | ⚠️ *(ağır / kapalı kaynak)* |
+| **Yerleşik Görsel Keymapper + 360° FPS Fare Kilidi** | ✅ | ❌ | ⚠️ *(Linux desteği yok)* |
+| **Yerleşik Google Play + F-Droid Mağaza & `.xapk`** | ✅ | ❌ | ⚠️ *(reklamlı)* |
+| **COSMIC Desktop (`libcosmic`) Canlı Tema Uyumu** | ✅ | ❌ | ❌ |
+| **%100 Açık Kaynak (`GPL-3.0`) & Reklamsız** | ✅ | ✅ | ❌ |
+
+---
+
+<a id="kurulum"></a>
+## 🚀 Kurulum
+
+### Sistem Gereksinimleri
+- **64-bit Linux** (Pop!_OS / COSMIC, Ubuntu 24.04+, Fedora, Arch vb.)
+- BIOS/UEFI'de açık donanım sanallaştırma (**Intel VT-x** veya **AMD-V**)
+- Sanallaştırma motoru olarak `qemu-system-x86` *(veya NVIDIA için `crosvm`)*
+
+---
+
+### Seçenek 1 — Pop!_OS / Ubuntu / Debian (`.deb` — En Kolay ⭐)
+
+1. [**GitHub Releases**](https://github.com/whateverxxtr/cosmodroid/releases/latest) sayfasından `cosmodroid_1.0.0_amd64.deb` dosyasını indirin (veya terminalden tek komutla çekin):
+   ```bash
+   curl -LO https://github.com/whateverxxtr/cosmodroid/releases/latest/download/cosmodroid_1.0.0_amd64.deb
+   sudo apt install ./cosmodroid_1.0.0_amd64.deb
+   ```
+2. Kullanıcı servisini ve KVM izinlerini tek seferde ayarlayın:
+   ```bash
+   cosmodroid setup --apply-user
+   cosmodroid setup --print-privileged-fix | bash
+   systemctl --user daemon-reload && systemctl --user enable --now cosmodroid-daemon.service
+   ```
+3. Uygulama menünüzden **CosmoDroid**'i açın *(veya terminalden `cosmodroid-ui` yazın)* — bitti!
+
+> **Not:** `kvm` / `render` grubuna yeni eklendiyseniz izinlerin geçerli olması için oturumu bir kez kapatıp açın.
+
+---
+
+### Seçenek 2 — Tüm Linux Dağıtımları (Taşınabilir `.zip` / `.tar.zst`)
+
+Herhangi bir dağıtımda doğrudan çalışan ikili paket:
+
+```bash
+mkdir -p ~/.local/bin
+curl -LO https://github.com/whateverxxtr/cosmodroid/releases/latest/download/cosmodroid-linux-x86_64.zip
+unzip -o cosmodroid-linux-x86_64.zip 'bin/*' -d ~/.local/
+chmod +x ~/.local/bin/cosmodroid*
+
+# Masaüstü kısayolu, arka plan daemon'u ve KVM/udev izinlerini kur:
+~/.local/bin/cosmodroid setup --apply-user --bin-dir ~/.local/bin
+~/.local/bin/cosmodroid setup --print-privileged-fix | bash
+systemctl --user daemon-reload && systemctl --user enable --now cosmodroid-daemon.service
+
+# Başlat!
+~/.local/bin/cosmodroid-ui
+```
+
+---
+
+### Seçenek 3 — Arch Linux, Fedora & Flatpak
+
+- **Arch Linux (AUR tarifi):**
+  ```bash
+  git clone https://github.com/whateverxxtr/cosmodroid.git
+  cd cosmodroid/packaging/aur && makepkg -si
+  ```
+- **Fedora (RPM):**
+  ```bash
+  rpmbuild -ba packaging/rpm/cosmodroid.spec
+  ```
+- **Flatpak (COSMIC Store / Flathub uyumlu):**
+  ```bash
+  flatpak-builder --user --install --force-clean build-dir \
+    packaging/flatpak/io.github.cosmodroid.CosmoDroid.yml
+  ```
+
+---
+
+### Seçenek 4 — Kaynak Koddan Derleme (Rust 1.93+)
+
+```bash
+# Ubuntu / Pop!_OS için gerekli sistem kütüphaneleri:
+sudo apt update && sudo apt install -y \
+  build-essential pkg-config libxkbcommon-dev libwayland-dev \
+  libdbus-1-dev libegl-dev libgbm-dev libfontconfig-dev libexpat1-dev \
+  qemu-system-x86 qemu-utils
+
+# Klonla, derle ve ~/.local/bin altına kur:
+git clone https://github.com/whateverxxtr/cosmodroid.git
+cd cosmodroid
+cargo build --release --workspace --locked
+
+mkdir -p ~/.local/bin
+install -m755 target/release/cosmodroid target/release/cosmodroid-daemon \
+  target/release/cosmodroid-ui target/release/cosmodroid-guest-agent ~/.local/bin/
+
+~/.local/bin/cosmodroid setup --apply-user --bin-dir ~/.local/bin
+~/.local/bin/cosmodroid-ui
+```
+
+---
+
+## 🎉 İlk Açılışta Ne Olur?
+
+1. **Kurulum Sihirbazı Açılır:** Donanımını (`/dev/kvm`, GPU sürücüsü, Vulkan/Venus veya `crosvm` desteği) otomatik tarar ve en hızlı yapılandırmayı seçer.
+2. **Android İmajını Tek Tıkla İndirir:** İlk açılışta `SHA-256` doğrulamalı, salt-okunur Android `EROFS` imajını çeker (veya elindeki çevrimdışı paketi içe aktarır).
+3. **Oyuna Başla:** Yerleşik **Mağaza** sekmesinden uygulamanı kur, istersen **Keymapper**'dan FPS/MOBA profilini tek tıkla aç ve tam ekranda oyna!
+
+---
+
+<a id="otomatik-guncelleme"></a>
+## 🔄 Otomatik Güncelleme
+
+CosmoDroid yeni sürümleri doğrudan GitHub Releases üzerinden takip eder:
+
+- **Arayüzden:** Yeni sürüm çıktığında üst çubukta **`Güncelleme: vX.Y.Z`** rozeti belirir. **Ayarlar & Sistem → Güncelle ve Atomik Uygula** butonuna basman yeterli.
+- **Terminalden:**
+  ```bash
+  cosmodroid update check   # Yeni sürüm var mı kontrol et
+  cosmodroid update apply   # SHA-256 doğrulamalı indir ve atomik güncelle
+  ```
+
+---
+
+## 🧰 Faydalı Komutlar (Power User)
+
+<details>
+<summary><b>CLI kısayollarını görmek için tıklayın</b> (<code>doctor</code>, <code>bench</code>, <code>backup</code>, <code>instance</code>, <code>sync</code>, <code>store</code>, <code>keymap</code>)</summary>
+
+```bash
+# Sistem & GPU teşhisi ve performans kıyaslaması
+cosmodroid doctor
+cosmodroid bench --markdown
+
+# Gizlilik maskeli hata raporu (.zip) ve taşınabilir profil yedeği
+cosmodroid support-bundle
+cosmodroid backup export --out ./cosmodroid-backup.zip
+cosmodroid backup import ./cosmodroid-backup.zip
+
+# Çoklu örnek, crosvm + NVIDIA gfxstream, Eco-Mode, Snapshot & Sync
+cosmodroid instance create "Main Gaming" --profile asus-rog-phone-9 --group Main
+cosmodroid instance clone "Main Gaming" "Farm Account"
+cosmodroid instance configure "Farm Account" --hypervisor crosvm --gpu gfxstream --ram-mib 3072
+cosmodroid instance eco "Farm Account" --on --fps 10 --policy throttle
+cosmodroid instance snapshot create "Main Gaming" before-update
+cosmodroid sync start "Main Gaming" "Farm Account" --jitter-ms 25
+
+# Mağaza, .xapk kurulumu, Tek Pencere Modu ve Keymapper
+cosmodroid store search "vlc"
+cosmodroid store install "Main Gaming" org.videolan.vlc --source auto
+cosmodroid app single-window "Main Gaming" org.fdroid.fdroid --pin-shortcut
+cosmodroid keymap preset com.supercell.brawlstars --kind moba
+cosmodroid gamepad list
+
+# Kabuk otomatik tamamlama (bash / zsh / fish)
+cosmodroid completions bash > ~/.local/share/bash-completion/completions/cosmodroid
+```
+
+</details>
+
+---
+
+<a id="gelistiriciler"></a>
+## 🛠️ Geliştiriciler ve Mimari
+
+CosmoDroid, sıfır `unsafe` (`unsafe_code = "forbid"`), sıfır ADB bağımlılığı (`virtio-vsock` + MessagePack RPC) ve modüler 12-crate Rust 2024 workspace mimarisi üzerine kuruludur.
+
+<details>
+<summary><b>Workspace crate yapısını ve test komutlarını görmek için tıklayın</b></summary>
 
 | Crate | Sorumluluk |
 | :--- | :--- |
 | `cosmodroid-core` | Örnek ayarları, Eco-Mode, Sync, sanal sensörler, düzen presetleri, RAM bütçe koruması, cihaz profilleri, COSMIC `.desktop` kısayol üreteci ve XDG dizin çözümleyici |
-| `cosmodroid-proto` | Host <-> Android `virtio-vsock` ve UI/CLI <-> Daemon MessagePack RPC çerçeveleme ve mesaj şemaları |
+| `cosmodroid-proto` | Host ↔ Android `virtio-vsock` ve UI/CLI ↔ Daemon MessagePack RPC çerçeveleme ve şemaları |
 | `cosmodroid-doctor` | KVM, `vhost-vsock`, RAM, GPU/DRM/Vulkan, QEMU 9.2+ & `crosvm`/`gfxstream`, COSMIC ve PipeWire teşhis motoru |
-| `cosmodroid-hypervisor` | `HypervisorBackend` soyutlaması (`QemuBackend`, `CrosvmBackend`, `MultiHypervisorBackend`), `CoW` disk yöneticisi, disk snapshot yöneticisi ve Linux `/proc` canlı telemetri okuyucusu |
-| `cosmodroid-image` | İlk açılış `EROFS` imaj indiricisi, deterministik `manifest.json`/`catalog.json` paketleyicisi, çevrimdışı All-in-One içe/dışa aktarıcı ve modüler `microG`/ARM overlay yöneticisi |
-| `cosmodroid-store` | Çok kaynaklı mağaza motoru (`Google Play` storefront + `FDFE` `Protobuf` Split-APK/OBB, `F-Droid` API, `.xapk`/`.apkm`/`.apks` çözücü, uyumluluk rozetleri, ikon önbelleği ve SHA-256 indirici) |
-| `cosmodroid-input` | 10-slot çakışmasız Multi-Touch sentezleyicisi, `KeymapperEngine` (WASD, 360° FPS fare kilidi, MOBA skillshot, makro), Wayland `pointer-constraints` denetleyicisi, Linux Gamepad motoru ve `.ron`/`.json` profil deposu |
-| `cosmodroid-guest-agent` | Android içinde `AF_VSOCK` (port 5500) / Unix-socket ile çalışan hafif Rust ajanı (`pm`/`am`/`wm`/`input`, Split-APK + OBB kurucu, multi-touch, `VirtualDisplay`, Eco FPS limiti ve GPS/pil/uçak modu) |
-| `cosmodroid-daemon` | Unix-socket + `AF_VSOCK` çoklu örnek (`QEMU` + `crosvm`), Eco-Mode, toplu grup işlemleri, oransal Multi-Instance Sync, disk snapshot, canlı telemetri/OOM koruması, imaj/overlay, mağaza, keymapper ve GitHub güncelleyici orkestratörü (`cosmodroid-daemon`) |
-| `cosmodroid-updater` | GitHub Releases `SHA256SUMS` (+ opsiyonel `Ed25519`) atomik self-updater, gizlilik maskeli tanı paketi, taşınabilir `.zip` yedekleme/geri yükleme, `systemd`/`.desktop`/KVM kurulum yardımcısı ve yerleşik performans kıyaslama motoru |
-| `cosmodroid-ui` | `libcosmic` 1.0 tabanlı COSMIC native masaüstü uygulaması (İlk Kurulum Sihirbazı, GitHub Güncelleyici, canlı Mağaza, Kütüphane, Örnekler, Modüler Overlay Yöneticisi, Görsel COSMIC Keymapper Editörü, Çoklu Örnek/Eco/Sync/Snapshot/Sensör Yöneticisi) + `DMA-BUF` ekran köprüsü (`cosmodroid-ui`) |
-| `cosmodroid-cli` | `cosmodroid` komut satırı arayüzü (`doctor`, `setup`, `update`, `support-bundle`, `bench`, `backup`, `completions`, `paths`, `config`, `daemon`, `image`, `overlay`, `instance`, `sync`, `sensor`, `app`, `store`, `keymap`, `gamepad`, `profiles`, `keymap-template`) |
-
-## Hızlı Başlangıç
+| `cosmodroid-hypervisor` | `QemuBackend`, `CrosvmBackend`, `MultiHypervisorBackend`, `CoW` disk ve snapshot yöneticisi, `/proc` canlı telemetri |
+| `cosmodroid-image` | İlk açılış `EROFS` imaj indiricisi, `Ed25519` imzalayıcı, çevrimdışı paketleyici ve modüler `microG`/overlay yöneticisi |
+| `cosmodroid-store` | `Google Play` storefront + `FDFE` `Protobuf` Split-APK/OBB, `F-Droid` API, `.xapk`/`.apkm`/`.apks` çözücü ve ikon önbelleği |
+| `cosmodroid-input` | 10-slot Multi-Touch sentezleyicisi, `KeymapperEngine`, Wayland `pointer-constraints` ve Linux Gamepad motoru |
+| `cosmodroid-guest-agent` | Android içinde `AF_VSOCK` (port 5500) ile çalışan hafif Rust ajanı |
+| `cosmodroid-daemon` | Çoklu örnek, Eco-Mode, Sync, snapshot, mağaza, keymapper ve self-updater orkestratörü |
+| `cosmodroid-updater` | GitHub Releases `SHA256SUMS`/`Ed25519` self-updater, gizlilik maskeli tanı paketi, yedekleme, `setup` ve `bench` motoru |
+| `cosmodroid-ui` | `libcosmic` 1.0 COSMIC native masaüstü uygulaması + `DMA-BUF` ekran köprüsü |
+| `cosmodroid-cli` | `cosmodroid` komut satırı aracı |
 
 ```bash
-# Sisteminizin KVM, GPU/Vulkan, disk, grup izinleri, QEMU/crosvm ve COSMIC hazırlığını kontrol edin:
-cargo run -p cosmodroid-cli -- doctor
-
-# Makine tarafından okunabilir JSON çıktısı (bug raporları için) veya CI katı modu:
-cargo run -p cosmodroid-cli -- doctor --json
-cargo run -p cosmodroid-cli -- doctor --strict
-
-# Kullanıcı systemd servisi + COSMIC .desktop kurulumunu uygulayın ve sudo KVM/udev betiğini görün:
-cargo run -p cosmodroid-cli -- setup --apply-user
-cargo run -p cosmodroid-cli -- setup --print-privileged-fix
-
-# GitHub deponuzu tanımlayın ve yeni sürümleri SHA-256 doğrulamalı olarak denetleyip atomik güncelleyin:
-cargo run -p cosmodroid-cli -- update set-repo <KULLANICI>/<DEPO>
-cargo run -p cosmodroid-cli -- update check
-cargo run -p cosmodroid-cli -- update apply
-
-# Gizlilik maskeli tanı paketi, taşınabilir yedek, performans kıyaslaması ve kabuk tamamlamaları:
-cargo run -p cosmodroid-cli -- support-bundle
-cargo run -p cosmodroid-cli -- bench --markdown
-cargo run -p cosmodroid-cli -- backup export --out ./cosmodroid-backup.zip
-cargo run -p cosmodroid-cli -- completions bash
-
-# Arka plan orkestratör daemon'unu başlatın (ayrı terminalde):
-cargo run -p cosmodroid-daemon
-cargo run -p cosmodroid-cli -- daemon status
-
-# COSMIC native masaüstü arayüzünü (libcosmic) başlatın:
-cargo run -p cosmodroid-ui
-
-# Android EROFS imajlarını listeleyin, çekin, Ed25519 ile doğrulayın, güncelleme denetleyin veya USB paketi dışa aktarın:
-cargo run -p cosmodroid-cli -- image list
-cargo run -p cosmodroid-cli -- image updates --channel stable
-cargo run -p cosmodroid-cli -- image pull aosp-15-x86_64
-cargo run -p cosmodroid-cli -- image import-offline ./cosmodroid-offline-bundle/ --public-key ./cosmodroid-release.pub
-cargo run -p cosmodroid-cli -- image export-offline aosp-15-x86_64 --out ./usb-bundle --compress-zstd
-cargo run -p cosmodroid-cli -- image prune
-
-# Modüler salt-okunur EROFS eklentilerini (açık kaynak microG veya kullanıcı ARM çeviricisi) yönetin:
-cargo run -p cosmodroid-cli -- overlay install microg-0.3.6 --kind microg --min-api 34 --max-api 36 --source ./microg.erofs.zst
-cargo run -p cosmodroid-cli -- overlay list
-cargo run -p cosmodroid-cli -- overlay verify --all
-
-# Çoklu Android VM örneği oluşturun, crosvm'ye geçirin, Eco-Mode/Snapshot/Sync/Sensör kullanın:
-cargo run -p cosmodroid-cli -- instance create "Main Gaming" --profile asus-rog-phone-9 --group Main
-cargo run -p cosmodroid-cli -- instance clone "Main Gaming" "Farm Account"
-cargo run -p cosmodroid-cli -- instance configure "Farm Account" --hypervisor crosvm --gpu gfxstream --ram-mib 3072 --group Farm
-cargo run -p cosmodroid-cli -- instance dry-run "Farm Account" --hypervisor crosvm --gpu gfxstream
-cargo run -p cosmodroid-cli -- instance eco "Farm Account" --on --fps 10 --policy throttle
-cargo run -p cosmodroid-cli -- instance snapshot create "Main Gaming" before-patch --description "Güncelleme öncesi"
-cargo run -p cosmodroid-cli -- instance telemetry
-cargo run -p cosmodroid-cli -- instance layout --preset 2x2 --width 1920 --height 1080
-cargo run -p cosmodroid-cli -- sync start "Main Gaming" "Farm Account" --jitter-ms 25
-cargo run -p cosmodroid-cli -- sensor gps "Main Gaming" --preset istanbul
-cargo run -p cosmodroid-cli -- sensor battery "Main Gaming" --level 45 --discharging
-
-# Oyun bazlı Keymapper profilleri (FPS/MOBA/RPG) ve Linux Gamepad'leri yönetin:
-cargo run -p cosmodroid-cli -- keymap preset com.supercell.brawlstars --kind moba
-cargo run -p cosmodroid-cli -- keymap list
-cargo run -p cosmodroid-cli -- keymap export com.supercell.brawlstars --out ./brawl.json --format json
-cargo run -p cosmodroid-cli -- keymap import ./brawl.json
-cargo run -p cosmodroid-cli -- gamepad list
-
-# Google Play & F-Droid'de uygulama arayın, detay/güncelleme/oturum yönetin, tek tıkla kurun veya .xapk açın:
-cargo run -p cosmodroid-cli -- store search "vlc"
-cargo run -p cosmodroid-cli -- store details org.videolan.vlc
-cargo run -p cosmodroid-cli -- store install "Main Gaming" org.videolan.vlc --source auto
-cargo run -p cosmodroid-cli -- store updates "Main Gaming"
-cargo run -p cosmodroid-cli -- store auth status
-cargo run -p cosmodroid-cli -- store unpack ./game.xapk
-
-# Çalışan örnekteki Android uygulamalarını (veya Tek Pencere VirtualDisplay modunu) yönetin:
-cargo run -p cosmodroid-cli -- app list "Main Gaming"
-cargo run -p cosmodroid-cli -- app install "Main Gaming" com.example.game base.apk split_x86_64.apk
-cargo run -p cosmodroid-cli -- app launch "Main Gaming" com.example.game
-cargo run -p cosmodroid-cli -- app single-window "Main Gaming" org.fdroid.fdroid --pin-shortcut
-cargo run -p cosmodroid-cli -- app uninstall "Main Gaming" com.example.game
-cargo run -p cosmodroid-cli -- app key "Main Gaming" back
-cargo run -p cosmodroid-cli -- app clipboard "Main Gaming" "Selam COSMIC!"
-
-# Tüm workspace testlerini ve linter kontrollerini çalıştırın (veya `just check`):
-cargo test --workspace
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-## Paketleme ve GitHub Sürüm Akışı
+Ayrıntılı GPU test matrisi, paketleme ve sürüm yayınlama rehberi için [docs/TESTING_AND_RELEASE.md](docs/TESTING_AND_RELEASE.md) ve AOSP `EROFS` imaj derleme hattı için [docs/IMAGE_PIPELINE.md](docs/IMAGE_PIPELINE.md) belgelerine bakın.
 
-Flatpak (`packaging/flatpak/`), `.deb` (`packaging/deb/build-deb.sh`), Fedora `.rpm` (`packaging/rpm/cosmodroid.spec`), Arch AUR (`packaging/aur/PKGBUILD`), taşınabilir All-in-One paketleyici (`packaging/offline-bundle/build-offline-bundle.sh`) ve otomatik GitHub Releases CI (`.github/workflows/release.yml`) tarifleri için [docs/TESTING_AND_RELEASE.md](docs/TESTING_AND_RELEASE.md) rehberine bakın.
+</details>
 
-## Yol Haritası Durumu
+---
 
-- [x] **Faz 0:** Cargo monorepo iskeleti, paylaşılan modeller, `vsock` & daemon RPC protokolleri, `cosmodroid doctor` teşhis motoru ve CI hattı
-- [x] **Faz 1:** Gerçek `QemuBackend` + `QMP` kontrol istemcisi, `qemu-img` `CoW` disk yöneticisi, HTTP/`zstd`/SHA-256 ilk açılış imaj indiricisi ve `cosmodroid-daemon` orkestratörü
-- [x] **Faz 2:** `libcosmic` 1.0 COSMIC native arayüzü (canlı tema/buzlu cam, Kütüphane, Mağaza, gömülü Ekran & Yan Araç Çubuğu, canlı `doctor` Ayarlar) ve QEMU `org.qemu.Display1` (`D-Bus GL` / `DMA-BUF`) köprüsü
-- [x] **Faz 3:** Android içi Rust `cosmodroid-guest-agent` (`AF_VSOCK` + Split-APK/OBB kurucu + `pm`/`am`/`wm`/`input`), `GuestClient`, COSMIC bildirim köprüsü ve `cosmodroid app` CLI/UI entegrasyonu
-- [x] **Faz 4:** Çok kaynaklı Mağaza Motoru (`Google Play` storefront + `FDFE` `Protobuf` Split-APK/OBB, `F-Droid` API, `.xapk`/`.apkm`/`.apks` çözücü, uyumluluk veritabanı, ikon önbelleği, güncelleme denetimi, Play oturumu), canlı COSMIC Mağaza UI ve otomatik `.desktop` kısayol üretimi
-- [x] **Faz 5:** Özel AOSP 15/16 `x86_64` `EROFS` imaj derleme hattı (`image-builder/`, `Ed25519` imzalama, 16 KB sayfa hazırlığı, gerçek `overlayfs` birleştirici, Docker/Podman tarifleri, artımlı güncellemeler), Çevrimdışı All-in-One içe/dışa aktarıcı, `CoW` klonlama/fabrika sıfırlama ve Modüler `microG`/Overlay Yöneticisi
-- [x] **Faz 6:** 10-slot Multi-Touch sentezleyicisi, `KeymapperEngine` (WASD, 360° FPS fare kilidi, MOBA skillshot, makro, otomatik profil geçişi), Wayland `pointer-constraints` kontrolcüsü, Linux Gamepad motoru (Dokunmatik Eşleme & Doğal Passthrough), `cosmodroid keymap|gamepad` CLI ve görsel COSMIC Keymapper Editörü
-- [x] **Faz 7:** `CrosvmBackend` (`gfxstream`/Venus) + `MultiHypervisorBackend` canlı `QEMU ↔ crosvm` geçişi, Çoklu Örnek Yöneticisi (gruplar, kademeli başlatma, profiller), Eco-Mode (FPS/ses/dondurma), oransal + jitter'lı Multi-Instance Sync, disk anlık görüntüleri (Snapshot), `/proc` canlı telemetri & OOM RAM bütçe koruması, sanal GPS/pil/uçak modu, COSMIC pencere düzenleri ve Tek Uygulama `VirtualDisplay` Pencere Modu
-- [x] **Faz 8 (v1.0.0):** Flatpak (+ isteğe bağlı `Image` Runtime Extension), `.deb`, `.rpm`, Arch AUR, taşınabilir All-in-One paketleyici, COSMIC İlk Kurulum Sihirbazı, **GitHub Releases Self-Updater** (`SHA256SUMS` + opsiyonel `Ed25519`), gizlilik maskeli tanı paketi, taşınabilir yedekleme, yerleşik performans kıyaslaması, `bash`/`zsh`/`fish` tamamlamaları ve otomatik `.github/workflows/release.yml` CI hattı
+## 📄 Lisans & Katkıda Bulunma
 
-## Lisans
-
-Bu proje **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** ile lisanslanmıştır. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakın.
+CosmoDroid, **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** lisansı altında özgür bir yazılımdır. Hata bildirimi, fikir paylaşımı veya Pull Request ile katkıda bulunmak için [Issues](https://github.com/whateverxxtr/cosmodroid/issues) sekmesine göz atabilirsin.  
+Projeyi beğendiysen ⭐ **Star** vererek destek olabilirsin!
