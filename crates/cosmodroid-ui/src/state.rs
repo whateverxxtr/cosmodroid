@@ -103,6 +103,7 @@ pub struct PlayAuthUiState {
 pub enum DaemonConnectionState {
     Checking,
     Connected {
+        daemon_version: String,
         uptime_secs: u64,
         running_instances: usize,
         installed_images: usize,
@@ -330,6 +331,18 @@ impl UiState {
     /// Returns whether the First-Launch Image Setup wizard banner should be shown.
     pub fn needs_first_launch_image(&self) -> bool {
         self.installed_images.is_empty()
+    }
+
+    /// Returns the connected daemon's version if it differs from this UI binary's version.
+    pub fn stale_daemon_version(&self) -> Option<&str> {
+        match &self.daemon {
+            DaemonConnectionState::Connected { daemon_version, .. }
+                if !daemon_version.is_empty() && daemon_version != env!("CARGO_PKG_VERSION") =>
+            {
+                Some(daemon_version.as_str())
+            }
+            _ => None,
+        }
     }
 
     /// Returns the runtime status string for an instance (`running`, `paused`, `stopped`).

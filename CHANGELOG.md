@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-29
+
+### Fixed & Improved — Bulletproof In-Process ISO Downloader, Multi-Mirror Failover & Stale Daemon Detector
+- **Direct In-Process Streaming Download (`cosmodroid-ui`)**: Image downloads now run directly inside `cosmodroid-ui` via `HttpImageManager` with real-time MiB progress, live MiB/s speed, and SHA-256 verification status—eliminating failures caused by an un-restarted older `cosmodroid-daemon` binary running in the background.
+- **Multi-Mirror Failover & Automatic `Range` Resume (`cosmodroid-image`)**: Added `mirror_urls` support (`deac-ams`, `netcologne`, `cyfuture` EU/global SourceForge mirrors in `images/catalog.json`), HTTP connect/read timeouts (`25s`/`45s`), and up to 6 automatic retries that rotate mirrors and resume seamlessly from the `.part` byte offset.
+- **Embedded Fallback Catalog**: Compiled `images/catalog.json` into `cosmodroid-image` as an automatic fallback when `DEFAULT_CATALOG_URL` is unreachable due to transient DNS/network issues.
+- **Direct `.iso` URL Downloads**: Pasting any `http://` or `https://` `.iso` link into the Library input box now downloads and registers it with the same live resumable downloader.
+- **Stale Daemon Detection & 1-Click Restart**: `DaemonClient` now exposes `daemon_version` from `HandshakeAck`; when an older daemon process is still running, `cosmodroid-ui` displays a warning banner and a one-click **"Daemon'u Yeniden Başlat"** button (using `pkill -f cosmodroid-daemon` + `systemctl --user restart`, avoiding Linux's 15-char `pkill -x` comm truncation bug).
+
 ## [1.0.1] - 2026-12-29
 
 ### Fixed & Added — Live Android Image Catalog, Bootable `.iso` Support & Native COSMIC/Wayland QEMU Window

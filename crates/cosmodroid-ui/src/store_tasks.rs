@@ -473,35 +473,73 @@ impl CosmoDroidApp {
         )
     }
 
+    /// Downloads the default Android image directly in-process via [`HttpImageManager`]
+    /// (with embedded catalog fallback, multi-mirror failover, and automatic `Range` resume),
+    /// streaming live MiB & MiB/s progress directly into the COSMIC UI without depending on daemon state.
+    pub(crate) fn spawn_direct_image_download(&mut self) -> Task<cosmic::Action<Message>> {
+        let image_id = cosmodroid_image::DEFAULT_IMAGE_ID.to_string();
+        self.state.download_progress = Some(crate::state::ImageDownloadProgressUi {
+            image_id: image_id.clone(),
+            artifact: "catalog.json".into(),
+            percent: 0,
+            status_text: "Katalog alınıyor ve ayna bağlantısı kuruluyor...".into(),
+        });
+        let paths = self.paths.clone();
+        Task::stream(cosmic::iced::stream::channel(
+            32,
+            move |mut output: cosmic::iced::futures::channel::mpsc::Sender<
+                cosmic::Action<Message>,
+            >| async move {
+                let res = run_direct_catalog_download(paths, image_id, &mut output).await;
+                let _ = output
+                    .send(cosmic::action::app(Message::ImageDownloadFinished(res)))
+                    .await;
+            },
+        ))
+    }
+
+    /// Restarts (or starts) the local `cosmodroid-daemon` matching this UI binary's version.
+    pub(crate) fn spawn_restart_daemon(&mut self) -> Task<cosmic::Action<Message>> {
+        self.state.last_toast = Some("cosmodroid-daemon yeniden başlatılıyor...".into());
+        Task::perform(async move { restart_local_daemon().await }, |res| {
+            cosmic::action::app(Message::DaemonRestarted(res))
+        })
+    }
+
     pub(crate) fn spawn_import_offline_image(&mut self) -> Task<cosmic::Action<Message>> {
-        let bundle_dir = self.state.offline_bundle_path_draft.trim().to_string();
-        if bundle_dir.is_empty() {
-            self.state.last_toast =
-                Some("Önce bir .iso dosyası veya çevrimdışı EROFS klasör yolu girin.".into());
+        let raw_input = self.state.offline_bundle_path_draft.trim().to_string();
+        if raw_input.is_empty() {
+            self.state.last_toast = Some(
+                "Önce bir .iso URL'si, yerel .iso dosyası veya EROFS klasör yolu girin.".into(),
+            );
             return Task::none();
         }
-        let socket = self.paths.daemon_socket();
-        let paths = self.paths.clone();
+        if raw_input.starts_with("http://") || raw_input.starts_with("https://") {
+            self.state.download_progress = Some(crate::state::ImageDownloadProgressUi {
+                image_id: "custom-iso".into(),
+                artifact: raw_input.clone(),
+                percent: 0,
+                status_text: "Doğrudan .iso indirmesi başlatılıyor...".into(),
+            });
+            let paths = self.paths.clone();
+            return Task::stream(cosmic::iced::stream::channel(
+                32,
+                move |mut output: cosmic::iced::futures::channel::mpsc::Sender<
+                    cosmic::Action<Message>,
+                >| async move {
+                    let res = run_direct_iso_url_download(paths, raw_input, &mut output).await;
+                    let _ = output
+                        .send(cosmic::action::app(Message::ImageDownloadFinished(res)))
+                        .await;
+                },
+            ));
+        }
 
+        let paths = self.paths.clone();
         Task::perform(
             async move {
-                if let Ok(mut client) = DaemonClient::connect(&socket, "cosmodroid-ui").await {
-                    return match client
-                        .call(DaemonRequest::ImportOfflineImage {
-                            bundle_dir: bundle_dir.clone(),
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?
-                    {
-                        DaemonResponse::Ok => {
-                            Ok("Yerel Android imajı SHA-256 ile doğrulandı ve kuruldu.".into())
-                        }
-                        DaemonResponse::Error { message, .. } => Err(message),
-                        other => Err(format!("beklenmeyen yanıt: {other:?}")),
-                    };
-                }
                 let manifest =
-                    cosmodroid_image::import_offline_bundle(&paths, Path::new(&bundle_dir))
+                    cosmodroid_image::import_offline_bundle(&paths, Path::new(&raw_input))
                         .await
                         .map_err(|e| e.to_string())?;
                 Ok(format!(
@@ -877,6 +915,168 @@ fn daemon_event_stream(
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
         },
+    ))
+}
+
+async fn run_direct_catalog_download(
+    paths: cosmodroid_core::CosmoDroidPaths,
+    requested_id: String,
+    output: &mut cosmic::iced::futures::channel::mpsc::Sender<cosmic::Action<Message>>,
+) -> Result<String, String> {
+    use cosmodroid_image::ImageManager;
+
+    let mgr = cosmodroid_image::HttpImageManager::new(paths).map_err(|e| e.to_string())?;
+    let catalog = mgr.fetch_catalog().await.map_err(|e| e.to_string())?;
+    let manifest = catalog
+        .iter()
+        .find(|m| m.id == requested_id)
+        .or_else(|| {
+            catalog
+                .iter()
+                .find(|m| m.channel == cosmodroid_core::ImageChannel::Stable)
+                .or_else(|| catalog.first())
+        })
+        .cloned()
+        .ok_or_else(|| format!("katalogda '{requested_id}' imajı bulunamadı"))?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let active_id = manifest.id.clone();
+    let display_name = manifest.name.clone();
+    let download_fut = mgr.install_image_with_progress(&manifest, Some(tx));
+    let forward_fut = forward_download_progress(&mut rx, active_id, output);
+    let (res, ()) = tokio::join!(download_fut, forward_fut);
+    res.map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{display_name} indirildi ve SHA-256 ile doğrulandı."
+    ))
+}
+
+async fn run_direct_iso_url_download(
+    paths: cosmodroid_core::CosmoDroidPaths,
+    url: String,
+    output: &mut cosmic::iced::futures::channel::mpsc::Sender<cosmic::Action<Message>>,
+) -> Result<String, String> {
+    let mgr = cosmodroid_image::HttpImageManager::new(paths).map_err(|e| e.to_string())?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let download_fut = mgr.install_iso_from_url(&url, Some(tx));
+    let forward_fut = forward_download_progress(&mut rx, "custom-iso".into(), output);
+    let (res, ()) = tokio::join!(download_fut, forward_fut);
+    let manifest = res.map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Özel Android ISO '{}' indirildi ve kuruldu.",
+        manifest.id
+    ))
+}
+
+async fn forward_download_progress(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<cosmodroid_image::DownloadProgress>,
+    image_id: String,
+    output: &mut cosmic::iced::futures::channel::mpsc::Sender<cosmic::Action<Message>>,
+) {
+    let started_at = std::time::Instant::now();
+    let mut initial_bytes: Option<u64> = None;
+
+    while let Some(prog) = rx.recv().await {
+        let base = *initial_bytes.get_or_insert(prog.downloaded_bytes);
+        let delta = prog.downloaded_bytes.saturating_sub(base);
+        let elapsed_ms = started_at.elapsed().as_millis().max(1);
+        let speed_tenths =
+            u64::try_from(u128::from(delta).saturating_mul(10) / elapsed_ms.saturating_mul(1024))
+                .unwrap_or(0);
+        let percent = prog
+            .downloaded_bytes
+            .saturating_mul(100)
+            .checked_div(prog.total_bytes)
+            .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+
+        let status_text = if prog.total_bytes > 0 && prog.downloaded_bytes >= prog.total_bytes {
+            format!(
+                "SHA-256 doğrulanıyor: {} ({})",
+                prog.artifact_filename,
+                format_bytes(prog.total_bytes)
+            )
+        } else if prog.total_bytes > 0 {
+            format!(
+                "{} / {} • {}.{} MiB/s",
+                format_bytes(prog.downloaded_bytes),
+                format_bytes(prog.total_bytes),
+                speed_tenths / 10,
+                speed_tenths % 10
+            )
+        } else {
+            format!(
+                "{} indirildi • {}.{} MiB/s",
+                format_bytes(prog.downloaded_bytes),
+                speed_tenths / 10,
+                speed_tenths % 10
+            )
+        };
+
+        let _ = output
+            .send(cosmic::action::app(Message::ImageDownloadProgress(
+                crate::state::ImageDownloadProgressUi {
+                    image_id: image_id.clone(),
+                    artifact: prog.artifact_filename,
+                    percent,
+                    status_text,
+                },
+            )))
+            .await;
+    }
+}
+
+async fn restart_local_daemon() -> Result<String, String> {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let _ = Command::new("systemctl")
+        .args([
+            "--user",
+            "import-environment",
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "XDG_RUNTIME_DIR",
+        ])
+        .status()
+        .await;
+    let _ = Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status()
+        .await;
+    let _ = Command::new("pkill")
+        .args(["-f", "cosmodroid-daemon"])
+        .status()
+        .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let sysd = Command::new("systemctl")
+        .args(["--user", "restart", "cosmodroid-daemon.service"])
+        .status()
+        .await;
+    if sysd.is_ok_and(|s| s.success()) {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        return Ok(format!(
+            "cosmodroid-daemon (v{}) systemd üzerinden yeniden başlatıldı.",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("cosmodroid-daemon")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("cosmodroid-daemon"));
+
+    Command::new(&sibling)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{} başlatılamadı: {e}", sibling.display()))?;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    Ok(format!(
+        "cosmodroid-daemon (v{}) yeniden başlatıldı.",
+        env!("CARGO_PKG_VERSION")
     ))
 }
 

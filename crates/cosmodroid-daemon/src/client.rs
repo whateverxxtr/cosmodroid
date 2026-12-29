@@ -36,6 +36,7 @@ pub enum ClientError {
 pub struct DaemonClient {
     stream: UnixStream,
     next_id: AtomicU64,
+    daemon_version: String,
 }
 
 impl DaemonClient {
@@ -52,6 +53,7 @@ impl DaemonClient {
         let mut client = Self {
             stream,
             next_id: AtomicU64::new(1),
+            daemon_version: String::new(),
         };
 
         let ack = client
@@ -62,12 +64,20 @@ impl DaemonClient {
             .await?;
 
         match ack {
-            DaemonResponse::HandshakeAck { .. } => Ok(client),
+            DaemonResponse::HandshakeAck { daemon_version, .. } => {
+                client.daemon_version = daemon_version;
+                Ok(client)
+            }
             DaemonResponse::Error { code, message } => {
                 Err(ClientError::RemoteError { code, message })
             }
             _ => Err(ClientError::UnexpectedPayload),
         }
+    }
+
+    /// Returns the semantic version reported by the connected `cosmodroid-daemon`.
+    pub fn daemon_version(&self) -> &str {
+        &self.daemon_version
     }
 
     /// Sends a single [`DaemonRequest`] and awaits its correlated [`DaemonResponse`].

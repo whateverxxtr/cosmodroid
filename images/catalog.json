@@ -16,6 +16,11 @@
           "role": "boot_iso",
           "filename": "Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso",
           "download_url": "https://sourceforge.net/projects/blissos-x86/files/Official/BlissOS16/FOSS/Generic/Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso/download",
+          "mirror_urls": [
+            "https://downloads.sourceforge.net/project/blissos-x86/Official/BlissOS16/FOSS/Generic/Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso?use_mirror=deac-ams",
+            "https://downloads.sourceforge.net/project/blissos-x86/Official/BlissOS16/FOSS/Generic/Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso?use_mirror=netcologne",
+            "https://downloads.sourceforge.net/project/blissos-x86/Official/BlissOS16/FOSS/Generic/Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso?use_mirror=cyfuture"
+          ],
           "sha256": "735cb962ec6bd92b62eb82a812831a38d79a0dfdf12b7973d2d0f7ab001ba68e",
           "compressed_bytes": 2342518784,
           "uncompressed_bytes": 2342518784

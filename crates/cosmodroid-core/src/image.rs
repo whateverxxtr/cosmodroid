@@ -82,12 +82,29 @@ pub struct ImageArtifact {
     pub role: ArtifactRole,
     pub filename: String,
     pub download_url: String,
+    /// Optional fallback mirror URLs tried automatically if `download_url` fails or resets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirror_urls: Vec<String>,
     /// Lowercase hex SHA-256 digest of the uncompressed artifact.
     pub sha256: String,
     /// Compressed transfer size in bytes (e.g. `.zst`).
     pub compressed_bytes: u64,
     /// Uncompressed on-disk size in bytes.
     pub uncompressed_bytes: u64,
+}
+
+impl ImageArtifact {
+    /// Returns the primary `download_url` followed by any configured `mirror_urls`.
+    pub fn candidate_urls(&self) -> Vec<&str> {
+        let mut urls = Vec::with_capacity(1 + self.mirror_urls.len());
+        urls.push(self.download_url.as_str());
+        for m in &self.mirror_urls {
+            if !m.trim().is_empty() {
+                urls.push(m.as_str());
+            }
+        }
+        urls
+    }
 }
 
 /// Manifest describing an on-demand downloadable Android system image.
@@ -163,6 +180,7 @@ mod tests {
                     role: ArtifactRole::SystemErofs,
                     filename: "system.erofs".into(),
                     download_url: "https://example.invalid/system.erofs.zst".into(),
+                    mirror_urls: Vec::new(),
                     sha256: "0".repeat(64),
                     compressed_bytes: 600_000_000,
                     uncompressed_bytes: 1_200_000_000,
@@ -171,6 +189,7 @@ mod tests {
                     role: ArtifactRole::BootKernel,
                     filename: "vmlinuz".into(),
                     download_url: "https://example.invalid/vmlinuz.zst".into(),
+                    mirror_urls: Vec::new(),
                     sha256: "1".repeat(64),
                     compressed_bytes: 12_000_000,
                     uncompressed_bytes: 18_000_000,

@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${1:-1.0.1}"
+VERSION="${1:-1.0.2}"
 BIN_DIR="$(cd "${2:-${ROOT_DIR}/target/release}" && pwd)"
 OUT_DIR_RAW="${3:-${ROOT_DIR}/dist}"
 mkdir -p "${OUT_DIR_RAW}"

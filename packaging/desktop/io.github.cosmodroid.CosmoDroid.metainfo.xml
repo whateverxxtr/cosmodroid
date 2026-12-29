@@ -59,6 +59,17 @@
   </requires>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.0.2" date="2026-12-29">
+      <description>
+        <p>Bulletproof in-process ISO downloader, multi-mirror failover, automatic Range resume, and stale daemon detector.</p>
+        <ul>
+          <li>Moved image downloads to direct in-process streaming in cosmodroid-ui with live MiB and MiB/s progress</li>
+          <li>Added multi-mirror failover, automatic 6-attempt Range resume retries, HTTP connect/read timeouts, and an embedded fallback catalog</li>
+          <li>Added direct HTTP(S) .iso URL downloading right from the Library view</li>
+          <li>Added stale cosmodroid-daemon version detection with a one-click Restart Daemon button</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.1" date="2026-12-29">
       <description>
         <p>Live Android image catalog, bootable ISO support, and native Wayland/COSMIC QEMU display window.</p>

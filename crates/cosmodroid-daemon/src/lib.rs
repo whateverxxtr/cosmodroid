@@ -980,6 +980,7 @@ mod tests {
             role,
             filename: name.into(),
             download_url: format!("https://example.invalid/{name}"),
+            mirror_urls: Vec::new(),
             sha256: "0".repeat(64),
             compressed_bytes: 4,
             uncompressed_bytes: 4,

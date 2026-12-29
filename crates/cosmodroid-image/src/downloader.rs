@@ -28,6 +28,13 @@ pub const DEFAULT_IMAGE_ID: &str = "bliss-os-16-x86_64";
 /// Optional environment variable overriding [`DEFAULT_CATALOG_URL`] for local mirrors or testing.
 pub const CATALOG_URL_ENV: &str = "COSMODROID_IMAGE_CATALOG";
 
+/// Compiled-in fallback catalog used automatically if [`DEFAULT_CATALOG_URL`] cannot be reached.
+const EMBEDDED_FALLBACK_CATALOG_JSON: &str = include_str!("../../../images/catalog.json");
+
+const MAX_DOWNLOAD_ATTEMPTS: usize = 6;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// Wire structure of a remote image catalog JSON document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageCatalog {
@@ -66,15 +73,20 @@ pub struct InstalledBootFiles {
 pub struct HttpImageManager {
     paths: CosmoDroidPaths,
     catalog_url: String,
+    allow_embedded_fallback: bool,
     client: Client,
 }
 
 impl HttpImageManager {
     /// Creates an [`HttpImageManager`] using `COSMODROID_IMAGE_CATALOG` or [`DEFAULT_CATALOG_URL`].
     pub fn new(paths: CosmoDroidPaths) -> Result<Self, ImageError> {
-        let catalog_url =
-            std::env::var(CATALOG_URL_ENV).unwrap_or_else(|_| DEFAULT_CATALOG_URL.to_string());
-        Self::with_catalog_url(paths, catalog_url)
+        let (catalog_url, allow_embedded_fallback) = match std::env::var(CATALOG_URL_ENV) {
+            Ok(custom) if !custom.trim().is_empty() => (custom, false),
+            _ => (DEFAULT_CATALOG_URL.to_string(), true),
+        };
+        let mut mgr = Self::with_catalog_url(paths, catalog_url)?;
+        mgr.allow_embedded_fallback = allow_embedded_fallback;
+        Ok(mgr)
     }
 
     /// Creates an [`HttpImageManager`] pointed at an explicit HTTP(S) or local JSON catalog path.
@@ -84,12 +96,15 @@ impl HttpImageManager {
     ) -> Result<Self, ImageError> {
         let client = Client::builder()
             .user_agent(concat!("CosmoDroid/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .read_timeout(HTTP_READ_TIMEOUT)
             .build()
             .map_err(|e| ImageError::Http(e.to_string()))?;
 
         Ok(Self {
             paths,
             catalog_url: catalog_url.into(),
+            allow_embedded_fallback: false,
             client,
         })
     }
@@ -331,6 +346,103 @@ impl HttpImageManager {
         Ok(image_dir)
     }
 
+    /// Downloads a standalone bootable `x86_64` Android `.iso` directly from any HTTP(S) URL
+    /// with automatic `Range` resume retries, computes its `SHA-256`, and registers it locally.
+    pub async fn install_iso_from_url(
+        &self,
+        url: &str,
+        progress_tx: Option<mpsc::UnboundedSender<DownloadProgress>>,
+    ) -> Result<ImageManifest, ImageError> {
+        let trimmed = url.trim();
+        let filename = derive_iso_filename_from_url(trimmed);
+        let stem = Path::new(&filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom-android-iso");
+        let slug = sanitize_slug(stem);
+
+        let image_dir = self.paths.image_dir(&slug);
+        let downloads_dir = self.paths.downloads_dir();
+        tokio::fs::create_dir_all(&image_dir)
+            .await
+            .map_err(|source| ImageError::Io {
+                path: image_dir.clone(),
+                source,
+            })?;
+        tokio::fs::create_dir_all(&downloads_dir)
+            .await
+            .map_err(|source| ImageError::Io {
+                path: downloads_dir.clone(),
+                source,
+            })?;
+
+        let probe_artifact = ImageArtifact {
+            role: ArtifactRole::BootIso,
+            filename: filename.clone(),
+            download_url: trimmed.to_string(),
+            mirror_urls: Vec::new(),
+            sha256: String::new(),
+            compressed_bytes: 0,
+            uncompressed_bytes: 0,
+        };
+        let part_path = downloads_dir.join(format!("{slug}-{filename}.part"));
+        self.download_with_retries(&probe_artifact, &part_path, progress_tx.as_ref())
+            .await?;
+
+        let final_path = image_dir.join(&filename);
+        move_file_with_fallback(&part_path, &final_path).await?;
+        let size_bytes = tokio::fs::metadata(&final_path)
+            .await
+            .map_err(|source| ImageError::Io {
+                path: final_path.clone(),
+                source,
+            })?
+            .len();
+        let sha256 = compute_sha256_file(&final_path).await?;
+
+        let manifest = ImageManifest {
+            id: slug,
+            name: format!("Custom Android ISO ({stem})"),
+            android_api_level: 33,
+            android_version: "13".into(),
+            release_version: Version::new(1, 0, 0),
+            channel: ImageChannel::Stable,
+            primary_abi: cosmodroid_core::AndroidAbi::X86_64,
+            supports_16k_pages: false,
+            published_at: chrono::Utc::now(),
+            artifacts: vec![ImageArtifact {
+                role: ArtifactRole::BootIso,
+                filename,
+                download_url: trimmed.to_string(),
+                mirror_urls: Vec::new(),
+                sha256,
+                compressed_bytes: size_bytes,
+                uncompressed_bytes: size_bytes,
+            }],
+        };
+
+        let manifest_path = image_dir.join("manifest.json");
+        let manifest_tmp = image_dir.join("manifest.json.tmp");
+        let serialized =
+            serde_json::to_string_pretty(&manifest).map_err(|e| ImageError::ManifestParse {
+                path: manifest_path.clone(),
+                reason: e.to_string(),
+            })?;
+        tokio::fs::write(&manifest_tmp, serialized)
+            .await
+            .map_err(|source| ImageError::Io {
+                path: manifest_tmp.clone(),
+                source,
+            })?;
+        tokio::fs::rename(&manifest_tmp, &manifest_path)
+            .await
+            .map_err(|source| ImageError::Io {
+                path: manifest_path,
+                source,
+            })?;
+        Ok(manifest)
+    }
+
     async fn download_and_verify_artifact(
         &self,
         image_id: &str,
@@ -342,7 +454,7 @@ impl HttpImageManager {
         let part_path = downloads_dir.join(format!("{image_id}-{}.part", artifact.filename));
         let staging_path = final_path.with_extension("staging");
 
-        self.stream_download(&artifact.download_url, &part_path, artifact, progress_tx)
+        self.download_with_retries(artifact, &part_path, progress_tx)
             .await?;
 
         let is_zstd = Path::new(&artifact.download_url)
@@ -380,6 +492,41 @@ impl HttpImageManager {
                 source,
             })?;
         Ok(())
+    }
+
+    async fn download_with_retries(
+        &self,
+        artifact: &ImageArtifact,
+        part_path: &Path,
+        progress_tx: Option<&mpsc::UnboundedSender<DownloadProgress>>,
+    ) -> Result<(), ImageError> {
+        let urls = artifact.candidate_urls();
+        let mut last_err = None;
+        for attempt in 0..MAX_DOWNLOAD_ATTEMPTS {
+            let url = urls[attempt % urls.len()];
+            match self
+                .stream_download(url, part_path, artifact, progress_tx)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    warn!(
+                        file = %artifact.filename,
+                        url,
+                        attempt = attempt + 1,
+                        max_attempts = MAX_DOWNLOAD_ATTEMPTS,
+                        error = %err,
+                        "download attempt failed; retrying with Range resume / next mirror"
+                    );
+                    last_err = Some(err);
+                    if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS {
+                        let delay_secs = u64::try_from(attempt + 1).unwrap_or(5).min(5);
+                        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ImageError::Http("all download attempts failed".into())))
     }
 
     async fn stream_download(
@@ -435,8 +582,13 @@ impl HttpImageManager {
                 (f, 0u64)
             }
             StatusCode::RANGE_NOT_SATISFIABLE if existing_len > 0 => {
-                // Local .part is already complete (or oversized); re-verify or clean up on caller
-                return Ok(());
+                if artifact.compressed_bytes > 0 && existing_len == artifact.compressed_bytes {
+                    return Ok(());
+                }
+                let _ = tokio::fs::remove_file(part_path).await;
+                return Err(ImageError::Http(format!(
+                    "stale partial download reset after HTTP 416 from {url}"
+                )));
             }
             other => {
                 return Err(ImageError::Http(format!(
@@ -455,7 +607,13 @@ impl HttpImageManager {
 
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ImageError::Http(e.to_string()))?;
+            let chunk = match chunk {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let _ = file.flush().await;
+                    return Err(ImageError::Http(e.to_string()));
+                }
+            };
             file.write_all(&chunk)
                 .await
                 .map_err(|source| ImageError::Io {
@@ -481,24 +639,20 @@ impl HttpImageManager {
 #[async_trait]
 impl ImageManager for HttpImageManager {
     async fn fetch_catalog(&self) -> Result<Vec<ImageManifest>, ImageError> {
-        let raw = if self.catalog_url.starts_with("http://")
+        let fetched = if self.catalog_url.starts_with("http://")
             || self.catalog_url.starts_with("https://")
         {
-            let resp = self
-                .client
-                .get(&self.catalog_url)
-                .send()
-                .await
-                .map_err(|e| ImageError::Http(e.to_string()))?;
-            if !resp.status().is_success() {
-                return Err(ImageError::Http(format!(
+            match self.client.get(&self.catalog_url).send().await {
+                Ok(resp) if resp.status().is_success() => resp
+                    .text()
+                    .await
+                    .map_err(|e| ImageError::Http(e.to_string())),
+                Ok(resp) => Err(ImageError::Http(format!(
                     "catalog request failed with HTTP {}",
                     resp.status()
-                )));
+                ))),
+                Err(e) => Err(ImageError::Http(e.to_string())),
             }
-            resp.text()
-                .await
-                .map_err(|e| ImageError::Http(e.to_string()))?
         } else {
             let local_path = self
                 .catalog_url
@@ -509,7 +663,20 @@ impl ImageManager for HttpImageManager {
                 .map_err(|source| ImageError::Io {
                     path: PathBuf::from(local_path),
                     source,
-                })?
+                })
+        };
+
+        let raw = match fetched {
+            Ok(body) => body,
+            Err(err) if self.allow_embedded_fallback => {
+                warn!(
+                    catalog_url = %self.catalog_url,
+                    error = %err,
+                    "failed to fetch remote image catalog; falling back to embedded catalog"
+                );
+                EMBEDDED_FALLBACK_CATALOG_JSON.to_string()
+            }
+            Err(err) => return Err(err),
         };
 
         let catalog: ImageCatalog =
@@ -573,6 +740,40 @@ async fn move_file_with_fallback(src: &Path, dst: &Path) -> Result<(), ImageErro
         })?;
     let _ = tokio::fs::remove_file(src).await;
     Ok(())
+}
+
+fn derive_iso_filename_from_url(url: &str) -> String {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    for seg in without_query.rsplit('/') {
+        if Path::new(seg)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+            && seg.len() > 4
+        {
+            return seg.to_string();
+        }
+    }
+    "custom-android.iso".into()
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut slug = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "custom-android-iso".into()
+    } else {
+        trimmed
+    }
 }
 
 async fn decompress_zstd_file(src: &Path, dst: &Path) -> Result<(), ImageError> {
@@ -698,6 +899,7 @@ mod tests {
                     role: ArtifactRole::SystemErofs,
                     filename: "system.erofs".into(),
                     download_url: format!("{base_url}/system.erofs.zst"),
+                    mirror_urls: Vec::new(),
                     sha256: system_hash,
                     compressed_bytes: system_zst.len() as u64,
                     uncompressed_bytes: system_plain.len() as u64,
@@ -706,6 +908,7 @@ mod tests {
                     role: ArtifactRole::BootKernel,
                     filename: "vmlinuz".into(),
                     download_url: format!("{base_url}/vmlinuz"),
+                    mirror_urls: Vec::new(),
                     sha256: kernel_hash,
                     compressed_bytes: kernel_plain.len() as u64,
                     uncompressed_bytes: kernel_plain.len() as u64,
@@ -778,6 +981,7 @@ mod tests {
                     role: ArtifactRole::SystemErofs,
                     filename: "system.erofs".into(),
                     download_url: format!("{base_url}/system.erofs"),
+                    mirror_urls: Vec::new(),
                     sha256: system_hash.clone(),
                     compressed_bytes: system_plain.len() as u64,
                     uncompressed_bytes: system_plain.len() as u64,
@@ -786,6 +990,7 @@ mod tests {
                     role: ArtifactRole::BootKernel,
                     filename: "vmlinuz".into(),
                     download_url: format!("{base_url}/vmlinuz-v1"),
+                    mirror_urls: Vec::new(),
                     sha256: kernel_v1_hash,
                     compressed_bytes: kernel_v1.len() as u64,
                     uncompressed_bytes: kernel_v1.len() as u64,
@@ -799,6 +1004,7 @@ mod tests {
             role: ArtifactRole::BootKernel,
             filename: "vmlinuz".into(),
             download_url: format!("{base_url}/vmlinuz-v2"),
+            mirror_urls: Vec::new(),
             sha256: kernel_v2_hash,
             compressed_bytes: kernel_v2.len() as u64,
             uncompressed_bytes: kernel_v2.len() as u64,
@@ -866,6 +1072,7 @@ mod tests {
             .find(|m| m.id == DEFAULT_IMAGE_ID)
             .expect("repository catalog must include DEFAULT_IMAGE_ID");
         assert_eq!(default_img.channel, ImageChannel::Stable);
+        assert!(default_img.artifacts[0].mirror_urls.len() >= 3);
         assert!(
             default_img
                 .artifacts
@@ -875,11 +1082,14 @@ mod tests {
 
         let iso_payload = b"cosmodroid-mock-bliss-os-iso-image".repeat(64);
         let iso_hash = hex::encode(Sha256::digest(&iso_payload));
-        let (base_url, _hits) =
-            spawn_mock_http_server(vec![("/bliss.iso/download".into(), iso_payload.clone())]).await;
+        let (base_url, hits) =
+            spawn_mock_http_server(vec![("/mirror-ok/bliss.iso".into(), iso_payload.clone())])
+                .await;
 
+        // Primary URL 404s -> downloader must automatically fail over to mirror_urls[0]
         let mut test_manifest = default_img.clone();
-        test_manifest.artifacts[0].download_url = format!("{base_url}/bliss.iso/download");
+        test_manifest.artifacts[0].download_url = format!("{base_url}/broken-primary.iso");
+        test_manifest.artifacts[0].mirror_urls = vec![format!("{base_url}/mirror-ok/bliss.iso")];
         test_manifest.artifacts[0].sha256 = iso_hash;
         test_manifest.artifacts[0].compressed_bytes = iso_payload.len() as u64;
         test_manifest.artifacts[0].uncompressed_bytes = iso_payload.len() as u64;
@@ -890,6 +1100,26 @@ mod tests {
             .unwrap();
         let boot = cat_mgr.resolve_boot_files(DEFAULT_IMAGE_ID).unwrap();
         assert!(boot.boot_iso_path.as_deref().is_some_and(Path::is_file));
+        assert!(
+            hits.lock()
+                .await
+                .iter()
+                .any(|p| p == "/mirror-ok/bliss.iso")
+        );
+
+        // Also verify direct custom ISO URL installation
+        let custom = cat_mgr
+            .install_iso_from_url(&format!("{base_url}/mirror-ok/bliss.iso"), None)
+            .await
+            .unwrap();
+        assert_eq!(custom.id, "bliss");
+        assert!(
+            cat_mgr
+                .resolve_boot_files("bliss")
+                .unwrap()
+                .boot_iso_path
+                .is_some()
+        );
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

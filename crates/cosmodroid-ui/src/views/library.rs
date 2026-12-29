@@ -28,13 +28,28 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
         col = col.push(first_launch_image_card(state));
     }
 
-    // Daemon connectivity notice if offline
-    if let DaemonConnectionState::Offline(reason) = &state.daemon {
+    // Daemon connectivity / version mismatch notices
+    if let Some(old_ver) = state.stale_daemon_version() {
         let notice = widget::row::with_capacity(3)
+            .push(widget::text::body(format!(
+                "Arka planda eski cosmodroid-daemon (v{old_ver}) çalışıyor (uygulama v{}). VM başlatmak için daemon'u yeniden başlatın.",
+                env!("CARGO_PKG_VERSION")
+            )))
+            .push(h_spacer())
+            .push(
+                widget::button::suggested("Daemon'u Yeniden Başlat")
+                    .on_press(Message::RestartDaemon),
+            )
+            .align_y(Alignment::Center)
+            .spacing(sp.space_s);
+        col = col.push(cosmic_card(notice));
+    } else if let DaemonConnectionState::Offline(reason) = &state.daemon {
+        let notice = widget::row::with_capacity(4)
             .push(widget::text::body(format!(
                 "cosmodroid-daemon bağlı değil ({reason}). Örnekleri başlatmak için daemon'u çalıştırın."
             )))
             .push(h_spacer())
+            .push(widget::button::suggested("Daemon'u Başlat").on_press(Message::RestartDaemon))
             .push(widget::button::standard("Tekrar Bağlan").on_press(Message::RefreshDaemon))
             .align_y(Alignment::Center)
             .spacing(sp.space_s);
@@ -106,7 +121,7 @@ fn first_launch_image_card(state: &UiState) -> Element<'_, Message> {
     let mut inner = widget::column::with_capacity(4)
         .push(widget::text::title3("İlk Kurulum: Android Sistem İmajı"))
         .push(widget::text::body(
-            "CosmoDroid kurulum paketini hafif tutmak için Android imajını ilk açılışta indirir. Açık kaynaklı Bliss OS 16.9.7 FOSS (Android 13 + microG) SHA-256 ile doğrulanır ve tüm örnekler arasında paylaşılır.",
+            "CosmoDroid kurulum paketini hafif tutmak için Android imajını ilk açılışta indirir. Açık kaynaklı Bliss OS 16.9.7 FOSS (Android 13 + microG) çoklu ayna, kesintiden devam (Range) ve SHA-256 doğrulama ile indirilir.",
         ))
         .spacing(sp.space_s);
 
@@ -140,7 +155,7 @@ fn first_launch_image_card(state: &UiState) -> Element<'_, Message> {
                 widget::row::with_capacity(2)
                     .push(
                         widget::text_input(
-                            "Veya yerel .iso dosyası / EROFS paket klasörü yolu...",
+                            "Veya .iso URL'si / yerel .iso dosyası / EROFS klasör yolu...",
                             &state.offline_bundle_path_draft,
                         )
                         .on_input(Message::OfflineBundlePathChanged)
@@ -148,7 +163,7 @@ fn first_launch_image_card(state: &UiState) -> Element<'_, Message> {
                         .width(Length::Fill),
                     )
                     .push(
-                        widget::button::standard("Yerel İmajı İçe Aktar")
+                        widget::button::standard("URL'den İndir / İçe Aktar")
                             .on_press(Message::SubmitImportOfflineImage),
                     )
                     .spacing(sp.space_s)

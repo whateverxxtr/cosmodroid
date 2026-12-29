@@ -78,9 +78,12 @@ pub enum Message {
     RunDoctor,
     DoctorCompleted(Box<HostReport>),
     RefreshDaemon,
+    RestartDaemon,
+    DaemonRestarted(Result<String, String>),
     DaemonPolled(Result<DaemonSnapshot, String>),
     DaemonEventReceived(DaemonEvent),
     DownloadDefaultImage,
+    ImageDownloadProgress(ImageDownloadProgressUi),
     OfflineBundlePathChanged(String),
     SubmitImportOfflineImage,
     ImageDownloadFinished(Result<String, String>),
@@ -212,6 +215,7 @@ pub enum Message {
 /// Snapshot returned by polling `cosmodroid-daemon` over Unix domain socket.
 #[derive(Debug, Clone)]
 pub struct DaemonSnapshot {
+    pub daemon_version: String,
     pub uptime_secs: u64,
     pub running_instances: usize,
     pub installed_images: usize,
@@ -333,11 +337,6 @@ impl cosmic::Application for CosmoDroidApp {
     }
 
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
-        let daemon_badge = match &self.state.daemon {
-            DaemonConnectionState::Checking => "Daemon: Kontrol...",
-            DaemonConnectionState::Connected { .. } => "Daemon: Bağlı",
-            DaemonConnectionState::Offline(_) => "Daemon: Çevrimdışı",
-        };
         let mut items: Vec<Element<'_, Self::Message>> = Vec::with_capacity(5);
         if let Some(check) = &self.state.updater.latest_check
             && check.update_available
@@ -348,11 +347,24 @@ impl cosmic::Application for CosmoDroidApp {
                     .into(),
             );
         }
-        items.push(
-            widget::button::standard(daemon_badge)
-                .on_press(Message::RefreshDaemon)
-                .into(),
-        );
+        if let Some(old_ver) = self.state.stale_daemon_version() {
+            items.push(
+                widget::button::destructive(format!("Daemon Eski: v{old_ver}"))
+                    .on_press(Message::RestartDaemon)
+                    .into(),
+            );
+        } else {
+            let daemon_badge = match &self.state.daemon {
+                DaemonConnectionState::Checking => "Daemon: Kontrol...",
+                DaemonConnectionState::Connected { .. } => "Daemon: Bağlı",
+                DaemonConnectionState::Offline(_) => "Daemon: Çevrimdışı",
+            };
+            items.push(
+                widget::button::standard(daemon_badge)
+                    .on_press(Message::RefreshDaemon)
+                    .into(),
+            );
+        }
         items.push(
             widget::button::standard("Çoklu Örnek")
                 .on_press(Message::ToggleContextPage(
@@ -475,7 +487,15 @@ impl cosmic::Application for CosmoDroidApp {
                 },
             ),
             Message::RefreshDaemon => self.spawn_daemon_poll(),
-            Message::DownloadDefaultImage => self.spawn_image_download(),
+            Message::RestartDaemon => self.spawn_restart_daemon(),
+            Message::DaemonRestarted(res) => {
+                self.state.last_toast = Some(match res {
+                    Ok(msg) => msg,
+                    Err(err) => format!("Daemon yeniden başlatılamadı: {err}"),
+                });
+                self.spawn_daemon_poll()
+            }
+            Message::DownloadDefaultImage => self.spawn_direct_image_download(),
             Message::SubmitImportOfflineImage => self.spawn_import_offline_image(),
             Message::VerifyInstalledImage(id) => self.spawn_verify_image(id),
             Message::RemoveInstalledImage(id) => self.spawn_remove_image(id),
@@ -695,6 +715,7 @@ impl CosmoDroidApp {
             }
             Message::DaemonPolled(res) => self.on_daemon_polled(res),
             Message::DaemonEventReceived(evt) => self.on_daemon_event(evt),
+            Message::ImageDownloadProgress(prog) => self.state.download_progress = Some(prog),
             Message::ImageDownloadFinished(res) => self.on_image_download_finished(res),
             Message::SetImageChannel(ch) => {
                 self.state.global_config.image_channel = ch;
@@ -831,6 +852,7 @@ impl CosmoDroidApp {
                     }
                 }
                 self.state.daemon = DaemonConnectionState::Connected {
+                    daemon_version: snap.daemon_version,
                     uptime_secs: snap.uptime_secs,
                     running_instances: snap.running_instances,
                     installed_images: snap.installed_images,
@@ -1144,6 +1166,7 @@ impl CosmoDroidApp {
                 let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
                     .await
                     .map_err(|e| e.to_string())?;
+                let daemon_version = client.daemon_version().to_string();
 
                 let status = client
                     .call(DaemonRequest::GetDaemonStatus)
@@ -1184,6 +1207,7 @@ impl CosmoDroidApp {
                 };
 
                 Ok(DaemonSnapshot {
+                    daemon_version,
                     uptime_secs,
                     running_instances,
                     installed_images,
@@ -1192,36 +1216,6 @@ impl CosmoDroidApp {
                 })
             },
             |res| cosmic::action::app(Message::DaemonPolled(res)),
-        )
-    }
-
-    fn spawn_image_download(&mut self) -> Task<cosmic::Action<Message>> {
-        let image_id = cosmodroid_image::DEFAULT_IMAGE_ID.to_string();
-        self.state.download_progress = Some(ImageDownloadProgressUi {
-            image_id: image_id.clone(),
-            artifact: "catalog.json".into(),
-            percent: 1,
-            status_text: "GitHub kataloğu alınıyor ve indirme başlatılıyor...".into(),
-        });
-        let socket = self.paths.daemon_socket();
-        Task::perform(
-            async move {
-                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
-                    .await
-                    .map_err(|e| e.to_string())?;
-                match client
-                    .call(DaemonRequest::DownloadImage { image_id })
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    DaemonResponse::Ok => Ok(
-                        "Bliss OS 16.9.7 FOSS imajı indirildi ve SHA-256 ile doğrulandı.".into(),
-                    ),
-                    DaemonResponse::Error { message, .. } => Err(message),
-                    other => Err(format!("beklenmeyen yanıt: {other:?}")),
-                }
-            },
-            |res| cosmic::action::app(Message::ImageDownloadFinished(res)),
         )
     }
 

@@ -192,6 +192,7 @@ mod tests {
                 role: ArtifactRole::SystemErofs,
                 filename: "system.erofs".into(),
                 download_url: "https://example.invalid/system.erofs.zst".into(),
+                mirror_urls: Vec::new(),
                 sha256: expected_hash,
                 compressed_bytes: 16,
                 uncompressed_bytes: 16,
