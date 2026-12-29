@@ -32,17 +32,29 @@ impl Orchestrator {
         instance_id: &str,
         include_system: bool,
     ) -> DaemonResponse {
-        let mut client = match self.connect_guest(instance_id).await {
-            Ok((client, _)) => client,
-            Err((code, message)) => return DaemonResponse::Error { code, message },
-        };
-
-        match client.list_installed_apps(include_system).await {
-            Ok(apps) => DaemonResponse::GuestApps { apps },
-            Err(err) => DaemonResponse::Error {
-                code: "guest_rpc_failed".into(),
-                message: err.to_string(),
+        match self.connect_guest(instance_id).await {
+            Ok((mut client, _)) => match client.list_installed_apps(include_system).await {
+                Ok(apps) => DaemonResponse::GuestApps { apps },
+                Err(err) => DaemonResponse::Error {
+                    code: "guest_rpc_failed".into(),
+                    message: err.to_string(),
+                },
             },
+            Err((code, message)) => {
+                if code == "guest_unreachable"
+                    && let Some((port, _)) = self.resolve_adb_fallback_port(instance_id).await
+                {
+                    return match crate::adb_bridge::list_installed_apps(port, include_system).await
+                    {
+                        Ok(apps) => DaemonResponse::GuestApps { apps },
+                        Err((adb_code, adb_msg)) => DaemonResponse::Error {
+                            code: adb_code,
+                            message: adb_msg,
+                        },
+                    };
+                }
+                DaemonResponse::Error { code, message }
+            }
         }
     }
 
@@ -60,72 +72,80 @@ impl Orchestrator {
             };
         }
 
-        let (mut client, uuid) = match self.connect_guest(instance_id).await {
-            Ok(pair) => pair,
-            Err((code, message)) => return DaemonResponse::Error { code, message },
+        let guest_conn = self.connect_guest(instance_id).await;
+        let adb_fallback = if let Err((ref code, _)) = guest_conn
+            && code == "guest_unreachable"
+        {
+            self.resolve_adb_fallback_port(instance_id).await
+        } else {
+            None
+        };
+
+        let (guest_client, uuid) = match guest_conn {
+            Ok((client, uuid)) => (Some(client), uuid),
+            Err((code, message)) => match adb_fallback {
+                Some((_, uuid)) => (None, uuid),
+                None => return DaemonResponse::Error { code, message },
+            },
         };
 
         let expanded_paths = match self.expand_bundle_inputs(apk_paths) {
             Ok(paths) => paths,
             Err((code, message)) => return DaemonResponse::Error { code, message },
         };
+        let parts = build_package_parts(expanded_paths);
 
-        let parts: Vec<PackagePart> = expanded_paths
-            .into_iter()
-            .enumerate()
-            .map(|(idx, guest_path)| {
-                let p = Path::new(&guest_path);
-                let filename = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("part.apk")
-                    .to_string();
-                let is_obb = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("obb"));
-                let kind = if is_obb {
-                    if filename.starts_with("patch.") {
-                        PackagePartKind::ObbPatch
-                    } else {
-                        PackagePartKind::ObbMain
-                    }
-                } else if idx == 0 {
-                    PackagePartKind::BaseApk
-                } else {
-                    PackagePartKind::SplitApk
-                };
-                let size_bytes = std::fs::metadata(p).map_or(0, |m| m.len());
-
-                PackagePart {
-                    kind,
-                    filename,
-                    guest_path,
-                    size_bytes,
-                    sha256: String::new(),
-                }
-            })
-            .collect();
-
-        let session_id = Uuid::new_v4().to_string();
         let pkg_for_events = package_name.clone();
         let events_tx = self.events.clone();
         let inst_str = uuid.to_string();
 
-        match client
-            .install_package(
-                session_id,
-                package_name,
-                parts,
-                grant_permissions,
-                move |evt| {
-                    forward_guest_event(&events_tx, &inst_str, &pkg_for_events, evt);
+        if let Some(mut client) = guest_client {
+            let session_id = Uuid::new_v4().to_string();
+            return match client
+                .install_package(
+                    session_id,
+                    package_name,
+                    parts,
+                    grant_permissions,
+                    move |evt| {
+                        forward_guest_event(&events_tx, &inst_str, &pkg_for_events, evt);
+                    },
+                )
+                .await
+            {
+                Ok(()) => DaemonResponse::Ok,
+                Err(err) => DaemonResponse::Error {
+                    code: "install_failed".into(),
+                    message: err.to_string(),
                 },
-            )
-            .await
+            };
+        }
+
+        let Some((port, _)) = adb_fallback else {
+            return DaemonResponse::Error {
+                code: "guest_unreachable".into(),
+                message: "Android guest agent and ADB bridge are both unavailable".into(),
+            };
+        };
+
+        match crate::adb_bridge::install_parts(
+            port,
+            &package_name,
+            &parts,
+            grant_permissions,
+            move |percent, stage| {
+                let _ = events_tx.send(DaemonEvent::AppInstallProgress {
+                    instance_id: inst_str.clone(),
+                    package_name: pkg_for_events.clone(),
+                    percent,
+                    stage: stage.to_string(),
+                });
+            },
+        )
+        .await
         {
             Ok(()) => DaemonResponse::Ok,
-            Err(err) => DaemonResponse::Error {
-                code: "install_failed".into(),
-                message: err.to_string(),
-            },
+            Err((code, message)) => DaemonResponse::Error { code, message },
         }
     }
 
@@ -135,35 +155,56 @@ impl Orchestrator {
         package_name: String,
         single_window: bool,
     ) -> DaemonResponse {
-        let (mut client, uuid) = match self.connect_guest(instance_id).await {
-            Ok(pair) => pair,
-            Err((code, message)) => return DaemonResponse::Error { code, message },
-        };
-
-        match client
-            .call(GuestRequest::LaunchApp {
-                package_name: package_name.clone(),
-                activity: None,
-                virtual_display: single_window,
-            })
-            .await
-        {
-            Ok(GuestResponse::Ok) => {
-                let _ = self.events.send(DaemonEvent::ForegroundPackageChanged {
-                    instance_id: uuid.to_string(),
-                    package_name,
-                });
-                DaemonResponse::Ok
+        match self.connect_guest(instance_id).await {
+            Ok((mut client, uuid)) => {
+                match client
+                    .call(GuestRequest::LaunchApp {
+                        package_name: package_name.clone(),
+                        activity: None,
+                        virtual_display: single_window,
+                    })
+                    .await
+                {
+                    Ok(GuestResponse::Ok) => {
+                        let _ = self.events.send(DaemonEvent::ForegroundPackageChanged {
+                            instance_id: uuid.to_string(),
+                            package_name,
+                        });
+                        DaemonResponse::Ok
+                    }
+                    Ok(GuestResponse::Error { code, message }) => {
+                        DaemonResponse::Error { code, message }
+                    }
+                    Ok(_) => DaemonResponse::Error {
+                        code: "unexpected_reply".into(),
+                        message: "unexpected reply from guest agent".into(),
+                    },
+                    Err(err) => DaemonResponse::Error {
+                        code: "guest_rpc_failed".into(),
+                        message: err.to_string(),
+                    },
+                }
             }
-            Ok(GuestResponse::Error { code, message }) => DaemonResponse::Error { code, message },
-            Ok(_) => DaemonResponse::Error {
-                code: "unexpected_reply".into(),
-                message: "unexpected reply from guest agent".into(),
-            },
-            Err(err) => DaemonResponse::Error {
-                code: "guest_rpc_failed".into(),
-                message: err.to_string(),
-            },
+            Err((code, message)) => {
+                if code == "guest_unreachable"
+                    && let Some((port, uuid)) = self.resolve_adb_fallback_port(instance_id).await
+                {
+                    return match crate::adb_bridge::launch_app(port, &package_name).await {
+                        Ok(()) => {
+                            let _ = self.events.send(DaemonEvent::ForegroundPackageChanged {
+                                instance_id: uuid.to_string(),
+                                package_name,
+                            });
+                            DaemonResponse::Ok
+                        }
+                        Err((adb_code, adb_msg)) => DaemonResponse::Error {
+                            code: adb_code,
+                            message: adb_msg,
+                        },
+                    };
+                }
+                DaemonResponse::Error { code, message }
+            }
         }
     }
 
@@ -172,22 +213,64 @@ impl Orchestrator {
         instance_id: &str,
         request: GuestRequest,
     ) -> DaemonResponse {
-        let (mut client, _) = match self.connect_guest(instance_id).await {
-            Ok(pair) => pair,
-            Err((code, message)) => return DaemonResponse::Error { code, message },
-        };
+        match self.connect_guest(instance_id).await {
+            Ok((mut client, _)) => match client.call(request).await {
+                Ok(GuestResponse::Ok) => DaemonResponse::Ok,
+                Ok(GuestResponse::Error { code, message }) => {
+                    DaemonResponse::Error { code, message }
+                }
+                Ok(_) => DaemonResponse::Error {
+                    code: "unexpected_reply".into(),
+                    message: "unexpected reply from guest agent".into(),
+                },
+                Err(err) => DaemonResponse::Error {
+                    code: "guest_rpc_failed".into(),
+                    message: err.to_string(),
+                },
+            },
+            Err((code, message)) => {
+                if code == "guest_unreachable"
+                    && let Some((port, _)) = self.resolve_adb_fallback_port(instance_id).await
+                {
+                    let adb_res = match request {
+                        GuestRequest::StopApp { package_name } => {
+                            crate::adb_bridge::stop_app(port, &package_name).await
+                        }
+                        GuestRequest::InjectKeyEvent { keycode } => {
+                            crate::adb_bridge::inject_keyevent(port, keycode).await
+                        }
+                        GuestRequest::SetClipboard { text } => {
+                            crate::adb_bridge::set_clipboard(port, &text).await
+                        }
+                        _ => return DaemonResponse::Error { code, message },
+                    };
+                    return match adb_res {
+                        Ok(()) => DaemonResponse::Ok,
+                        Err((adb_code, adb_msg)) => DaemonResponse::Error {
+                            code: adb_code,
+                            message: adb_msg,
+                        },
+                    };
+                }
+                DaemonResponse::Error { code, message }
+            }
+        }
+    }
 
-        match client.call(request).await {
-            Ok(GuestResponse::Ok) => DaemonResponse::Ok,
-            Ok(GuestResponse::Error { code, message }) => DaemonResponse::Error { code, message },
-            Ok(_) => DaemonResponse::Error {
-                code: "unexpected_reply".into(),
-                message: "unexpected reply from guest agent".into(),
-            },
-            Err(err) => DaemonResponse::Error {
-                code: "guest_rpc_failed".into(),
-                message: err.to_string(),
-            },
+    pub(crate) async fn resolve_adb_fallback_port(&self, instance_id: &str) -> Option<(u16, Uuid)> {
+        let uuid = Uuid::parse_str(instance_id).ok()?;
+        let config = self.repo.get_instance(uuid).ok()?;
+        if config.hypervisor != cosmodroid_core::HypervisorKind::Qemu {
+            return None;
+        }
+        let state = self.hypervisor.state(uuid).await.ok()?;
+        if matches!(
+            state,
+            cosmodroid_core::InstanceState::Running | cosmodroid_core::InstanceState::Starting
+        ) {
+            Some((crate::adb_bridge::adb_port_for_cid(config.vsock_cid), uuid))
+        } else {
+            None
         }
     }
 
@@ -220,6 +303,42 @@ impl Orchestrator {
 
         Ok((client, uuid))
     }
+}
+
+fn build_package_parts(expanded_paths: Vec<String>) -> Vec<PackagePart> {
+    expanded_paths
+        .into_iter()
+        .enumerate()
+        .map(|(idx, guest_path)| {
+            let p = Path::new(&guest_path);
+            let filename = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("part.apk")
+                .to_string();
+            let is_obb = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("obb"));
+            let kind = if is_obb {
+                if filename.starts_with("patch.") {
+                    PackagePartKind::ObbPatch
+                } else {
+                    PackagePartKind::ObbMain
+                }
+            } else if idx == 0 {
+                PackagePartKind::BaseApk
+            } else {
+                PackagePartKind::SplitApk
+            };
+            let size_bytes = std::fs::metadata(p).map_or(0, |m| m.len());
+
+            PackagePart {
+                kind,
+                filename,
+                guest_path,
+                size_bytes,
+                sha256: String::new(),
+            }
+        })
+        .collect()
 }
 
 fn forward_guest_event(

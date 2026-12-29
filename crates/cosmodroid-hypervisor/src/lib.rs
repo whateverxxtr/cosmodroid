@@ -92,6 +92,13 @@ pub struct LaunchArtifacts {
     pub overlay_erofs_mounts: Vec<OverlayMount>,
     pub qmp_socket_path: PathBuf,
     pub display_dbus_addr: Option<String>,
+    /// Optional local Unix socket where QEMU serves an embedded RFB (VNC) framebuffer
+    /// stream (`-display egl-headless` / `-display none` + `-vnc unix:<path>,share=force-shared`).
+    /// When set (and `display_dbus_addr` is `None`), QEMU runs with zero external pop-up windows.
+    pub vnc_socket_path: Option<PathBuf>,
+    /// Optional localhost TCP port forwarded to Android guest port `5555` (ADB over TCP)
+    /// when using QEMU user-mode networking (`hostfwd=tcp:127.0.0.1:<port>-:5555`).
+    pub adb_host_port: Option<u16>,
     pub virtiofs_socket_path: Option<PathBuf>,
     pub passt_socket_path: Option<PathBuf>,
     pub resolved_gpu: GpuBackend,

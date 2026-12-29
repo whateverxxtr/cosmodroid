@@ -82,6 +82,15 @@ pub fn print_hypervisor_dry_run(
                     .display()
             ))
         },
+        vnc_socket_path: if boot_iso_path.is_some() {
+            Some(paths.runtime_dir.join(format!("vnc-{}.sock", instance.id)))
+        } else {
+            None
+        },
+        adb_host_port: Some(
+            5555u16
+                .saturating_add(u16::try_from(instance.vsock_cid.saturating_sub(10)).unwrap_or(0)),
+        ),
         virtiofs_socket_path: None,
         passt_socket_path: None,
         resolved_gpu,

@@ -79,6 +79,10 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
         .active_instance_id
         .and_then(|id| state.instances.iter().find(|i| i.id == id));
 
+    if let Some((w, h, handle)) = &state.viewport.vnc_frame {
+        return build_live_vnc_viewport(state, active, *w, *h, handle);
+    }
+
     let mut content = widget::column::with_capacity(6)
         .spacing(sp.space_s)
         .align_x(Alignment::Center);
@@ -105,6 +109,8 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
         if let Some(sock) = &state.viewport.display_socket {
             let label = if sock == "native-window" {
                 "Ekran Modu: Yerel QEMU/Wayland Penceresi (donanım hızlandırmalı)".to_string()
+            } else if sock.starts_with("vnc+unix://") {
+                "Ekran Modu: Gömülü Android Ekranı (ayrı pencere yok — bağlanıyor...)".to_string()
             } else {
                 format!("D-Bus GL Soketi: {sock}")
             };
@@ -146,6 +152,70 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
         .align_y(Vertical::Center)
         .padding(sp.space_l)
         .class(cosmic::style::Container::Card)
+        .into()
+}
+
+fn build_live_vnc_viewport<'a>(
+    state: &'a UiState,
+    active: Option<&'a cosmodroid_core::InstanceConfig>,
+    width: u32,
+    height: u32,
+    handle: &cosmic::widget::image::Handle,
+) -> Element<'a, Message> {
+    let sp = cosmic::theme::spacing();
+    let mut live_col = widget::column::with_capacity(3)
+        .spacing(sp.space_xs)
+        .height(Length::Fill)
+        .width(Length::Fill);
+
+    if let Some(inst) = active {
+        let status = state.runtime_state_for(inst.id);
+        let mut top_bar = widget::row::with_capacity(6)
+            .push(widget::text::title4(&inst.name))
+            .push(widget::text::caption(format!(
+                "{width}x{height} • {:.1} FPS • {status} • Ekrana tıklayarak fare/klavye kontrolü",
+                state.viewport.fps
+            )))
+            .push(h_spacer())
+            .spacing(sp.space_s)
+            .align_y(Alignment::Center);
+
+        if status == "paused" {
+            top_bar = top_bar.push(
+                widget::button::suggested("Devam Et").on_press(Message::ResumeInstance(inst.id)),
+            );
+        } else {
+            top_bar = top_bar.push(
+                widget::button::standard("Duraklat").on_press(Message::PauseInstance(inst.id)),
+            );
+        }
+        top_bar = top_bar
+            .push(widget::button::destructive("Durdur").on_press(Message::StopInstance(inst.id)));
+        live_col = live_col.push(
+            widget::container(top_bar)
+                .padding([sp.space_xxs, sp.space_s])
+                .width(Length::Fill)
+                .class(cosmic::style::Container::Card),
+        );
+    } else if state.viewport.show_fps_hud {
+        live_col = live_col.push(build_viewport_hud(state));
+    }
+
+    let screen = crate::viewport_widget::AndroidViewportWidget::new(
+        handle.clone(),
+        width,
+        height,
+        Message::VncInput,
+    );
+    live_col = live_col.push(screen);
+
+    if state.viewport.show_keymap_overlay {
+        live_col = live_col.push(build_keymap_overlay_card(state));
+    }
+
+    widget::container(live_col)
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
 }
 

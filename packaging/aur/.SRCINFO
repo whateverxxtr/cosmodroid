@@ -1,6 +1,6 @@
 pkgbase = cosmodroid
 	pkgdesc = COSMIC-native, KVM + VirtIO-GPU Android emulator and gaming platform for Linux
-	pkgver = 1.0.2
+	pkgver = 1.1.0
 	pkgrel = 1
 	url = https://github.com/whateverxxtr/cosmodroid
 	arch = x86_64
@@ -13,10 +13,11 @@ pkgbase = cosmodroid
 	depends = libxkbcommon
 	depends = hicolor-icon-theme
 	optdepends = qemu-desktop: Recommended KVM + VirtIO-GPU Venus hypervisor backend
+	optdepends = android-tools: ADB fallback bridge for 1-click APK installation into Bliss OS images
 	optdepends = crosvm: Lightweight multi-instance hypervisor with NVIDIA gfxstream support
 	optdepends = mesa: Vulkan VirtIO-GPU Venus driver for AMD and Intel GPUs
 	optdepends = pipewire: Low-latency host audio bridge
-	source = cosmodroid-1.0.2.tar.gz::https://github.com/whateverxxtr/cosmodroid/archive/refs/tags/v1.0.2.tar.gz
+	source = cosmodroid-1.1.0.tar.gz::https://github.com/whateverxxtr/cosmodroid/archive/refs/tags/v1.1.0.tar.gz
 	sha256sums = SKIP
 
 pkgname = cosmodroid

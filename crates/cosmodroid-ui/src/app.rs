@@ -21,8 +21,8 @@ use cosmodroid_input::{
 };
 use cosmodroid_proto::{
     AppUpdateAppliedInfo, AppUpdateCheckInfo, AppUpdateInfo, DaemonEvent, DaemonRequest,
-    DaemonResponse, InstanceSummary, InstanceTelemetry, OverlaySummary, ResourceBudgetInfo,
-    SnapshotSummary, StoreDetailsInfo, StoreSearchSummary, SyncStatusInfo,
+    DaemonResponse, InstalledAppInfo, InstanceSummary, InstanceTelemetry, OverlaySummary,
+    ResourceBudgetInfo, SnapshotSummary, StoreDetailsInfo, StoreSearchSummary, SyncStatusInfo,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -31,9 +31,11 @@ use crate::display_bridge::TransportMode;
 use crate::state::{
     AppSection, CompatFilter, ContextPage, CreateInstanceDraft, DaemonConnectionState,
     ImageDownloadProgressUi, InstallProgressUi, KeymapperUiState, MultiInstanceUiState,
-    PlayAuthUiState, StoreSourceFilter, UiState, UpdaterUiState, ViewportState,
+    PlayAuthUiState, StoreCategory, StoreSourceFilter, StoreTab, UiState, UpdaterUiState,
+    ViewportState,
 };
 use crate::views;
+use crate::vnc_client::{VncInputCommand, VncStreamEvent};
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const APP_ICON: &[u8] = include_bytes!("../resources/icons/cosmodroid.svg");
@@ -75,6 +77,8 @@ pub enum Message {
     JumpToSettings,
     OpenInstanceViewport(Uuid),
     SelectTargetInstance(Uuid),
+    VncEvent(VncStreamEvent),
+    VncInput(VncInputCommand),
     RunDoctor,
     DoctorCompleted(Box<HostReport>),
     RefreshDaemon,
@@ -110,12 +114,23 @@ pub enum Message {
     DraftProfileSelected(usize),
     DraftImageSelected(String),
     CreateInstanceSubmit,
+    SetStoreTab(StoreTab),
+    SetStoreCategory(StoreCategory),
+    SelectHeroApp(String),
     StoreQueryChanged(String),
     SubmitStoreSearch,
     ClearStoreSearch,
     SetSourceFilter(StoreSourceFilter),
     SetCompatFilter(CompatFilter),
     StoreSearchFinished(Result<Vec<StoreSearchSummary>, String>),
+    StoreIconsFetched(Vec<(String, PathBuf)>),
+    RefreshGuestApps,
+    GuestAppsLoaded(Result<Vec<InstalledAppInfo>, String>),
+    LaunchGuestApp(String),
+    GuestAppLaunched {
+        package_name: String,
+        result: Result<String, String>,
+    },
     OpenAppDetails {
         package_name: String,
         source: String,
@@ -135,7 +150,11 @@ pub enum Message {
         result: Result<String, String>,
     },
     DispenserUrlChanged(String),
+    PlayEmailDraftChanged(String),
+    PlayTokenDraftChanged(String),
+    PlayGsfIdDraftChanged(String),
     AuthenticatePlayAnonymous,
+    SubmitPersonalPlaySession,
     LogoutPlay,
     PlayAuthUpdated(Result<PlayAuthUiState, String>),
     SetAutoDownloadImage(bool),
@@ -229,6 +248,7 @@ pub struct InstanceActionOutcome {
     pub instance_id: Uuid,
     pub message: String,
     pub display_socket: Option<String>,
+    pub stopped: bool,
 }
 
 /// Top-level `libcosmic` application model for `CosmoDroid`.
@@ -305,7 +325,29 @@ impl cosmic::Application for CosmoDroidApp {
             app.set_show_context(true);
         }
 
-        let mut startup_tasks = vec![app.update_title(), app.spawn_daemon_poll()];
+        if let Some(active_id) = app.state.viewport.active_instance_id {
+            app.attach_vnc_if_available(active_id);
+        }
+
+        let featured_icon_jobs: Vec<(String, Option<String>, bool)> = app
+            .state
+            .store_featured
+            .iter()
+            .filter(|a| a.source == cosmodroid_store::StoreSource::FDroid || a.icon_url.is_some())
+            .map(|a| {
+                (
+                    a.package_name.clone(),
+                    a.icon_url.clone(),
+                    a.source == cosmodroid_store::StoreSource::FDroid,
+                )
+            })
+            .collect();
+
+        let mut startup_tasks = vec![
+            app.update_title(),
+            app.spawn_daemon_poll(),
+            app.spawn_fetch_store_icons(featured_icon_jobs),
+        ];
         if auto_check_updates {
             startup_tasks.push(app.spawn_check_self_update(true));
         }
@@ -391,6 +433,12 @@ impl cosmic::Application for CosmoDroidApp {
 
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<cosmic::Action<Self::Message>> {
         self.nav.activate(id);
+        let active = self.nav.data::<AppSection>(id).copied();
+        if active == Some(AppSection::Instances)
+            && let Some(inst_id) = self.state.viewport.active_instance_id
+        {
+            self.attach_vnc_if_available(inst_id);
+        }
         self.update_title()
     }
 
@@ -415,6 +463,11 @@ impl cosmic::Application for CosmoDroidApp {
                 Message::ToggleContextPage(ContextPage::AppDetails),
             )
             .title("Uygulama Detayları"),
+            ContextPage::StoreAccount => widget::context_drawer(
+                self.store_account_drawer(),
+                Message::ToggleContextPage(ContextPage::StoreAccount),
+            )
+            .title("Mağaza Hesabı & Giriş"),
             ContextPage::KeymapperEditor => widget::context_drawer(
                 views::keymapper::drawer_view(&self.state),
                 Message::ToggleContextPage(ContextPage::KeymapperEditor),
@@ -474,6 +527,7 @@ impl cosmic::Application for CosmoDroidApp {
         Subscription::batch([
             cosmic::iced::time::every(Duration::from_secs(5)).map(|_| Message::RefreshDaemon),
             self.daemon_events_subscription(),
+            self.vnc_display_subscription(),
         ])
     }
 
@@ -544,33 +598,10 @@ impl cosmic::Application for CosmoDroidApp {
             Message::AndroidNavHome => {
                 self.spawn_nav_keyevent(cosmodroid_proto::keycodes::KEYCODE_HOME)
             }
-            Message::SubmitStoreSearch => self.spawn_store_search(),
-            Message::OpenAppDetails {
-                package_name,
-                source,
-            } => self.spawn_store_details(package_name, source),
-            Message::RequestInstallApp {
-                package_name,
-                source,
-            } => self.spawn_store_install(package_name, source),
-            Message::SubmitLocalApkInstall => self.spawn_local_apk_install(),
-            Message::CheckUpdates => self.spawn_check_updates(),
-            Message::RequestUninstallApp(pkg) => self.spawn_uninstall_app(pkg),
-            Message::AuthenticatePlayAnonymous => self.spawn_play_auth_anonymous(),
-            Message::LogoutPlay => self.spawn_play_logout(),
+            Message::InstanceActionFinished(Ok(outcome)) => self.on_instance_action_ok(outcome),
             Message::SaveKeymapProfile => self.spawn_save_keymap_profile(),
             Message::DeleteKeymapProfile(pkg) => self.spawn_delete_keymap_profile(pkg),
-            Message::InstanceActionFinished(Ok(outcome)) => {
-                self.state.last_toast = Some(outcome.message.clone());
-                self.state.viewport.status_banner = outcome.message;
-                if let Some(sock) = outcome.display_socket {
-                    self.state.viewport.active_instance_id = Some(outcome.instance_id);
-                    self.state.viewport.display_socket = Some(sock);
-                    self.state.viewport.transport = TransportMode::DmaBufZeroCopy;
-                }
-                self.spawn_daemon_poll()
-            }
-            other => self.handle_secondary_message(other),
+            other => self.handle_store_or_secondary_message(other),
         }
     }
 }
@@ -623,6 +654,9 @@ impl CosmoDroidApp {
                 active_instance_id,
                 ..ViewportState::default()
             },
+            store_tab: StoreTab::Discover,
+            store_category: StoreCategory::All,
+            store_hero_package: None,
             store_query: String::new(),
             store_searching: false,
             store_installing_pkg: None,
@@ -632,6 +666,8 @@ impl CosmoDroidApp {
             store_live_results: None,
             store_featured: UiState::placeholder_store_catalog(),
             store_icon_paths: HashMap::new(),
+            installed_guest_apps: Vec::new(),
+            loading_guest_apps: false,
             selected_app_details: None,
             loading_app_details: false,
             local_apk_path_input: String::new(),
@@ -639,6 +675,9 @@ impl CosmoDroidApp {
             checking_updates: false,
             play_auth: PlayAuthUiState::default(),
             dispenser_url_draft,
+            play_email_draft: String::new(),
+            play_token_draft: String::new(),
+            play_gsf_id_draft: String::new(),
             installed_overlays,
             overlay_id_draft: String::new(),
             overlay_source_draft: String::new(),
@@ -648,6 +687,51 @@ impl CosmoDroidApp {
             multi: MultiInstanceUiState::default(),
             updater,
             last_toast: None,
+        }
+    }
+
+    fn handle_store_or_secondary_message(
+        &mut self,
+        message: Message,
+    ) -> Task<cosmic::Action<Message>> {
+        match message {
+            Message::SubmitStoreSearch => self.spawn_store_search(),
+            Message::StoreSearchFinished(res) => self.on_store_search_finished(res),
+            Message::SetStoreTab(tab) => {
+                self.state.store_tab = tab;
+                if tab == StoreTab::Installed {
+                    return self.spawn_refresh_guest_apps();
+                }
+                Task::none()
+            }
+            Message::RefreshGuestApps => self.spawn_refresh_guest_apps(),
+            Message::LaunchGuestApp(pkg) => self.spawn_launch_guest_app(pkg),
+            Message::OpenAppDetails {
+                package_name,
+                source,
+            } => self.spawn_store_details(package_name, source),
+            Message::RequestInstallApp {
+                package_name,
+                source,
+            } => self.spawn_store_install(package_name, source),
+            Message::AppInstallFinished {
+                package_name,
+                result,
+            } => {
+                let ok = result.is_ok();
+                self.on_app_install_finished(&package_name, result);
+                if ok {
+                    return self.spawn_refresh_guest_apps();
+                }
+                Task::none()
+            }
+            Message::SubmitLocalApkInstall => self.spawn_local_apk_install(),
+            Message::CheckUpdates => self.spawn_check_updates(),
+            Message::RequestUninstallApp(pkg) => self.spawn_uninstall_app(pkg),
+            Message::AuthenticatePlayAnonymous => self.spawn_play_auth_anonymous(),
+            Message::SubmitPersonalPlaySession => self.spawn_set_personal_play_session(),
+            Message::LogoutPlay => self.spawn_play_logout(),
+            other => self.handle_secondary_message(other),
         }
     }
 
@@ -700,6 +784,7 @@ impl CosmoDroidApp {
             }
         }
     }
+
     fn handle_sync_message(&mut self, message: Message) {
         match message {
             Message::ToggleContextPage(page) => self.on_toggle_context_page(page),
@@ -707,8 +792,18 @@ impl CosmoDroidApp {
             Message::OpenInstanceViewport(id) => {
                 self.state.viewport.active_instance_id = Some(id);
                 self.activate_section(AppSection::Instances);
+                self.attach_vnc_if_available(id);
             }
-            Message::SelectTargetInstance(id) => self.state.viewport.active_instance_id = Some(id),
+            Message::SelectTargetInstance(id) => {
+                self.state.viewport.active_instance_id = Some(id);
+                self.attach_vnc_if_available(id);
+            }
+            Message::VncEvent(evt) => self.on_vnc_event(evt),
+            Message::VncInput(cmd) => {
+                if let Some(tx) = &self.state.viewport.vnc_input_tx {
+                    let _ = tx.send(cmd);
+                }
+            }
             Message::DoctorCompleted(report) => {
                 self.state.host_report = *report;
                 self.state.last_toast = Some("Sistem donanım taraması güncellendi.".into());
@@ -738,24 +833,6 @@ impl CosmoDroidApp {
             Message::DraftProfileSelected(idx) => self.state.create_draft.profile_index = idx,
             Message::DraftImageSelected(image_id) => self.state.create_draft.image_id = image_id,
             Message::CreateInstanceSubmit => self.submit_new_instance(),
-            Message::StoreQueryChanged(q) => self.state.store_query = q,
-            Message::ClearStoreSearch => {
-                self.state.store_query.clear();
-                self.state.store_live_results = None;
-                self.state.store_searching = false;
-            }
-            Message::SetSourceFilter(f) => self.state.store_source_filter = f,
-            Message::SetCompatFilter(f) => self.state.store_compat_filter = f,
-            Message::StoreSearchFinished(res) => self.on_store_search_finished(res),
-            Message::AppDetailsLoaded(res) => self.on_app_details_loaded(res),
-            Message::LocalApkInputChanged(p) => self.state.local_apk_path_input = p,
-            Message::UpdatesLoaded(res) => self.on_updates_loaded(res),
-            Message::AppInstallFinished {
-                package_name,
-                result,
-            } => self.on_app_install_finished(&package_name, result),
-            Message::DispenserUrlChanged(u) => self.state.dispenser_url_draft = u,
-            Message::PlayAuthUpdated(res) => self.on_play_auth_updated(res),
             Message::SetAutoDownloadImage(v) => {
                 self.state.global_config.auto_download_image_on_first_launch = v;
                 self.persist_global_config();
@@ -783,6 +860,45 @@ impl CosmoDroidApp {
             }
             Message::DismissToast => self.state.last_toast = None,
             Message::OpenUrl(url) => self.state.last_toast = Some(format!("Bağlantı: {url}")),
+            other => self.handle_store_sync_message(other),
+        }
+    }
+
+    fn handle_store_sync_message(&mut self, message: Message) {
+        match message {
+            Message::SetStoreCategory(cat) => self.state.store_category = cat,
+            Message::SelectHeroApp(pkg) => self.state.store_hero_package = Some(pkg),
+            Message::StoreQueryChanged(q) => self.state.store_query = q,
+            Message::ClearStoreSearch => {
+                self.state.store_query.clear();
+                self.state.store_live_results = None;
+                self.state.store_searching = false;
+            }
+            Message::SetSourceFilter(f) => self.state.store_source_filter = f,
+            Message::SetCompatFilter(f) => self.state.store_compat_filter = f,
+            Message::StoreIconsFetched(pairs) => {
+                for (pkg, path) in pairs {
+                    self.state.store_icon_paths.insert(pkg, path);
+                }
+            }
+            Message::GuestAppsLoaded(res) => self.on_guest_apps_loaded(res),
+            Message::GuestAppLaunched {
+                package_name,
+                result,
+            } => match result {
+                Ok(msg) => self.state.last_toast = Some(msg),
+                Err(err) => {
+                    self.state.last_toast = Some(format!("'{package_name}' açılamadı: {err}"));
+                }
+            },
+            Message::AppDetailsLoaded(res) => self.on_app_details_loaded(res),
+            Message::LocalApkInputChanged(p) => self.state.local_apk_path_input = p,
+            Message::UpdatesLoaded(res) => self.on_updates_loaded(res),
+            Message::DispenserUrlChanged(u) => self.state.dispenser_url_draft = u,
+            Message::PlayEmailDraftChanged(v) => self.state.play_email_draft = v,
+            Message::PlayTokenDraftChanged(v) => self.state.play_token_draft = v,
+            Message::PlayGsfIdDraftChanged(v) => self.state.play_gsf_id_draft = v,
+            Message::PlayAuthUpdated(res) => self.on_play_auth_updated(res),
             other => self.handle_keymapper_sync_message(other),
         }
     }
@@ -805,6 +921,117 @@ impl CosmoDroidApp {
             Message::RefreshGamepads => self.on_refresh_gamepads(),
             Message::KeymapSaved(res) => self.on_keymap_saved(res),
             _ => {}
+        }
+    }
+
+    fn on_instance_action_ok(
+        &mut self,
+        outcome: InstanceActionOutcome,
+    ) -> Task<cosmic::Action<Message>> {
+        self.state.last_toast = Some(outcome.message.clone());
+        self.state.viewport.status_banner = outcome.message;
+        if outcome.stopped {
+            if self.state.viewport.active_instance_id == Some(outcome.instance_id) {
+                self.detach_vnc();
+                self.state.viewport.display_socket = None;
+            }
+        } else if let Some(sock) = outcome.display_socket {
+            self.state.viewport.active_instance_id = Some(outcome.instance_id);
+            self.state.viewport.display_socket = Some(sock.clone());
+            if let Some(vnc_path) = sock.strip_prefix("vnc+unix://") {
+                self.state.viewport.vnc_socket_path = Some(PathBuf::from(vnc_path));
+                self.state.viewport.transport = TransportMode::EmbeddedVnc;
+                self.activate_section(AppSection::Instances);
+            } else {
+                self.detach_vnc();
+                self.state.viewport.transport = TransportMode::DmaBufZeroCopy;
+            }
+        }
+        self.spawn_daemon_poll()
+    }
+
+    fn on_vnc_event(&mut self, evt: VncStreamEvent) {
+        match evt {
+            VncStreamEvent::Connected {
+                width,
+                height,
+                input_tx,
+            } => {
+                self.state.viewport.vnc_connected = true;
+                self.state.viewport.vnc_resolution = Some((width, height));
+                self.state.viewport.vnc_input_tx = Some(input_tx);
+                self.state.viewport.transport = TransportMode::EmbeddedVnc;
+                self.state.viewport.status_banner =
+                    format!("Gömülü Android ekranı bağlı ({width}x{height}).");
+            }
+            VncStreamEvent::Frame {
+                width,
+                height,
+                handle,
+                fps,
+                frame_time_ms,
+            } => {
+                self.state.viewport.vnc_connected = true;
+                self.state.viewport.vnc_resolution = Some((width, height));
+                self.state.viewport.vnc_frame = Some((width, height, handle));
+                self.state.viewport.fps = fps;
+                self.state.viewport.frame_time_ms = frame_time_ms;
+                self.state.viewport.transport = TransportMode::EmbeddedVnc;
+            }
+            VncStreamEvent::Disconnected(reason) => {
+                self.state.viewport.vnc_connected = false;
+                self.state.viewport.vnc_input_tx = None;
+                self.state.viewport.vnc_frame = None;
+                self.state.viewport.fps = 0.0;
+                self.state.viewport.frame_time_ms = 0.0;
+                self.state.viewport.transport = TransportMode::Disconnected;
+                self.state.viewport.status_banner = reason;
+            }
+        }
+    }
+
+    pub(crate) fn attach_vnc_if_available(&mut self, instance_id: Uuid) {
+        let candidate = self
+            .paths
+            .runtime_dir
+            .join(format!("vnc-{instance_id}.sock"));
+        if candidate.exists() {
+            if self.state.viewport.vnc_socket_path.as_ref() != Some(&candidate) {
+                self.state.viewport.vnc_frame = None;
+                self.state.viewport.vnc_input_tx = None;
+                self.state.viewport.vnc_connected = false;
+                self.state.viewport.display_socket =
+                    Some(format!("vnc+unix://{}", candidate.display()));
+                self.state.viewport.vnc_socket_path = Some(candidate);
+                self.state.viewport.transport = TransportMode::EmbeddedVnc;
+            }
+        } else if self.state.viewport.vnc_socket_path.as_ref() != Some(&candidate) {
+            self.detach_vnc();
+        }
+    }
+
+    fn detach_vnc(&mut self) {
+        self.state.viewport.vnc_socket_path = None;
+        self.state.viewport.vnc_connected = false;
+        self.state.viewport.vnc_resolution = None;
+        self.state.viewport.vnc_frame = None;
+        self.state.viewport.vnc_input_tx = None;
+        self.state.viewport.fps = 0.0;
+        self.state.viewport.frame_time_ms = 0.0;
+        self.state.viewport.transport = TransportMode::Disconnected;
+    }
+
+    fn on_guest_apps_loaded(&mut self, res: Result<Vec<InstalledAppInfo>, String>) {
+        self.state.loading_guest_apps = false;
+        match res {
+            Ok(apps) => {
+                self.state.installed_guest_apps = apps;
+            }
+            Err(err) => {
+                if self.state.store_tab == StoreTab::Installed {
+                    self.state.last_toast = Some(format!("Yüklü uygulamalar alınamadı: {err}"));
+                }
+            }
         }
     }
 
@@ -860,6 +1087,14 @@ impl CosmoDroidApp {
                 self.state.live_summaries = snap.summaries;
                 if let Some(auth) = snap.play_auth {
                     self.state.play_auth = auth;
+                }
+                if let Some(active_id) = self.state.viewport.active_instance_id {
+                    let st = self.state.runtime_state_for(active_id);
+                    if st == "running" || st == "starting" || st == "paused" {
+                        self.attach_vnc_if_available(active_id);
+                    } else if st == "stopped" && self.state.viewport.vnc_socket_path.is_some() {
+                        self.detach_vnc();
+                    }
                 }
             }
             Err(err) => self.state.daemon = DaemonConnectionState::Offline(err),
@@ -980,25 +1215,39 @@ impl CosmoDroidApp {
         }
     }
 
-    fn on_store_search_finished(&mut self, res: Result<Vec<StoreSearchSummary>, String>) {
+    fn on_store_search_finished(
+        &mut self,
+        res: Result<Vec<StoreSearchSummary>, String>,
+    ) -> Task<cosmic::Action<Message>> {
         self.state.store_searching = false;
         match res {
             Ok(items) => {
                 let count = items.len();
                 let mut details = Vec::with_capacity(count);
+                let mut icon_jobs = Vec::new();
                 for item in items {
                     if let Some(icon_path) = &item.cached_icon_path {
                         self.state
                             .store_icon_paths
                             .insert(item.package_name.clone(), PathBuf::from(icon_path));
+                    } else if item.icon_url.is_some() || item.source == "f_droid" {
+                        icon_jobs.push((
+                            item.package_name.clone(),
+                            item.icon_url.clone(),
+                            item.source == "f_droid",
+                        ));
                     }
                     details.push(UiState::store_summary_to_details(item));
                 }
+                self.state.store_tab = StoreTab::Discover;
+                self.state.store_category = StoreCategory::All;
                 self.state.store_live_results = Some(details);
                 self.state.last_toast = Some(format!("{count} mağaza sonucu bulundu."));
+                self.spawn_fetch_store_icons(icon_jobs)
             }
             Err(err) => {
                 self.state.last_toast = Some(format!("Mağaza araması başarısız: {err}"));
+                Task::none()
             }
         }
     }
@@ -1042,6 +1291,7 @@ impl CosmoDroidApp {
         match res {
             Ok(status) => {
                 let msg = if status.authenticated {
+                    self.state.play_token_draft.clear();
                     format!(
                         "Google Play oturumu etkin: {}",
                         status.email.as_deref().unwrap_or("anonim")
@@ -1076,6 +1326,20 @@ impl CosmoDroidApp {
             self.state.last_toast = Some("Önce aktif bir Android örneği seçin.".into());
             return Task::none();
         };
+        // If embedded VNC is connected, send immediate Escape on Back so it responds even without ADB.
+        if keycode == cosmodroid_proto::keycodes::KEYCODE_BACK
+            && let Some(tx) = &self.state.viewport.vnc_input_tx
+        {
+            let _ = tx.send(VncInputCommand::Key {
+                down: true,
+                keysym: 0xFF1B,
+            });
+            let _ = tx.send(VncInputCommand::Key {
+                down: false,
+                keysym: 0xFF1B,
+            });
+            return Task::none();
+        }
         self.spawn_instance_rpc(
             id,
             DaemonRequest::InjectKeyEvent {
@@ -1098,7 +1362,7 @@ impl CosmoDroidApp {
         }
     }
 
-    fn activate_section(&mut self, target: AppSection) {
+    pub(crate) fn activate_section(&mut self, target: AppSection) {
         let target_id = self
             .nav
             .iter()
@@ -1224,6 +1488,7 @@ impl CosmoDroidApp {
         instance_id: Uuid,
         request: DaemonRequest,
     ) -> Task<cosmic::Action<Message>> {
+        let is_stop = matches!(request, DaemonRequest::StopInstance { .. });
         let socket = self.paths.daemon_socket();
         Task::perform(
             async move {
@@ -1233,7 +1498,10 @@ impl CosmoDroidApp {
                 match client.call(request).await.map_err(|e| e.to_string())? {
                     DaemonResponse::InstanceDisplayReady { display_socket, .. } => {
                         let message = if display_socket == "native-window" {
-                            "Android örneği başlatıldı — QEMU penceresi açılıyor.".into()
+                            "Android örneği başlatıldı — yerel QEMU penceresi açılıyor.".into()
+                        } else if display_socket.starts_with("vnc+unix://") {
+                            "Android örneği başlatıldı — gömülü ekran bağlanıyor (ayrı pencere yok)."
+                                .into()
                         } else {
                             "Android örneği başlatıldı ve ekran soketi hazır.".into()
                         };
@@ -1241,12 +1509,18 @@ impl CosmoDroidApp {
                             instance_id,
                             message,
                             display_socket: Some(display_socket),
+                            stopped: false,
                         })
                     }
                     DaemonResponse::Ok => Ok(InstanceActionOutcome {
                         instance_id,
-                        message: "Örnek komutu başarıyla uygulandı.".into(),
+                        message: if is_stop {
+                            "Android örneği durduruldu.".into()
+                        } else {
+                            "Örnek komutu başarıyla uygulandı.".into()
+                        },
                         display_socket: None,
+                        stopped: is_stop,
                     }),
                     DaemonResponse::Error { message, .. } => Err(message),
                     other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),

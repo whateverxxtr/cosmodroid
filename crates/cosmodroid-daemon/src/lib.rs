@@ -1,5 +1,6 @@
 //! Background VM lifecycle, image download, and IPC orchestrator for `CosmoDroid`.
 
+pub(crate) mod adb_bridge;
 pub mod client;
 pub mod guest_client;
 mod guest_ops;
@@ -568,20 +569,8 @@ impl Orchestrator {
             };
         }
 
-        let use_dbus_display =
-            std::env::var("COSMODROID_DISPLAY_MODE").is_ok_and(|v| v.eq_ignore_ascii_case("dbus"));
-        let (display_dbus_addr, display_socket) = if use_dbus_display {
-            let sock = format!(
-                "unix:path={}",
-                self.paths
-                    .runtime_dir
-                    .join(format!("display-{uuid}.sock"))
-                    .display()
-            );
-            (Some(sock.clone()), sock)
-        } else {
-            (None, "native-window".to_string())
-        };
+        let (display_dbus_addr, vnc_socket_path, display_socket) =
+            self.resolve_display_endpoints(uuid);
         let qmp_socket = match config.hypervisor {
             HypervisorKind::Qemu => self.paths.runtime_dir.join(format!("qmp-{uuid}.sock")),
             HypervisorKind::Crosvm => self.paths.crosvm_control_socket(uuid),
@@ -609,6 +598,8 @@ impl Orchestrator {
             overlay_erofs_mounts,
             qmp_socket_path: qmp_socket,
             display_dbus_addr,
+            vnc_socket_path,
+            adb_host_port: Some(crate::adb_bridge::adb_port_for_cid(config.vsock_cid)),
             virtiofs_socket_path: None,
             passt_socket_path: None,
             resolved_gpu,
@@ -630,6 +621,30 @@ impl Orchestrator {
                     code: "start_failed".into(),
                     message: err.to_string(),
                 }
+            }
+        }
+    }
+
+    fn resolve_display_endpoints(&self, uuid: Uuid) -> (Option<String>, Option<PathBuf>, String) {
+        let display_mode = std::env::var("COSMODROID_DISPLAY_MODE")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match display_mode.as_str() {
+            "dbus" => {
+                let sock = format!(
+                    "unix:path={}",
+                    self.paths
+                        .runtime_dir
+                        .join(format!("display-{uuid}.sock"))
+                        .display()
+                );
+                (Some(sock.clone()), None, sock)
+            }
+            "native" | "window" => (None, None, "native-window".to_string()),
+            _ => {
+                let vnc_sock = self.paths.runtime_dir.join(format!("vnc-{uuid}.sock"));
+                let uri = format!("vnc+unix://{}", vnc_sock.display());
+                (None, Some(vnc_sock), uri)
             }
         }
     }

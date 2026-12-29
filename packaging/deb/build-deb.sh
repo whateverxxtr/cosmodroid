@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${1:-1.0.2}"
+VERSION="${1:-1.1.0}"
 BIN_DIR="$(cd "${2:-${ROOT_DIR}/target/release}" && pwd)"
 OUT_DIR_RAW="${3:-${ROOT_DIR}/dist}"
 mkdir -p "${OUT_DIR_RAW}"
@@ -67,7 +67,7 @@ Architecture: ${DEB_ARCH}
 Maintainer: CosmoDroid Contributors <https://github.com/whateverxxtr/cosmodroid>
 Homepage: https://github.com/whateverxxtr/cosmodroid
 Depends: libc6, libwayland-client0, libxkbcommon0
-Recommends: qemu-system-x86, qemu-system-gui, qemu-utils, mesa-vulkan-drivers, pipewire
+Recommends: qemu-system-x86, qemu-system-gui, qemu-utils, adb, mesa-vulkan-drivers, pipewire
 Description: COSMIC-native, KVM + VirtIO-GPU Android emulator for Linux
  CosmoDroid is an open-source (GPL-3.0-or-later) Android gaming and application
  platform for Linux built with Rust and libcosmic. It runs isolated Android VMs

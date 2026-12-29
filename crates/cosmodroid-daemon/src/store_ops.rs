@@ -101,18 +101,32 @@ impl Orchestrator {
     }
 
     pub(crate) async fn handle_check_app_updates(&self, instance_id: &str) -> DaemonResponse {
-        let mut client = match self.connect_guest(instance_id).await {
-            Ok((c, _)) => c,
-            Err((code, message)) => return DaemonResponse::Error { code, message },
-        };
-
-        let installed = match client.list_installed_apps(false).await {
-            Ok(apps) => apps,
-            Err(err) => {
-                return DaemonResponse::Error {
-                    code: "guest_rpc_failed".into(),
-                    message: err.to_string(),
-                };
+        let installed = match self.connect_guest(instance_id).await {
+            Ok((mut client, _)) => match client.list_installed_apps(false).await {
+                Ok(apps) => apps,
+                Err(err) => {
+                    return DaemonResponse::Error {
+                        code: "guest_rpc_failed".into(),
+                        message: err.to_string(),
+                    };
+                }
+            },
+            Err((code, message)) => {
+                if code == "guest_unreachable"
+                    && let Some((port, _)) = self.resolve_adb_fallback_port(instance_id).await
+                {
+                    match crate::adb_bridge::list_installed_apps(port, false).await {
+                        Ok(apps) => apps,
+                        Err((adb_code, adb_msg)) => {
+                            return DaemonResponse::Error {
+                                code: adb_code,
+                                message: adb_msg,
+                            };
+                        }
+                    }
+                } else {
+                    return DaemonResponse::Error { code, message };
+                }
             }
         };
 
@@ -144,34 +158,56 @@ impl Orchestrator {
         instance_id: &str,
         package_name: String,
     ) -> DaemonResponse {
-        let (mut client, _) = match self.connect_guest(instance_id).await {
-            Ok(pair) => pair,
-            Err((code, message)) => return DaemonResponse::Error { code, message },
-        };
-
-        match client
-            .call(GuestRequest::UninstallPackage {
-                package_name: package_name.clone(),
-            })
-            .await
-        {
-            Ok(GuestResponse::Ok) => {
-                if let Some(apps_dir) = &self.applications_dir
-                    && let Err(err) = remove_app_shortcut(apps_dir, &package_name)
+        match self.connect_guest(instance_id).await {
+            Ok((mut client, _)) => {
+                match client
+                    .call(GuestRequest::UninstallPackage {
+                        package_name: package_name.clone(),
+                    })
+                    .await
                 {
-                    warn!(package = package_name, error = %err, "failed removing .desktop shortcut");
+                    Ok(GuestResponse::Ok) => {
+                        self.remove_shortcut_best_effort(&package_name);
+                        DaemonResponse::Ok
+                    }
+                    Ok(GuestResponse::Error { code, message }) => {
+                        DaemonResponse::Error { code, message }
+                    }
+                    Ok(_) => DaemonResponse::Error {
+                        code: "unexpected_reply".into(),
+                        message: "unexpected reply from guest agent".into(),
+                    },
+                    Err(err) => DaemonResponse::Error {
+                        code: "guest_rpc_failed".into(),
+                        message: err.to_string(),
+                    },
                 }
-                DaemonResponse::Ok
             }
-            Ok(GuestResponse::Error { code, message }) => DaemonResponse::Error { code, message },
-            Ok(_) => DaemonResponse::Error {
-                code: "unexpected_reply".into(),
-                message: "unexpected reply from guest agent".into(),
-            },
-            Err(err) => DaemonResponse::Error {
-                code: "guest_rpc_failed".into(),
-                message: err.to_string(),
-            },
+            Err((code, message)) => {
+                if code == "guest_unreachable"
+                    && let Some((port, _)) = self.resolve_adb_fallback_port(instance_id).await
+                {
+                    return match crate::adb_bridge::uninstall_package(port, &package_name).await {
+                        Ok(()) => {
+                            self.remove_shortcut_best_effort(&package_name);
+                            DaemonResponse::Ok
+                        }
+                        Err((adb_code, adb_msg)) => DaemonResponse::Error {
+                            code: adb_code,
+                            message: adb_msg,
+                        },
+                    };
+                }
+                DaemonResponse::Error { code, message }
+            }
+        }
+    }
+
+    fn remove_shortcut_best_effort(&self, package_name: &str) {
+        if let Some(apps_dir) = &self.applications_dir
+            && let Err(err) = remove_app_shortcut(apps_dir, package_name)
+        {
+            warn!(package = package_name, error = %err, "failed removing .desktop shortcut");
         }
     }
 

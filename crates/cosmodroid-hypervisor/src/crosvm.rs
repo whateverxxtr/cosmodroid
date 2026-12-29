@@ -392,6 +392,8 @@ mod tests {
             }],
             qmp_socket_path: PathBuf::from("/run/cosmodroid/crosvm-1.sock"),
             display_dbus_addr: None,
+            vnc_socket_path: None,
+            adb_host_port: None,
             virtiofs_socket_path: Some(PathBuf::from("/run/cosmodroid/fs.sock")),
             passt_socket_path: None,
             resolved_gpu: gpu,

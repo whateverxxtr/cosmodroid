@@ -8,7 +8,9 @@ mod multi_instance_tasks;
 mod release_tasks;
 pub mod state;
 mod store_tasks;
+pub mod viewport_widget;
 pub mod views;
+pub mod vnc_client;
 
 pub use app::CosmoDroidApp;
 pub use state::AppSection;

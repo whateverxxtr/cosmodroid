@@ -35,9 +35,9 @@ Baştan sona **Rust** ve **COSMIC (`libcosmic` 1.0)** ile geliştirilen CosmoDro
 | ⚡ **Saf KVM + Vulkan GPU Gücü** | AMD & Intel'de **Mesa Venus (Zero-Copy DMA-BUF)**, NVIDIA'da **crosvm + gfxstream** ile takılmasız, yüksek FPS oyun performansı. Özel Linux kernel'ına gerek yok! |
 | 🎮 **Pro Seviye Keymapper & Gamepad** | 10 parmak çakışmasız Multi-Touch motoru, **WASD**, **360° FPS fare kilidi** (`Wayland pointer-constraints`), MOBA skillshot, makrolar ve **Xbox / DualSense / Switch Pro** desteği. |
 | 🎨 **COSMIC Masaüstünün Doğal Parçası** | Karanlık/aydınlık tema, vurgu rengi, köşe yarıçapı ve buzlu cam yüzeylerini anlık senkronize eder. GNOME ve KDE Plasma (Wayland) üzerinde de harika görünür. |
-| 🛍️ **Yerleşik Google Play & F-Droid Mağazası** | Tarayıcıda APK aramaya son. Tek tıkla ara, uyumluluk rozetini gör, Split-APK / OBB / `.xapk` / `.apkm` kur ve doğrudan masaüstü menüne kısayol ekle. |
+| 🛍️ **Tek Pencere BlueStacks Tarzı Mağaza & Gömülü Ekran** | Ayrı QEMU penceresi açılmadan Android doğrudan CosmoDroid içinde çalışır. Mağaza üst çubuğundan hesabını bağla veya hesapsız tek tıkla F-Droid / Aurora Store / `.xapk` kur ve doğrudan gömülü ekranda aç! |
 | 🧩 **Çoklu Örnek, Eco-Mode & Sync** | Aynı anda birden fazla hesap/cihaz aç, arka plandakileri **Eco-Mode** ile soğut, **Multi-Instance Sync** ile tek elden kontrol et, tek tıkla **Snapshot** al veya bir uygulamayı bağımsız pencerede aç. |
-| 🪶 **Hafif Paket, Şeffaf Mimari** | Kurulum dosyasına GB'larca `.iso` gömmez. İlk açılışta `SHA-256` doğrulamalı salt-okunur `EROFS` Android imajını indirir; tüm örnekler aynı tabanı paylaşır, disk alanını sömürmez. |
+| 🪶 **Hafif Paket, Şeffaf Mimari** | Kurulum dosyasına GB'larca `.iso` gömmez. İlk açılışta `SHA-256` doğrulamalı Android imajını indirir; tüm örnekler aynı tabanı paylaşır, disk alanını sömürmez. |
 | 🔄 **GitHub'dan Tek Tıkla Güncelleme** | Yeni sürüm çıktığında uygulama sana haber verir; `SHA256SUMS` doğrulamasıyla indirip kendini atomik olarak günceller. |
 
 ---
@@ -63,24 +63,25 @@ Baştan sona **Rust** ve **COSMIC (`libcosmic` 1.0)** ile geliştirilen CosmoDro
 ### Sistem Gereksinimleri
 - **64-bit Linux** (Pop!_OS / COSMIC, Ubuntu 24.04+, Fedora, Arch vb.)
 - BIOS/UEFI'de açık donanım sanallaştırma (**Intel VT-x** veya **AMD-V**)
-- Sanallaştırma motoru olarak `qemu-system-x86` ve `qemu-system-gui` *(veya NVIDIA için `crosvm`)*
+- Sanallaştırma motoru olarak `qemu-system-x86`, `qemu-utils` ve tek tıkla APK kurulumu için `adb` *(veya NVIDIA için `crosvm`)*
 
 ---
 
 ### Seçenek 1 — Pop!_OS / Ubuntu / Debian (`.deb` — En Kolay ⭐)
 
-1. [**GitHub Releases**](https://github.com/whateverxxtr/cosmodroid/releases/latest) sayfasından `cosmodroid_1.0.2_amd64.deb` dosyasını indirin (veya terminalden tek komutla çekin):
+1. [**GitHub Releases**](https://github.com/whateverxxtr/cosmodroid/releases/latest) sayfasından `cosmodroid_1.1.0_amd64.deb` dosyasını indirin (veya terminalden tek komutla çekin):
    ```bash
-   curl -fLO https://github.com/whateverxxtr/cosmodroid/releases/latest/download/cosmodroid_1.0.2_amd64.deb
-   sudo apt install ./cosmodroid_1.0.2_amd64.deb qemu-system-x86 qemu-system-gui qemu-utils
+   curl -fLO https://github.com/whateverxxtr/cosmodroid/releases/latest/download/cosmodroid_1.1.0_amd64.deb
+   sudo apt install ./cosmodroid_1.1.0_amd64.deb qemu-system-x86 qemu-system-gui qemu-utils adb
    ```
 2. Kullanıcı servisini ve KVM izinlerini tek seferde ayarlayın:
    ```bash
    cosmodroid setup --print-privileged-fix | bash
+   pkill -f cosmodroid-daemon || true
    systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR
    systemctl --user daemon-reload && systemctl --user enable cosmodroid-daemon.service && systemctl --user restart cosmodroid-daemon.service
    ```
-3. Uygulama menünüzden **CosmoDroid**'i açın *(veya terminalden `cosmodroid-ui` yazın)* — ilk açılışta **Bliss OS 16 FOSS (Android 13 + microG)** imajını tek tıkla indirip hemen başlatabilirsiniz!
+3. Uygulama menünüzden **CosmoDroid**'i açın *(veya terminalden `cosmodroid-ui` yazın)* — ilk açılışta **Bliss OS 16 FOSS (Android 13 + microG)** imajını tek tıkla indirip başka bir pencere açılmadan doğrudan CosmoDroid içinde çalıştırabilir, **Mağaza** sekmesinden uygulamaları kurup açabilirsiniz!
 
 > **Not:** `kvm` / `render` grubuna yeni eklendiyseniz izinlerin geçerli olması için oturumu bir kez kapatıp açın.
 

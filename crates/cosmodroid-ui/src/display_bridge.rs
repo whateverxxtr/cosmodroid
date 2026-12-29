@@ -46,20 +46,23 @@ pub enum DisplayBridgeError {
 /// Active transport mode delivering Android frames into the `libcosmic` viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportMode {
+    /// Embedded RFB 3.8 framebuffer stream over local Unix socket (`egl-headless` / software).
+    EmbeddedVnc,
     /// Zero-copy GPU texture sharing via Linux `DMA-BUF` file descriptors.
     DmaBufZeroCopy,
     /// Shared-memory / D-Bus pixel copy fallback (`SwiftShader` or non-DMA-BUF hosts).
     RgbaFallback,
-    /// Waiting for QEMU `org.qemu.Display1` socket to publish its first scanout.
+    /// Waiting for QEMU display socket to publish its first scanout.
     Disconnected,
 }
 
 impl TransportMode {
     pub const fn label(self) -> &'static str {
         match self {
+            Self::EmbeddedVnc => "Gömülü Ekran (GL/RFB)",
             Self::DmaBufZeroCopy => "DMA-BUF (Zero-Copy GPU)",
             Self::RgbaFallback => "SHM RGBA Fallback",
-            Self::Disconnected => "Disconnected",
+            Self::Disconnected => "Bağlı Değil",
         }
     }
 }

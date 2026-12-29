@@ -26,6 +26,7 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 struct RunningVm {
     child: Child,
     qmp_socket: PathBuf,
+    vnc_socket: Option<PathBuf>,
     qemu_log: PathBuf,
 }
 
@@ -35,6 +36,8 @@ struct RunningVm {
 pub(crate) struct QemuCapabilities {
     pub has_gtk: bool,
     pub has_sdl: bool,
+    pub has_egl_headless: bool,
+    pub has_dri_render_node: bool,
     pub has_virtio_vga_gl: bool,
     pub has_venus: bool,
     pub has_rutabaga: bool,
@@ -48,6 +51,8 @@ impl QemuCapabilities {
         Self {
             has_gtk: true,
             has_sdl: true,
+            has_egl_headless: true,
+            has_dri_render_node: true,
             has_virtio_vga_gl: true,
             has_venus: true,
             has_rutabaga: true,
@@ -104,17 +109,14 @@ impl HypervisorBackend for QemuBackend {
         }
 
         verify_launch_files(artifacts)?;
+        let mut effective_artifacts = artifacts.clone();
+        check_adb_port_available(config.id, &mut effective_artifacts);
+
         let caps = probe_qemu_capabilities(&self.qemu_binary).await?;
-        let args = build_qemu_args_with_caps(config, artifacts, &caps)?;
+        let args = build_qemu_args_with_caps(config, &effective_artifacts, &caps)?;
+        prepare_runtime_sockets(&effective_artifacts).await?;
 
-        if let Some(parent) = artifacts.qmp_socket_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        if artifacts.qmp_socket_path.exists() {
-            let _ = tokio::fs::remove_file(&artifacts.qmp_socket_path).await;
-        }
-
-        let log_path = artifacts.userdata_disk_path.parent().map_or_else(
+        let log_path = effective_artifacts.userdata_disk_path.parent().map_or_else(
             || PathBuf::from("/tmp/cosmodroid-qemu.log"),
             |d| d.join("qemu.log"),
         );
@@ -132,8 +134,10 @@ impl HypervisorBackend for QemuBackend {
         info!(
             instance_id = %config.id,
             name = %config.name,
-            gpu = ?artifacts.resolved_gpu,
-            iso_boot = artifacts.boot_iso_path.is_some(),
+            gpu = ?effective_artifacts.resolved_gpu,
+            iso_boot = effective_artifacts.boot_iso_path.is_some(),
+            embedded_vnc = effective_artifacts.vnc_socket_path.is_some(),
+            adb_port = ?effective_artifacts.adb_host_port,
             audio = ?caps.audio_driver,
             "launching QEMU Android VM"
         );
@@ -144,7 +148,9 @@ impl HypervisorBackend for QemuBackend {
             .stdout(Stdio::from(stdout_log))
             .stderr(Stdio::from(stderr_log))
             .kill_on_drop(true);
-        if artifacts.display_dbus_addr.is_none() {
+        if effective_artifacts.display_dbus_addr.is_none()
+            && effective_artifacts.vnc_socket_path.is_none()
+        {
             inject_wayland_display_env(&mut cmd);
         }
 
@@ -174,8 +180,10 @@ impl HypervisorBackend for QemuBackend {
                 });
             }
 
-            if artifacts.qmp_socket_path.exists()
-                && QmpClient::connect(&artifacts.qmp_socket_path).await.is_ok()
+            if effective_artifacts.qmp_socket_path.exists()
+                && QmpClient::connect(&effective_artifacts.qmp_socket_path)
+                    .await
+                    .is_ok()
             {
                 break;
             }
@@ -192,7 +200,8 @@ impl HypervisorBackend for QemuBackend {
             config.id,
             RunningVm {
                 child,
-                qmp_socket: artifacts.qmp_socket_path.clone(),
+                qmp_socket: effective_artifacts.qmp_socket_path,
+                vnc_socket: effective_artifacts.vnc_socket_path,
                 qemu_log: log_path,
             },
         );
@@ -213,6 +222,9 @@ impl HypervisorBackend for QemuBackend {
             while Instant::now() < deadline {
                 if vm.child.try_wait()?.is_some() {
                     let _ = tokio::fs::remove_file(&vm.qmp_socket).await;
+                    if let Some(vnc) = &vm.vnc_socket {
+                        let _ = tokio::fs::remove_file(vnc).await;
+                    }
                     return Ok(());
                 }
                 sleep(Duration::from_millis(150)).await;
@@ -227,6 +239,9 @@ impl HypervisorBackend for QemuBackend {
             let _ = vm.child.wait().await;
         }
         let _ = tokio::fs::remove_file(&vm.qmp_socket).await;
+        if let Some(vnc) = &vm.vnc_socket {
+            let _ = tokio::fs::remove_file(vnc).await;
+        }
         let _ = &vm.qemu_log;
         Ok(())
     }
@@ -287,6 +302,37 @@ impl HypervisorBackend for QemuBackend {
         let map = self.running.lock().await;
         map.get(&instance_id).and_then(|vm| vm.child.id())
     }
+}
+
+fn check_adb_port_available(instance_id: Uuid, artifacts: &mut LaunchArtifacts) {
+    if let Some(port) = artifacts.adb_host_port
+        && std::net::TcpListener::bind(("127.0.0.1", port)).is_err()
+    {
+        warn!(
+            port,
+            %instance_id,
+            "local ADB hostfwd port is already in use; launching VM without ADB port forwarding"
+        );
+        artifacts.adb_host_port = None;
+    }
+}
+
+async fn prepare_runtime_sockets(artifacts: &LaunchArtifacts) -> Result<(), HypervisorError> {
+    if let Some(parent) = artifacts.qmp_socket_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if artifacts.qmp_socket_path.exists() {
+        let _ = tokio::fs::remove_file(&artifacts.qmp_socket_path).await;
+    }
+    if let Some(vnc_sock) = &artifacts.vnc_socket_path {
+        if let Some(parent) = vnc_sock.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if vnc_sock.exists() {
+            let _ = tokio::fs::remove_file(vnc_sock).await;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_launch_files(artifacts: &LaunchArtifacts) -> Result<(), HypervisorError> {
@@ -512,6 +558,12 @@ fn build_iso_qemu_args(
     Ok(args)
 }
 
+struct ResolvedDisplay {
+    display_arg: String,
+    vnc_arg: Option<String>,
+    gl_enabled: bool,
+}
+
 fn push_iso_gpu_and_display_args(
     args: &mut Vec<String>,
     config: &InstanceConfig,
@@ -519,11 +571,10 @@ fn push_iso_gpu_and_display_args(
     caps: &QemuCapabilities,
 ) -> Result<(), HypervisorError> {
     let want_gl = artifacts.resolved_gpu != GpuBackend::SwiftShader && caps.has_virtio_vga_gl;
-    let display_arg = resolve_display_arg(artifacts, caps, want_gl)?;
-    let gl_enabled = display_arg.contains("gl=on");
+    let resolved = resolve_display_mode(artifacts, caps, want_gl)?;
 
     args.push("-device".into());
-    if want_gl && gl_enabled {
+    if want_gl && resolved.gl_enabled {
         args.push(format!(
             "virtio-vga-gl,xres={},yres={}",
             config.display.width, config.display.height
@@ -536,7 +587,11 @@ fn push_iso_gpu_and_display_args(
     }
 
     args.push("-display".into());
-    args.push(display_arg);
+    args.push(resolved.display_arg);
+    if let Some(vnc_arg) = resolved.vnc_arg {
+        args.push("-vnc".into());
+        args.push(vnc_arg);
+    }
     Ok(())
 }
 
@@ -552,57 +607,92 @@ fn push_erofs_gpu_and_display_args(
     };
     let hostmem_gib = (config.resources.gpu_hostmem_mib / 1024).max(1);
     let want_gl = gpu != GpuBackend::SwiftShader;
-    let display_arg = resolve_display_arg(artifacts, caps, want_gl)?;
+    let resolved = resolve_display_mode(artifacts, caps, want_gl)?;
 
     args.push("-device".into());
-    match gpu {
-        GpuBackend::Venus if caps.has_venus => args.push(format!(
-            "virtio-gpu-gl-pci,blob=true,hostmem={hostmem_gib}G,venus=true,xres={},yres={}",
-            config.display.width, config.display.height
-        )),
-        GpuBackend::Gfxstream if caps.has_rutabaga => args.push(format!(
-            "virtio-gpu-rutabaga,gfxstream-vulkan=on,hostmem={hostmem_gib}G,xres={},yres={}",
-            config.display.width, config.display.height
-        )),
-        GpuBackend::Venus | GpuBackend::Gfxstream | GpuBackend::Virgl => args.push(format!(
-            "virtio-gpu-gl-pci,blob=true,hostmem={hostmem_gib}G,xres={},yres={}",
-            config.display.width, config.display.height
-        )),
-        GpuBackend::SwiftShader | GpuBackend::Auto => args.push(format!(
+    if resolved.gl_enabled {
+        match gpu {
+            GpuBackend::Venus if caps.has_venus => args.push(format!(
+                "virtio-gpu-gl-pci,blob=true,hostmem={hostmem_gib}G,venus=true,xres={},yres={}",
+                config.display.width, config.display.height
+            )),
+            GpuBackend::Gfxstream if caps.has_rutabaga => args.push(format!(
+                "virtio-gpu-rutabaga,gfxstream-vulkan=on,hostmem={hostmem_gib}G,xres={},yres={}",
+                config.display.width, config.display.height
+            )),
+            GpuBackend::Venus | GpuBackend::Gfxstream | GpuBackend::Virgl => args.push(format!(
+                "virtio-gpu-gl-pci,blob=true,hostmem={hostmem_gib}G,xres={},yres={}",
+                config.display.width, config.display.height
+            )),
+            GpuBackend::SwiftShader | GpuBackend::Auto => args.push(format!(
+                "virtio-gpu-pci,xres={},yres={}",
+                config.display.width, config.display.height
+            )),
+        }
+    } else {
+        args.push(format!(
             "virtio-gpu-pci,xres={},yres={}",
             config.display.width, config.display.height
-        )),
+        ));
     }
 
     args.push("-display".into());
-    args.push(display_arg);
+    args.push(resolved.display_arg);
+    if let Some(vnc_arg) = resolved.vnc_arg {
+        args.push("-vnc".into());
+        args.push(vnc_arg);
+    }
     Ok(())
 }
 
-fn resolve_display_arg(
+fn resolve_display_mode(
     artifacts: &LaunchArtifacts,
     caps: &QemuCapabilities,
     want_gl: bool,
-) -> Result<String, HypervisorError> {
+) -> Result<ResolvedDisplay, HypervisorError> {
     if let Some(addr) = &artifacts.display_dbus_addr {
-        return Ok(if want_gl {
-            format!("dbus,addr={addr},gl=on")
-        } else {
-            format!("dbus,addr={addr}")
+        return Ok(ResolvedDisplay {
+            display_arg: if want_gl {
+                format!("dbus,addr={addr},gl=on")
+            } else {
+                format!("dbus,addr={addr}")
+            },
+            vnc_arg: None,
+            gl_enabled: want_gl,
+        });
+    }
+    if let Some(vnc_sock) = &artifacts.vnc_socket_path {
+        let gl_enabled = want_gl && caps.has_egl_headless && caps.has_dri_render_node;
+        return Ok(ResolvedDisplay {
+            display_arg: if gl_enabled {
+                "egl-headless".into()
+            } else {
+                "none".into()
+            },
+            vnc_arg: Some(format!("unix:{},share=force-shared", vnc_sock.display())),
+            gl_enabled,
         });
     }
     if caps.has_gtk {
-        return Ok(if want_gl {
-            "gtk,gl=on".into()
-        } else {
-            "gtk".into()
+        return Ok(ResolvedDisplay {
+            display_arg: if want_gl {
+                "gtk,gl=on".into()
+            } else {
+                "gtk".into()
+            },
+            vnc_arg: None,
+            gl_enabled: want_gl,
         });
     }
     if caps.has_sdl {
-        return Ok(if want_gl {
-            "sdl,gl=on".into()
-        } else {
-            "sdl".into()
+        return Ok(ResolvedDisplay {
+            display_arg: if want_gl {
+                "sdl,gl=on".into()
+            } else {
+                "sdl".into()
+            },
+            vnc_arg: None,
+            gl_enabled: want_gl,
         });
     }
     Err(HypervisorError::InvalidConfig(
@@ -650,6 +740,11 @@ fn push_audio_net_fs_args(
             "stream,id=net0,server=off,addr.type=unix,addr.path={}",
             passt_sock.display()
         ));
+    } else if let Some(adb_port) = artifacts.adb_host_port {
+        args.push("-netdev".into());
+        args.push(format!(
+            "user,id=net0,hostfwd=tcp:127.0.0.1:{adb_port}-:5555"
+        ));
     } else {
         args.push("-netdev".into());
         args.push("user,id=net0".into());
@@ -684,12 +779,33 @@ async fn probe_qemu_capabilities(qemu_binary: &str) -> Result<QemuCapabilities, 
     Ok(QemuCapabilities {
         has_gtk: has_line(&display_out, "gtk"),
         has_sdl: has_line(&display_out, "sdl"),
+        has_egl_headless: has_line(&display_out, "egl-headless"),
+        has_dri_render_node: has_accessible_dri_render_node(),
         has_virtio_vga_gl: device_out.contains("\"virtio-vga-gl\""),
         has_venus: gl_dev_out.contains("venus="),
         has_rutabaga: device_out.contains("\"virtio-gpu-rutabaga\""),
         audio_driver,
         vhost_vsock_accessible,
     })
+}
+
+fn has_accessible_dri_render_node() -> bool {
+    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|n| n.starts_with("renderD"))
+            && OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(entry.path())
+                .is_ok()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn run_qemu_probe(qemu_binary: &str, args: &[&str]) -> Result<String, HypervisorError> {
@@ -794,6 +910,8 @@ mod tests {
             overlay_erofs_mounts: Vec::new(),
             qmp_socket_path: PathBuf::from("/run/cosmodroid/qmp-1.sock"),
             display_dbus_addr: Some("unix:path=/run/cosmodroid/display-1.sock".into()),
+            vnc_socket_path: None,
+            adb_host_port: None,
             virtiofs_socket_path: Some(PathBuf::from("/run/cosmodroid/fs-1.sock")),
             passt_socket_path: None,
             resolved_gpu: gpu,
@@ -897,6 +1015,8 @@ mod tests {
         let limited = QemuCapabilities {
             has_gtk: false,
             has_sdl: true,
+            has_egl_headless: false,
+            has_dri_render_node: false,
             has_virtio_vga_gl: false,
             has_venus: false,
             has_rutabaga: false,
@@ -912,6 +1032,55 @@ mod tests {
         assert!(!joined.contains("gl=on"));
         assert!(joined.contains("pa,id=snd0"));
         assert!(!joined.contains("vhost-vsock-pci"));
+    }
+
+    #[test]
+    fn qemu_iso_boot_embedded_vnc_uses_egl_headless_and_adb_hostfwd() {
+        let cfg = InstanceConfig::new_default("Embedded Bliss", "bliss-os-16-x86_64", 10);
+        let mut artifacts = sample_artifacts(GpuBackend::Virgl);
+        artifacts.boot_iso_path = Some(PathBuf::from("/images/Bliss-v16.9.7.iso"));
+        artifacts.display_dbus_addr = None;
+        artifacts.vnc_socket_path = Some(PathBuf::from("/run/cosmodroid/vnc-1.sock"));
+        artifacts.adb_host_port = Some(5555);
+
+        let args = build_qemu_args(&cfg, &artifacts).unwrap();
+        let joined = args.join(" ");
+
+        assert!(joined.contains("virtio-vga-gl,xres=1920,yres=1080"));
+        assert!(joined.contains("-display egl-headless"));
+        assert!(joined.contains("-vnc unix:/run/cosmodroid/vnc-1.sock,share=force-shared"));
+        assert!(joined.contains("user,id=net0,hostfwd=tcp:127.0.0.1:5555-:5555"));
+        assert!(!joined.contains("-display gtk"));
+        assert!(!joined.contains("-display sdl"));
+    }
+
+    #[test]
+    fn qemu_iso_boot_embedded_vnc_falls_back_to_display_none_without_egl_headless() {
+        let cfg = InstanceConfig::new_default("Software Embedded", "bliss-os-16-x86_64", 11);
+        let mut artifacts = sample_artifacts(GpuBackend::Virgl);
+        artifacts.boot_iso_path = Some(PathBuf::from("/images/Bliss.iso"));
+        artifacts.display_dbus_addr = None;
+        artifacts.vnc_socket_path = Some(PathBuf::from("/run/cosmodroid/vnc-2.sock"));
+        artifacts.adb_host_port = Some(5556);
+        let no_egl = QemuCapabilities {
+            has_gtk: false,
+            has_sdl: false,
+            has_egl_headless: false,
+            has_dri_render_node: false,
+            has_virtio_vga_gl: true,
+            has_venus: false,
+            has_rutabaga: false,
+            audio_driver: None,
+            vhost_vsock_accessible: false,
+        };
+
+        let args = build_qemu_args_with_caps(&cfg, &artifacts, &no_egl).unwrap();
+        let joined = args.join(" ");
+
+        assert!(joined.contains("virtio-vga,xres=1920,yres=1080"));
+        assert!(joined.contains("-display none"));
+        assert!(joined.contains("-vnc unix:/run/cosmodroid/vnc-2.sock,share=force-shared"));
+        assert!(joined.contains("user,id=net0,hostfwd=tcp:127.0.0.1:5556-:5555"));
     }
 
     #[tokio::test]

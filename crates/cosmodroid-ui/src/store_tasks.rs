@@ -25,6 +25,105 @@ impl CosmoDroidApp {
         Subscription::run_with(socket, daemon_event_stream)
     }
 
+    /// Background `Subscription` streaming live RGBA8888 frames over the active instance's
+    /// local Unix RFB (VNC) socket (`-display egl-headless` / `-display none` + `-vnc unix:...`).
+    pub(crate) fn vnc_display_subscription(&self) -> Subscription<Message> {
+        let Some(socket) = self.state.viewport.vnc_socket_path.clone() else {
+            return Subscription::none();
+        };
+        Subscription::run_with(socket, vnc_event_stream)
+    }
+
+    /// Inline Store Account / Login drawer opened from the Store's top-right `Giriş Yap` button.
+    pub(crate) fn store_account_drawer(&self) -> Element<'_, Message> {
+        let sp = cosmic::theme::spacing();
+        let mut col = widget::column::with_capacity(14).spacing(sp.space_s);
+
+        if self.state.play_auth.authenticated {
+            let email = self
+                .state
+                .play_auth
+                .email
+                .as_deref()
+                .unwrap_or("Anonim Google Play");
+            let mode = if self.state.play_auth.is_anonymous {
+                "Anonim Dispenser Oturumu"
+            } else {
+                "Kişisel Google Play Hesabı"
+            };
+            col = col
+                .push(widget::text::title4("Bağlı Mağaza Hesabı"))
+                .push(widget::text::body(format!("{email} ({mode})")))
+                .push(widget::button::destructive("Oturumu Kapat").on_press(Message::LogoutPlay));
+        } else {
+            col = col
+                .push(widget::text::title4("Mağaza Hesabı Bağla"))
+                .push(widget::text::caption(
+                    "Başka bir pencere açmadan doğrudan CosmoDroid içinden Google Play veya F-Droid uygulamalarını indirip kurun.",
+                ));
+        }
+
+        // Fast-path: 1-click Aurora Store install from F-Droid (works immediately without OAuth tokens)
+        col = col
+            .push(widget::divider::horizontal::default())
+            .push(widget::text::title4("Hızlı Başlangıç (Hesap Gerektirmez)"))
+            .push(widget::text::caption(
+                "F-Droid oyunları ve uygulamaları hemen tek tıkla kurulur. Tüm Google Play oyunlarına Android içinden tek tıkla erişmek için Aurora Store'u da kurabilirsiniz:",
+            ))
+            .push(
+                widget::button::suggested("Aurora Store'u Tek Tıkla Kur (F-Droid)").on_press(
+                    Message::RequestInstallApp {
+                        package_name: "com.aurora.store".into(),
+                        source: "f_droid".into(),
+                    },
+                ),
+            );
+
+        // Anonymous Aurora Dispenser login
+        col = col
+            .push(widget::divider::horizontal::default())
+            .push(widget::text::title4("Anonim Google Play (Aurora Dispenser)"))
+            .push(widget::text::caption(
+                "Özel veya yerel bir Aurora token dispenser URL'si girerek anonim Play Store indirmelerini açın:",
+            ))
+            .push(
+                widget::text_input(
+                    "https://auroraoss.com/api/auth",
+                    &self.state.dispenser_url_draft,
+                )
+                .on_input(Message::DispenserUrlChanged),
+            )
+            .push(
+                widget::button::standard("Anonim Oturum Aç")
+                    .on_press(Message::AuthenticatePlayAnonymous),
+            );
+
+        // Personal Google Play OAuth / AAS token login
+        col = col
+            .push(widget::divider::horizontal::default())
+            .push(widget::text::title4(
+                "Kişisel Google Play Hesabı (AAS / GSF)",
+            ))
+            .push(
+                widget::text_input("E-posta (ör. ad@gmail.com)", &self.state.play_email_draft)
+                    .on_input(Message::PlayEmailDraftChanged),
+            )
+            .push(
+                widget::text_input("Auth / AAS Token", &self.state.play_token_draft)
+                    .on_input(Message::PlayTokenDraftChanged),
+            )
+            .push(
+                widget::text_input("GSF ID (hex)", &self.state.play_gsf_id_draft)
+                    .on_input(Message::PlayGsfIdDraftChanged),
+            )
+            .push(
+                widget::button::suggested("Kişisel Hesabı Bağla")
+                    .on_press(Message::SubmitPersonalPlaySession),
+            );
+
+        col.into()
+    }
+
     pub(crate) fn app_details_drawer(&self) -> Element<'_, Message> {
         let sp = cosmic::theme::spacing();
         if self.state.loading_app_details {
@@ -91,19 +190,27 @@ impl CosmoDroidApp {
 
         col = col.push(self.target_instance_selector());
 
-        let action_row = widget::row::with_capacity(2)
-            .push(
-                widget::button::suggested("Tek Tıkla Kur").on_press(Message::RequestInstallApp {
-                    package_name: details.package_name.clone(),
-                    source: details.source.clone(),
-                }),
-            )
-            .push(
-                widget::button::destructive("Kaldır")
-                    .on_press(Message::RequestUninstallApp(details.package_name.clone())),
-            )
+        let is_installed = self.state.is_guest_app_installed(&details.package_name);
+        let mut action_row = widget::row::with_capacity(3)
             .spacing(sp.space_s)
             .align_y(Alignment::Center);
+        if is_installed {
+            action_row = action_row.push(
+                widget::button::suggested("Uygulamayı Aç")
+                    .on_press(Message::LaunchGuestApp(details.package_name.clone())),
+            );
+        } else {
+            action_row = action_row.push(widget::button::suggested("Tek Tıkla Kur").on_press(
+                Message::RequestInstallApp {
+                    package_name: details.package_name.clone(),
+                    source: details.source.clone(),
+                },
+            ));
+        }
+        action_row = action_row.push(
+            widget::button::destructive("Kaldır")
+                .on_press(Message::RequestUninstallApp(details.package_name.clone())),
+        );
 
         col = col.push(action_row);
         col.into()
@@ -862,6 +969,169 @@ impl CosmoDroidApp {
         )
     }
 
+    pub(crate) fn spawn_set_personal_play_session(&mut self) -> Task<cosmic::Action<Message>> {
+        let email = self.state.play_email_draft.trim().to_string();
+        let auth_token = self.state.play_token_draft.trim().to_string();
+        let gsf_id = self.state.play_gsf_id_draft.trim().to_string();
+        if email.is_empty() || auth_token.is_empty() || gsf_id.is_empty() {
+            self.state.last_toast =
+                Some("E-posta, Auth/AAS Token ve GSF ID alanlarının tamamı gereklidir.".into());
+            return Task::none();
+        }
+        let socket = self.paths.daemon_socket();
+        Task::perform(
+            async move {
+                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
+                    .await
+                    .map_err(|e| format!("cosmodroid-daemon bağlantısı yok: {e}"))?;
+                match client
+                    .call(DaemonRequest::SetPlaySession {
+                        email,
+                        auth_token,
+                        gsf_id,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::PlayAuthStatus {
+                        authenticated,
+                        email,
+                        is_anonymous,
+                        dispenser_url,
+                    } => Ok(PlayAuthUiState {
+                        authenticated,
+                        email,
+                        is_anonymous,
+                        dispenser_url,
+                    }),
+                    DaemonResponse::Error { message, .. } => Err(message),
+                    other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
+                }
+            },
+            |res| cosmic::action::app(Message::PlayAuthUpdated(res)),
+        )
+    }
+
+    pub(crate) fn spawn_refresh_guest_apps(&mut self) -> Task<cosmic::Action<Message>> {
+        let Some(instance_id) = self.resolve_target_instance_id() else {
+            return Task::none();
+        };
+        self.state.loading_guest_apps = true;
+        let socket = self.paths.daemon_socket();
+        Task::perform(
+            async move {
+                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
+                    .await
+                    .map_err(|e| format!("cosmodroid-daemon bağlantısı yok: {e}"))?;
+                match client
+                    .call(DaemonRequest::ListGuestApps {
+                        instance_id: instance_id.to_string(),
+                        include_system: false,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::GuestApps { apps } => Ok(apps),
+                    DaemonResponse::Error { message, .. } => Err(message),
+                    other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
+                }
+            },
+            |res| cosmic::action::app(Message::GuestAppsLoaded(res)),
+        )
+    }
+
+    pub(crate) fn spawn_launch_guest_app(
+        &mut self,
+        package_name: String,
+    ) -> Task<cosmic::Action<Message>> {
+        let Some(instance_id) = self.resolve_target_instance_id() else {
+            self.state.last_toast =
+                Some("Uygulama açmak için önce bir Android örneği seçin.".into());
+            return Task::none();
+        };
+        self.activate_section(crate::state::AppSection::Instances);
+        self.attach_vnc_if_available(instance_id);
+        self.state.last_toast = Some(format!(
+            "'{package_name}' gömülü Android ekranında açılıyor..."
+        ));
+        let socket = self.paths.daemon_socket();
+        let pkg_reply = package_name.clone();
+        Task::perform(
+            async move {
+                let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
+                    .await
+                    .map_err(|e| format!("cosmodroid-daemon bağlantısı yok: {e}"))?;
+                match client
+                    .call(DaemonRequest::LaunchApp {
+                        instance_id: instance_id.to_string(),
+                        package_name: package_name.clone(),
+                        single_window: false,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    DaemonResponse::Ok => {
+                        Ok(format!("'{package_name}' Android içinde başlatıldı."))
+                    }
+                    DaemonResponse::Error { message, .. } => Err(message),
+                    other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
+                }
+            },
+            move |res| {
+                cosmic::action::app(Message::GuestAppLaunched {
+                    package_name: pkg_reply,
+                    result: res,
+                })
+            },
+        )
+    }
+
+    /// Asynchronously fetches and caches real PNG app icons for featured F-Droid apps
+    /// and live search results so Store tiles display crisp icons without blocking the UI.
+    pub(crate) fn spawn_fetch_store_icons(
+        &self,
+        entries: Vec<(String, Option<String>, bool)>,
+    ) -> Task<cosmic::Action<Message>> {
+        if entries.is_empty() {
+            return Task::none();
+        }
+        let cache_dir = self.paths.store_cache_dir();
+        Task::perform(
+            async move {
+                let Ok(cache) = cosmodroid_store::IconCache::in_store_cache(&cache_dir) else {
+                    return Vec::new();
+                };
+                let fdroid = cosmodroid_store::FDroidProvider::new().ok();
+                let mut resolved = Vec::new();
+                for (pkg, icon_url, is_fdroid) in entries.into_iter().take(16) {
+                    if let Some(existing) = cache.existing_icon_path(&pkg) {
+                        resolved.push((pkg, existing));
+                        continue;
+                    }
+                    let mut url_opt = icon_url;
+                    if url_opt.is_none()
+                        && is_fdroid
+                        && let Some(ref provider) = fdroid
+                    {
+                        use cosmodroid_store::AppStoreProvider;
+                        if let Ok(hits) = provider.search(&pkg, 5).await
+                            && let Some(hit) = hits.into_iter().find(|h| h.package_name == pkg)
+                        {
+                            url_opt = hit.icon_url;
+                        }
+                    }
+                    if let Some(url) = url_opt
+                        && let Ok(path) = cache.ensure_icon(&pkg, &url).await
+                    {
+                        resolved.push((pkg, path));
+                    }
+                }
+                resolved
+            },
+            |icons| cosmic::action::app(Message::StoreIconsFetched(icons)),
+        )
+    }
+
     fn resolve_target_instance_id(&self) -> Option<uuid::Uuid> {
         self.state
             .viewport
@@ -916,6 +1186,15 @@ fn daemon_event_stream(
             }
         },
     ))
+}
+
+#[allow(clippy::ptr_arg)]
+fn vnc_event_stream(
+    socket: &PathBuf,
+) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Message> + Send>> {
+    use futures_util::StreamExt;
+    let socket = socket.clone();
+    Box::pin(crate::vnc_client::vnc_display_stream(socket).map(Message::VncEvent))
 }
 
 async fn run_direct_catalog_download(

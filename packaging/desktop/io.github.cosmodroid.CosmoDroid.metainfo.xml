@@ -59,6 +59,16 @@
   </requires>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.1.0" date="2026-12-29">
+      <description>
+        <p>Single-window embedded interactive Android viewport, BlueStacks-style Store with inline account login, and ADB-over-TCP fallback bridge for Bliss OS.</p>
+        <ul>
+          <li>Embedded live Android screen directly inside CosmoDroid via headless-GL (-display egl-headless / -display none + Unix VNC) and a pure-Rust RFB 3.8 client with full mouse, drag, scroll, and keyboard forwarding — zero separate QEMU pop-up windows</li>
+          <li>Redesigned the Store view with a top search + inline Login drawer button, Featured Hero Banner, Browse By Category chips, 3-column visual icon grid, background icon caching, and an Installed Apps tab that launches apps directly inside the embedded viewport</li>
+          <li>Added automatic QEMU ADB port forwarding (hostfwd) and an ADB-over-TCP fallback bridge in cosmodroid-daemon so one-click F-Droid, Play Store, and local .apk/.xapk installs work seamlessly on Bliss OS images</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.2" date="2026-12-29">
       <description>
         <p>Bulletproof in-process ISO downloader, multi-mirror failover, automatic Range resume, and stale daemon detector.</p>

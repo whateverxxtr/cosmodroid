@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-29
+
+### Added — Embedded Single-Window Android Viewport, BlueStacks-Style In-App Store & Bliss OS ADB Bridge
+- **Embedded Interactive Android Screen (Zero Separate QEMU Window)**:
+  - `QemuBackend` now defaults to headless-GL (`-display egl-headless -vnc unix:<sock>,share=force-shared` with automatic `-display none` software fallback when `egl-headless` or `/dev/dri/renderD*` is unavailable), eliminating external `QEMU` pop-up windows (`COSMODROID_DISPLAY_MODE=native` remains available as an optional override).
+  - Implemented a pure safe-Rust RFB 3.8 client (`cosmodroid-ui::vnc_client`) supporting `Raw`, `CopyRect`, `DesktopSize` dynamic resizing, `RGBA8888` direct streaming, and automatic reconnection, paired with a custom `libcosmic` `AndroidViewportWidget` (`cosmodroid-ui::viewport_widget`) offering aspect-fitted rendering and full mouse click/drag/scroll + X11 keyboard forwarding right inside **"Örnekler & Ekran"**.
+- **ADB-over-TCP Fallback Bridge for Bliss OS (`cosmodroid-daemon::adb_bridge`)**:
+  - `QemuBackend` forwards localhost TCP port `5555 + (vsock_cid - 10)` to Android guest port `5555` (`hostfwd=tcp:127.0.0.1:<port>-:5555`, pre-checked for port availability).
+  - `cosmodroid-daemon` transparently falls back to `adb -s 127.0.0.1:<port>` for `InstallApp`, `InstallLocalApk` (including Split-APKs and OBB files), `UninstallApp`, `ListGuestApps`, `LaunchApp`, `StopApp`, `InjectKeyEvent`, and `SetGuestClipboard` whenever `cosmodroid-guest-agent` is not present inside the image (e.g., Bliss OS `.iso`).
+- **BlueStacks-Style Native COSMIC Store & Inline Account Drawer (`cosmodroid-ui::views::store`)**:
+  - Redesigned the Store view with a top search bar, `Keşfet` / `Yüklü Uygulamalar` tabs, and a top-right **`Giriş Yap`** / **`Hesap`** button opening the inline `ContextPage::StoreAccount` drawer (offering 1-click **Aurora Store** install from F-Droid, custom Aurora Dispenser anonymous login, and personal Google Play AAS/GSF login — zero external windows).
+  - Added a selectable **Featured Hero Banner**, horizontal **Browse By Category** chips (`Tümü`, `Aksiyon`, `Rol Yapma`, `Strateji`, `Gamepad`, `Yarış / Spor`, `Günlük`, `Açık Kaynak`), 3-column visual icon grid with colorful monogram fallbacks + background `IconCache` PNG fetching, and 1-click **`Aç`** launching directly inside the embedded Android viewport.
+
 ## [1.0.2] - 2026-12-29
 
 ### Fixed & Improved — Bulletproof In-Process ISO Downloader, Multi-Mirror Failover & Stale Daemon Detector
