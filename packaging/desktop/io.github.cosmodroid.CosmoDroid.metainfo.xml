@@ -59,6 +59,16 @@
   </requires>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.2.0" date="2026-12-29">
+      <description>
+        <p>Stage 1 App-First COSMIC Launcher, Invisible Auto-Warm Engine, GRUB/Boot Masking, Zero-Bar Immersive Mode, and Real APK Icons.</p>
+        <ul>
+          <li>Transformed the home view into an App-First COSMIC Launcher (Uygulamalarım) with real extracted APK PNG icons, recent apps shelf, Ctrl+K quick launch, and playtime tracking</li>
+          <li>Added silent background Auto-Warm startup, background sys.boot_completed detection with automatic Android status/nav bar hiding (immersive.full=*), and native COSMIC launch splash masking GRUB/boot screens</li>
+          <li>Moved technical VM controls to Settings (Advanced Engine Management) and streamlined the top header bar</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.1" date="2026-12-29">
       <description>
         <p>Automatic GitHub Releases on every push to main, build-time version stamping, 5-minute background update polling, and 1-click restart.</p>

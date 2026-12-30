@@ -53,6 +53,8 @@ pub struct InstanceSummary {
     pub eco_mode_enabled: bool,
     #[serde(default)]
     pub eco_target_fps: u32,
+    #[serde(default)]
+    pub boot_completed: bool,
 }
 
 /// Compact search result card returned to the COSMIC Store UI.

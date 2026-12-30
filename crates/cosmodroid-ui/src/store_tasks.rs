@@ -1044,16 +1044,45 @@ impl CosmoDroidApp {
         &mut self,
         package_name: String,
     ) -> Task<cosmic::Action<Message>> {
-        let Some(instance_id) = self.resolve_target_instance_id() else {
+        let Some(instance_id) = self.ensure_default_engine_instance() else {
             self.state.last_toast =
-                Some("Uygulama açmak için önce bir Android örneği seçin.".into());
+                Some("Uygulama açmak için önce Android sistem motoru imajını indirin.".into());
             return Task::none();
         };
+
+        let label = self.state.app_label_for(&package_name);
+        self.state.global_config.record_app_launch(&package_name);
+        self.persist_global_config();
+        self.state.viewport.active_app_package = Some(package_name.clone());
+        self.state.viewport.active_app_label = Some(label.clone());
         self.activate_section(crate::state::AppSection::Instances);
         self.attach_vnc_if_available(instance_id);
-        self.state.last_toast = Some(format!(
-            "'{package_name}' gömülü Android ekranında açılıyor..."
-        ));
+
+        let rt_state = self.state.runtime_state_for(instance_id);
+        let ready = self.state.active_boot_completed()
+            || self.state.viewport.reveal_raw_viewport
+            || self.state.global_config.show_raw_boot_screen;
+
+        if rt_state == "stopped" {
+            self.state.viewport.pending_launch_package = Some(package_name);
+            self.state.viewport.boot_completed = false;
+            self.state.viewport.boot_started_at = Some(std::time::Instant::now());
+            self.state.last_toast = Some(format!(
+                "Motor başlatılıyor — '{label}' hazır olur olmaz açılacak."
+            ));
+            return self.spawn_silent_engine_start(instance_id);
+        }
+
+        if !ready {
+            self.state.viewport.pending_launch_package = Some(package_name);
+            self.state.last_toast = Some(format!(
+                "Android motoru hazırlanıyor — '{label}' hazır olur olmaz açılacak."
+            ));
+            return Task::none();
+        }
+
+        self.state.viewport.pending_launch_package = None;
+        self.state.last_toast = Some(format!("'{label}' başlatılıyor..."));
         let socket = self.paths.daemon_socket();
         let pkg_reply = package_name.clone();
         Task::perform(
@@ -1070,9 +1099,7 @@ impl CosmoDroidApp {
                     .await
                     .map_err(|e| e.to_string())?
                 {
-                    DaemonResponse::Ok => {
-                        Ok(format!("'{package_name}' Android içinde başlatıldı."))
-                    }
+                    DaemonResponse::Ok => Ok(format!("'{label}' açıldı.")),
                     DaemonResponse::Error { message, .. } => Err(message),
                     other => Err(format!("beklenmeyen daemon yanıtı: {other:?}")),
                 }

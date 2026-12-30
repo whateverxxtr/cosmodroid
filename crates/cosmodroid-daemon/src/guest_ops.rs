@@ -44,7 +44,15 @@ impl Orchestrator {
                 if code == "guest_unreachable"
                     && let Some((port, _)) = self.resolve_adb_fallback_port(instance_id).await
                 {
-                    return match crate::adb_bridge::list_installed_apps(port, include_system).await
+                    let guest_icons = self.paths.cache_dir.join("guest_icons");
+                    let store_icons = self.paths.store_cache_dir().join("icons");
+                    return match crate::adb_bridge::list_installed_apps_cached(
+                        port,
+                        include_system,
+                        Some(&guest_icons),
+                        Some(&store_icons),
+                    )
+                    .await
                     {
                         Ok(apps) => DaemonResponse::GuestApps { apps },
                         Err((adb_code, adb_msg)) => DaemonResponse::Error {

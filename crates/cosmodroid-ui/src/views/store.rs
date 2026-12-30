@@ -391,15 +391,17 @@ fn installed_apps_section(state: &UiState) -> Element<'_, Message> {
 
 fn installed_app_row<'a>(state: &'a UiState, app: &'a InstalledAppInfo) -> Element<'a, Message> {
     let sp = cosmic::theme::spacing();
-    let icon_el: Element<'a, Message> =
-        if let Some(path) = state.store_icon_paths.get(&app.package_name) {
-            widget::image(widget::image::Handle::from_path(path))
-                .width(Length::Fixed(40.0))
-                .height(Length::Fixed(40.0))
-                .into()
-        } else {
-            monogram_tile(&app.label, &app.package_name, 40.0)
-        };
+    let cached_path = state
+        .store_icon_paths
+        .get(&app.package_name)
+        .map(AsRef::as_ref);
+    let icon_el: Element<'a, Message> = crate::views::app_icon_widget(
+        &app.label,
+        &app.package_name,
+        app.icon_png.as_deref(),
+        cached_path,
+        40.0,
+    );
 
     cosmic_card(
         widget::row::with_capacity(5)

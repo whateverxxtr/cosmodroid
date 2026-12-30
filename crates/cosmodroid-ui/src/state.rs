@@ -36,10 +36,10 @@ impl AppSection {
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Library => "Kütüphane",
+            Self::Library => "Uygulamalarım",
             Self::Store => "Mağaza",
-            Self::Instances => "Örnekler & Ekran",
-            Self::Settings => "Ayarlar & Sistem",
+            Self::Instances => "Açık Uygulama",
+            Self::Settings => "Ayarlar",
         }
     }
 
@@ -47,7 +47,7 @@ impl AppSection {
         match self {
             Self::Library => "view-app-grid-symbolic",
             Self::Store => "system-software-install-symbolic",
-            Self::Instances => "computer-symbolic",
+            Self::Instances => "applications-games-symbolic",
             Self::Settings => "preferences-system-symbolic",
         }
     }
@@ -196,7 +196,7 @@ pub struct ImageDownloadProgressUi {
     pub status_text: String,
 }
 
-/// State of the embedded BlueStacks-style Android viewport & side control bar.
+/// State of the embedded Android app viewport & slim side control bar.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ViewportState {
@@ -215,6 +215,13 @@ pub struct ViewportState {
     pub fps: f32,
     pub frame_time_ms: f32,
     pub status_banner: String,
+    pub boot_completed: bool,
+    pub boot_started_at: Option<std::time::Instant>,
+    pub reveal_raw_viewport: bool,
+    pub active_app_package: Option<String>,
+    pub active_app_label: Option<String>,
+    pub pending_launch_package: Option<String>,
+    pub playtime_ticks_unsaved: u32,
 }
 
 impl Default for ViewportState {
@@ -229,12 +236,19 @@ impl Default for ViewportState {
             vnc_input_tx: None,
             transport: TransportMode::Disconnected,
             orientation: Orientation::Landscape,
-            show_fps_hud: true,
+            show_fps_hud: false,
             show_keymap_overlay: false,
             muted: false,
             fps: 0.0,
             frame_time_ms: 0.0,
-            status_banner: "Başlatılmış bir Android örneği seçin veya yeni örnek oluşturun.".into(),
+            status_banner: "Uygulamalarım rafından bir uygulama açın.".into(),
+            boot_completed: false,
+            boot_started_at: None,
+            reveal_raw_viewport: false,
+            active_app_package: None,
+            active_app_label: None,
+            pending_launch_package: None,
+            playtime_ticks_unsaved: 0,
         }
     }
 }
@@ -394,6 +408,9 @@ pub struct UiState {
     pub device_profiles: Vec<DeviceProfile>,
     pub create_draft: CreateInstanceDraft,
     pub viewport: ViewportState,
+    pub library_query: String,
+    pub auto_warm_attempted: bool,
+    pub guest_apps_synced_for_boot: bool,
     pub store_tab: StoreTab,
     pub store_category: StoreCategory,
     pub store_hero_package: Option<String>,
@@ -454,6 +471,95 @@ impl UiState {
             .iter()
             .find(|s| s.id == id_str)
             .map_or("stopped", |s| s.state.as_str())
+    }
+
+    /// Returns the runtime status string for the currently active engine instance.
+    pub fn active_runtime_state(&self) -> &str {
+        self.viewport
+            .active_instance_id
+            .map_or("stopped", |id| self.runtime_state_for(id))
+    }
+
+    /// Returns whether the active Android engine has completed boot (`sys.boot_completed=1`).
+    pub fn active_boot_completed(&self) -> bool {
+        let Some(id) = self.viewport.active_instance_id else {
+            return false;
+        };
+        let id_str = id.to_string();
+        self.live_summaries
+            .iter()
+            .find(|s| s.id == id_str)
+            .is_some_and(|s| s.boot_completed)
+            || self.viewport.boot_completed
+    }
+
+    /// Returns `true` while the active Android VM is booting and raw GRUB/boot frames should be
+    /// masked behind `CosmoDroid`'s native COSMIC launch splash.
+    pub fn should_mask_boot_screen(&self) -> bool {
+        if self.global_config.show_raw_boot_screen || self.viewport.reveal_raw_viewport {
+            return false;
+        }
+        let st = self.active_runtime_state();
+        let booting = matches!(st, "starting" | "running") && !self.active_boot_completed();
+        booting || self.viewport.pending_launch_package.is_some()
+    }
+
+    /// Filters installed user apps by the `Ctrl+K` Library search box (`label` or `package_name`).
+    pub fn filtered_installed_apps(&self) -> Vec<&InstalledAppInfo> {
+        let q = self.library_query.trim().to_ascii_lowercase();
+        self.installed_guest_apps
+            .iter()
+            .filter(|app| {
+                q.is_empty()
+                    || app.label.to_ascii_lowercase().contains(&q)
+                    || app.package_name.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    /// Returns up to 4 installed Android apps ordered by `global_config.recent_apps`.
+    pub fn recent_installed_apps(&self) -> Vec<&InstalledAppInfo> {
+        self.global_config
+            .recent_apps
+            .iter()
+            .filter_map(|pkg| {
+                self.installed_guest_apps
+                    .iter()
+                    .find(|app| app.package_name == *pkg)
+            })
+            .take(4)
+            .collect()
+    }
+
+    /// Resolves a human-readable title for `package_name` from installed apps, store catalog, or tail.
+    pub fn app_label_for(&self, package_name: &str) -> String {
+        if let Some(app) = self
+            .installed_guest_apps
+            .iter()
+            .find(|a| a.package_name == package_name)
+        {
+            return app.label.clone();
+        }
+        if let Some(app) = self
+            .store_featured
+            .iter()
+            .find(|a| a.package_name == package_name)
+        {
+            return app.title.clone();
+        }
+        package_name
+            .rsplit('.')
+            .next()
+            .unwrap_or(package_name)
+            .to_string()
+    }
+
+    /// Looks up extracted PNG icon bytes for an installed guest app if available.
+    pub fn app_icon_png_for(&self, package_name: &str) -> Option<&[u8]> {
+        self.installed_guest_apps
+            .iter()
+            .find(|a| a.package_name == package_name)
+            .and_then(|a| a.icon_png.as_deref())
     }
 
     /// Returns whether a package is already installed inside the active Android instance.
@@ -825,6 +931,9 @@ mod tests {
             device_profiles: DeviceProfile::built_in_presets(),
             create_draft: CreateInstanceDraft::default(),
             viewport: ViewportState::default(),
+            library_query: String::new(),
+            auto_warm_attempted: false,
+            guest_apps_synced_for_boot: false,
             store_tab: StoreTab::Discover,
             store_category: StoreCategory::All,
             store_hero_package: None,
@@ -910,5 +1019,71 @@ mod tests {
         assert_eq!(detail.source, StoreSource::FDroid);
         assert_eq!(detail.compatibility, CompatibilityBadge::Verified);
         assert_eq!(detail.summary, "Media player");
+    }
+
+    #[test]
+    fn masks_boot_screen_until_boot_completed_or_revealed() {
+        let mut state = sample_state();
+        let inst = cosmodroid_core::InstanceConfig::new_default("Engine", "bliss-16", 10);
+        let id = inst.id;
+        state.viewport.active_instance_id = Some(id);
+        state.live_summaries.push(InstanceSummary {
+            id: id.to_string(),
+            name: "Engine".into(),
+            image_id: "bliss-16".into(),
+            state: "running".into(),
+            gpu_backend: "Venus".into(),
+            vsock_cid: 10,
+            display_width: 1920,
+            display_height: 1080,
+            hypervisor: "qemu".into(),
+            vcpus: 4,
+            memory_mib: 4096,
+            fps_limit: 60,
+            group: None,
+            eco_mode_enabled: false,
+            eco_target_fps: 15,
+            boot_completed: false,
+        });
+        assert!(state.should_mask_boot_screen());
+
+        state.viewport.reveal_raw_viewport = true;
+        assert!(!state.should_mask_boot_screen());
+
+        state.viewport.reveal_raw_viewport = false;
+        state.live_summaries[0].boot_completed = true;
+        assert!(!state.should_mask_boot_screen());
+    }
+
+    #[test]
+    fn filters_library_and_orders_recent_installed_apps() {
+        let mut state = sample_state();
+        state.installed_guest_apps = vec![
+            InstalledAppInfo {
+                package_name: "org.videolan.vlc".into(),
+                label: "VLC for Android".into(),
+                version_name: String::new(),
+                version_code: 0,
+                is_system_app: false,
+                icon_png: None,
+            },
+            InstalledAppInfo {
+                package_name: "com.aurora.store".into(),
+                label: "Aurora Store".into(),
+                version_name: String::new(),
+                version_code: 0,
+                is_system_app: false,
+                icon_png: None,
+            },
+        ];
+        state.global_config.record_app_launch("com.aurora.store");
+        let recent = state.recent_installed_apps();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].package_name, "com.aurora.store");
+
+        state.library_query = "vlc".into();
+        let filtered = state.filtered_installed_apps();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].package_name, "org.videolan.vlc");
     }
 }

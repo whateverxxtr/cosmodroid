@@ -1,4 +1,6 @@
-//! Instances & Embedded Android Viewport view with BlueStacks-style side toolbar and FPS HUD.
+//! Active App & Embedded Android Viewport view:
+//! masks GRUB / raw Android boot frames behind a native COSMIC Launch Splash until
+//! `sys.boot_completed=1`, then renders the immersive full-bleed app canvas with a slim side bar.
 
 use cosmic::Element;
 use cosmic::iced::alignment::{Horizontal, Vertical};
@@ -8,53 +10,12 @@ use cosmodroid_core::Orientation;
 
 use crate::app::Message;
 use crate::state::{ContextPage, UiState};
-use crate::views::{cosmic_card, h_spacer, v_spacer};
+use crate::views::{app_icon_widget, cosmic_card, h_spacer, v_spacer};
 
 pub fn view(state: &UiState) -> Element<'_, Message> {
     let sp = cosmic::theme::spacing();
 
-    // Top multi-instance switcher strip
-    let mut strip = widget::row::with_capacity(state.instances.len() + 3)
-        .spacing(sp.space_xs)
-        .align_y(Alignment::Center);
-
-    for inst in &state.instances {
-        let is_selected = state.viewport.active_instance_id == Some(inst.id);
-        let eco_tag = if inst.eco_mode.enabled {
-            " • ECO"
-        } else {
-            ""
-        };
-        let label = format!(
-            "{} [{}{eco_tag}] ({})",
-            inst.name,
-            inst.hypervisor.as_str(),
-            state.runtime_state_for(inst.id)
-        );
-        let btn = if is_selected {
-            widget::button::suggested(label)
-        } else {
-            widget::button::standard(label)
-        }
-        .on_press(Message::OpenInstanceViewport(inst.id));
-        strip = strip.push(btn);
-    }
-
-    strip =
-        strip
-            .push(h_spacer())
-            .push(widget::button::standard("Çoklu Örnek / Sync").on_press(
-                Message::ToggleContextPage(ContextPage::MultiInstanceManager),
-            ))
-            .push(
-                widget::button::standard("+ Yeni Örnek")
-                    .on_press(Message::ToggleContextPage(ContextPage::CreateInstance)),
-            );
-
-    // Embedded Android viewport canvas (zero-copy DMA-BUF / RGBA target)
     let viewport_canvas = build_viewport_canvas(state);
-
-    // BlueStacks-style vertical side control bar
     let side_bar = build_side_toolbar(state);
 
     let main_row = widget::row::with_capacity(2)
@@ -63,8 +24,7 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
         .spacing(sp.space_s)
         .height(Length::Fill);
 
-    widget::column::with_capacity(2)
-        .push(strip)
+    widget::column::with_capacity(1)
         .push(main_row)
         .spacing(sp.space_s)
         .padding(sp.space_m)
@@ -73,73 +33,148 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
 }
 
 fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
-    let sp = cosmic::theme::spacing();
     let active = state
         .viewport
         .active_instance_id
         .and_then(|id| state.instances.iter().find(|i| i.id == id));
 
+    // Stage 1: Mask GRUB and raw Android boot frames behind a native COSMIC launch splash
+    if state.should_mask_boot_screen() {
+        return build_boot_splash_canvas(state, active);
+    }
+
     if let Some((w, h, handle)) = &state.viewport.vnc_frame {
         return build_live_vnc_viewport(state, active, *w, *h, handle);
     }
 
+    build_idle_engine_canvas(state, active)
+}
+
+fn build_boot_splash_canvas<'a>(
+    state: &'a UiState,
+    active: Option<&'a cosmodroid_core::InstanceConfig>,
+) -> Element<'a, Message> {
+    let sp = cosmic::theme::spacing();
+    let target_pkg = state
+        .viewport
+        .pending_launch_package
+        .as_deref()
+        .or(state.viewport.active_app_package.as_deref());
+    let app_title = target_pkg.map(|pkg| state.app_label_for(pkg));
+    let elapsed = state
+        .viewport
+        .boot_started_at
+        .map_or(0, |t| t.elapsed().as_secs());
+
+    let icon_widget: Element<'a, Message> = if let Some(pkg) = target_pkg {
+        let label = app_title.as_deref().unwrap_or(pkg);
+        let cached = state.store_icon_paths.get(pkg).map(AsRef::as_ref);
+        app_icon_widget(label, pkg, state.app_icon_png_for(pkg), cached, 76.0)
+    } else {
+        app_icon_widget("CosmoDroid", "io.github.cosmodroid", None, None, 76.0)
+    };
+
+    let heading = match &app_title {
+        Some(title) => format!("{title} başlatılıyor..."),
+        None => "Android Motoru Hazırlanıyor...".to_string(),
+    };
+
+    let stage_step = if state.viewport.vnc_connected {
+        "1. Sanallaştırma motoru ✓   •   2. Android sistemi uyandırılıyor...   •   3. Tam ekran hazırlanıyor"
+    } else {
+        "1. Sanallaştırma motoru başlatılıyor...   •   2. Android sistemi bekleniyor"
+    };
+    let progress_pct: f32 = if state.viewport.vnc_connected {
+        let secs = f32::from(u8::try_from(elapsed.min(35)).unwrap_or(35));
+        (35.0 + secs * 1.7).min(92.0)
+    } else {
+        22.0
+    };
+
+    let mut content = widget::column::with_capacity(7)
+        .push(icon_widget)
+        .push(widget::text::title2(heading))
+        .push(widget::text::caption(stage_step))
+        .push(
+            widget::container(cosmic::iced::widget::progress_bar(
+                0.0..=100.0,
+                progress_pct,
+            ))
+            .width(Length::Fixed(380.0)),
+        )
+        .push(widget::text::caption(if elapsed > 0 {
+            format!("Arka planda hazırlanıyor ({elapsed} sn) — Android açılış ekranı gizleniyor.")
+        } else {
+            "Arka planda hazırlanıyor — Android açılış ekranı gizleniyor.".to_string()
+        }))
+        .spacing(sp.space_s)
+        .align_x(Alignment::Center);
+
+    if elapsed >= 35 {
+        content = content.push(widget::text::caption(
+            "İlk kurulumda Android sihirbazı veya ADB hata ayıklama onayı bekliyor olabilir; gerekirse 'Ekranı Şimdi Göster'e tıklayın.",
+        ));
+    }
+
+    let mut actions = widget::row::with_capacity(3)
+        .push(widget::button::standard("Uygulamalarım'a Dön").on_press(Message::JumpToLibrary))
+        .push(widget::button::text("Ekranı Şimdi Göster").on_press(Message::RevealEngineViewport))
+        .spacing(sp.space_s)
+        .align_y(Alignment::Center);
+
+    if let Some(inst) = active {
+        actions = actions.push(
+            widget::button::destructive("Motoru Durdur").on_press(Message::StopInstance(inst.id)),
+        );
+    }
+    content = content.push(actions);
+
+    widget::container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .padding(sp.space_l)
+        .class(cosmic::style::Container::Card)
+        .into()
+}
+
+fn build_idle_engine_canvas<'a>(
+    state: &'a UiState,
+    active: Option<&'a cosmodroid_core::InstanceConfig>,
+) -> Element<'a, Message> {
+    let sp = cosmic::theme::spacing();
     let mut content = widget::column::with_capacity(6)
         .spacing(sp.space_s)
         .align_x(Alignment::Center);
 
-    if state.viewport.show_fps_hud {
-        content = content.push(build_viewport_hud(state));
-    }
+    content = content
+        .push(widget::text::title3("Açık Uygulama Yok"))
+        .push(widget::text::body(
+            "Uygulamalarım rafından veya Mağaza'dan bir oyun ya da uygulama seçtiğinde doğrudan burada tam ekran açılır.",
+        ));
 
     if let Some(inst) = active {
         let status = state.runtime_state_for(inst.id);
-        let grp = inst.group.as_deref().unwrap_or("Genel");
-        content = content
-            .push(widget::text::title3(&inst.name))
-            .push(widget::text::caption(format!(
-                "{} • Motor: {} • Grup: {grp} • {}x{} @ {} FPS • Durum: {status}",
-                inst.device_profile.display_name,
-                inst.hypervisor.as_str(),
-                inst.display.width,
-                inst.display.height,
-                inst.effective_fps_cap()
-            )))
-            .push(widget::text::body(&state.viewport.status_banner));
-
-        if let Some(sock) = &state.viewport.display_socket {
-            let label = if sock == "native-window" {
-                "Ekran Modu: Yerel QEMU/Wayland Penceresi (donanım hızlandırmalı)".to_string()
-            } else if sock.starts_with("vnc+unix://") {
-                "Ekran Modu: Gömülü Android Ekranı (ayrı pencere yok — bağlanıyor...)".to_string()
-            } else {
-                format!("D-Bus GL Soketi: {sock}")
-            };
-            content = content.push(widget::text::caption(label));
-        }
-
-        let controls = widget::row::with_capacity(6)
-            .push(widget::button::suggested("Başlat").on_press(Message::StartInstance(inst.id)))
-            .push(widget::button::standard("Duraklat").on_press(Message::PauseInstance(inst.id)))
-            .push(widget::button::standard("Devam Et").on_press(Message::ResumeInstance(inst.id)))
-            .push(
-                widget::button::standard("Klonla (CoW)").on_press(Message::CloneInstance(inst.id)),
-            )
-            .push(
-                widget::button::standard("Fabrika Sıfırla")
-                    .on_press(Message::ResetInstance(inst.id)),
-            )
-            .push(widget::button::destructive("Durdur").on_press(Message::StopInstance(inst.id)))
-            .spacing(sp.space_xs);
-        content = content.push(controls);
-    } else {
-        content = content
-            .push(widget::text::title3("Android Ekranı Hazır"))
-            .push(widget::text::body(&state.viewport.status_banner))
-            .push(
-                widget::button::suggested("Yeni Örnek Oluştur")
-                    .on_press(Message::ToggleContextPage(ContextPage::CreateInstance)),
-            );
+        content = content.push(widget::text::caption(format!(
+            "Arka plan motoru: {} • Durum: {status}",
+            inst.name
+        )));
     }
+
+    let mut controls = widget::row::with_capacity(4)
+        .push(widget::button::suggested("Uygulamalarım").on_press(Message::JumpToLibrary))
+        .push(widget::button::standard("Mağaza'yı Aç").on_press(Message::JumpToStore))
+        .spacing(sp.space_xs);
+
+    if let Some(inst) = active
+        && state.runtime_state_for(inst.id) == "stopped"
+    {
+        controls = controls
+            .push(widget::button::standard("Motoru Başlat").on_press(Message::WarmDefaultEngine));
+    }
+
+    content = content.push(controls);
 
     if state.viewport.show_keymap_overlay {
         content = content.push(build_keymap_overlay_card(state));
@@ -168,18 +203,29 @@ fn build_live_vnc_viewport<'a>(
         .height(Length::Fill)
         .width(Length::Fill);
 
+    let title = state
+        .viewport
+        .active_app_label
+        .as_deref()
+        .or_else(|| active.map(|i| i.name.as_str()))
+        .unwrap_or("CosmoDroid");
+
+    let mut top_bar = widget::row::with_capacity(6)
+        .push(widget::button::standard("← Uygulamalarım").on_press(Message::JumpToLibrary))
+        .push(widget::text::title4(title))
+        .spacing(sp.space_s)
+        .align_y(Alignment::Center);
+
+    if state.viewport.show_fps_hud {
+        top_bar = top_bar.push(widget::text::caption(format!(
+            "{width}x{height} • {:.0} FPS",
+            state.viewport.fps
+        )));
+    }
+    top_bar = top_bar.push(h_spacer());
+
     if let Some(inst) = active {
         let status = state.runtime_state_for(inst.id);
-        let mut top_bar = widget::row::with_capacity(6)
-            .push(widget::text::title4(&inst.name))
-            .push(widget::text::caption(format!(
-                "{width}x{height} • {:.1} FPS • {status} • Ekrana tıklayarak fare/klavye kontrolü",
-                state.viewport.fps
-            )))
-            .push(h_spacer())
-            .spacing(sp.space_s)
-            .align_y(Alignment::Center);
-
         if status == "paused" {
             top_bar = top_bar.push(
                 widget::button::suggested("Devam Et").on_press(Message::ResumeInstance(inst.id)),
@@ -191,15 +237,14 @@ fn build_live_vnc_viewport<'a>(
         }
         top_bar = top_bar
             .push(widget::button::destructive("Durdur").on_press(Message::StopInstance(inst.id)));
-        live_col = live_col.push(
-            widget::container(top_bar)
-                .padding([sp.space_xxs, sp.space_s])
-                .width(Length::Fill)
-                .class(cosmic::style::Container::Card),
-        );
-    } else if state.viewport.show_fps_hud {
-        live_col = live_col.push(build_viewport_hud(state));
     }
+
+    live_col = live_col.push(
+        widget::container(top_bar)
+            .padding([sp.space_xxs, sp.space_s])
+            .width(Length::Fill)
+            .class(cosmic::style::Container::Card),
+    );
 
     let screen = crate::viewport_widget::AndroidViewportWidget::new(
         handle.clone(),
@@ -216,45 +261,6 @@ fn build_live_vnc_viewport<'a>(
     widget::container(live_col)
         .width(Length::Fill)
         .height(Length::Fill)
-        .into()
-}
-
-fn build_viewport_hud(state: &UiState) -> Element<'_, Message> {
-    let sp = cosmic::theme::spacing();
-    let sync_tag = if state.multi.sync_status.active {
-        format!(
-            "Sync: {} takipçi",
-            state.multi.sync_status.follower_ids.len()
-        )
-    } else {
-        "Sync: Kapalı".into()
-    };
-    widget::row::with_capacity(5)
-        .push(widget::text::caption(format!(
-            "Aktarım: {}",
-            state.viewport.transport.label()
-        )))
-        .push(widget::text::caption(format!(
-            "FPS: {:.1} ({:.1} ms)",
-            state.viewport.fps, state.viewport.frame_time_ms
-        )))
-        .push(widget::text::caption(format!(
-            "Yön: {}",
-            match state.viewport.orientation {
-                Orientation::Landscape => "Yatay",
-                Orientation::Portrait => "Dikey",
-            }
-        )))
-        .push(widget::text::caption(sync_tag))
-        .push(widget::text::caption(format!(
-            "Keymapper: {}",
-            if state.viewport.show_keymap_overlay {
-                "Açık"
-            } else {
-                "Kapalı"
-            }
-        )))
-        .spacing(sp.space_m)
         .into()
 }
 
@@ -282,9 +288,9 @@ fn build_keymap_overlay_card(state: &UiState) -> Element<'_, Message> {
 fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
     let sp = cosmic::theme::spacing();
     let fps_btn = if state.keymapper.fps_pointer_locked {
-        widget::button::suggested("FPS Kilidi: Açık")
+        widget::button::suggested("FPS Kilidi")
     } else {
-        widget::button::standard("FPS Kilidi (F1)")
+        widget::button::standard("FPS (F1)")
     }
     .on_press(Message::ToggleFpsPointerLock);
 
@@ -293,15 +299,10 @@ fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
         .active_instance_id
         .and_then(|id| state.instances.iter().find(|i| i.id == id))
     {
-        let label = if inst.eco_mode.enabled {
-            "Eco-Mode: Açık"
-        } else {
-            "Eco-Mode"
-        };
         let b = if inst.eco_mode.enabled {
-            widget::button::suggested(label)
+            widget::button::suggested("Eco: Açık")
         } else {
-            widget::button::standard(label)
+            widget::button::standard("Eco-Mode")
         };
         b.on_press(Message::ToggleInstanceEcoMode(
             inst.id,
@@ -314,8 +315,8 @@ fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
         ))
     };
 
-    let col = widget::column::with_capacity(13)
-        .push(widget::text::caption("Kontrol"))
+    let col = widget::column::with_capacity(11)
+        .push(widget::text::caption("Araçlar"))
         .push(
             widget::button::standard(if state.viewport.orientation == Orientation::Landscape {
                 "Dikey"
@@ -342,35 +343,26 @@ fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
         )
         .push(
             widget::button::standard(if state.viewport.show_keymap_overlay {
-                "Katman: Açık"
+                "Tuşlar: Açık"
             } else {
-                "Katman: Kapalı"
+                "Tuşlar"
             })
             .on_press(Message::ToggleKeymapOverlay),
         )
         .push(fps_btn)
         .push(eco_btn)
         .push(
-            widget::button::suggested("Keymapper Editörü")
+            widget::button::suggested("Keymapper")
                 .on_press(Message::ToggleContextPage(ContextPage::KeymapperEditor)),
-        )
-        .push(
-            widget::button::standard("Çoklu Örnek").on_press(Message::ToggleContextPage(
-                ContextPage::MultiInstanceManager,
-            )),
         )
         .push(v_spacer())
         .push(widget::button::standard("Geri").on_press(Message::AndroidNavBack))
-        .push(widget::button::standard("Ana Sayfa").on_press(Message::AndroidNavHome))
-        .push(
-            widget::button::standard("Hızlı Ayarlar")
-                .on_press(Message::ToggleContextPage(ContextPage::QuickControls)),
-        )
+        .push(widget::button::standard("Uygulamalar").on_press(Message::JumpToLibrary))
         .spacing(sp.space_xs)
         .align_x(Alignment::Center);
 
     widget::container(cosmic_card(col))
-        .width(Length::Fixed(148.0))
+        .width(Length::Fixed(128.0))
         .height(Length::Fill)
         .into()
 }

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-29
+
+### Added — Stage 1: Invisible Background Engine, App-First COSMIC Launcher & Real APK Icons
+- **Invisible Background Engine (`Auto-Warm`) & Zero-Bar Immersive Mode (`cosmodroid-daemon`, `cosmodroid-ui`)**:
+  - `CosmoDroid` now silently warms up the default Android VM in the background on launch (`auto_start_engine_on_launch = true`), auto-creating a default `"CosmoDroid Motoru"` instance if an Android image is installed.
+  - Added non-blocking background `sys.boot_completed=1` probing in `Orchestrator` (`InstanceSummary.boot_completed`) that automatically applies `policy_control immersive.full=*`, suppresses Android fullscreen prompts, and disables guest screen sleep on boot so Android status and navigation bars stay hidden.
+- **Native COSMIC Launch Splash (GRUB / Boot Masking)**:
+  - Raw GRUB menus and Android boot animations are now masked behind a native COSMIC Launch Splash showing the launching app's icon, stage progress, and an optional `"Ekranı Şimdi Göster"` escape hatch (plus `"Gelişmiş: GRUB / ham Android açılış ekranını gizleme"` toggle in Settings).
+  - Clicking any app while the engine is stopped or booting automatically wakes the engine and queues the app to launch the moment boot completes.
+- **App-First `Uygulamalarım` Launcher, Real APK Icons, `Ctrl+K` Search & Playtime**:
+  - Transformed the Library home screen into a clean COSMIC App Launcher featuring a 4-column visual app grid, **Son Oynananlar** recent shelf, **`Ctrl+K`** quick-launch search bar (`Enter` launches top match), and persisted per-app playtime badges (`config.ron`).
+  - Added pure safe-Rust APK launcher icon extraction (`zip::ZipArchive` DPI-scored `ic_launcher_round.png` / `ic_launcher.png` + store icon reuse + optional `aapt` localized label extraction) cached under `~/.cache/cosmodroid/guest_icons/`.
+  - Moved technical VM lifecycle controls (`Başlat / Durdur / Klonla / Sıfırla / + Yeni Örnek`) out of the home screen into **Ayarlar → Android Motoru & Örnek Yönetimi (Gelişmiş)** and simplified the top header bar with a clean **`Motor: Hazır / Hazırlanıyor`** indicator.
+
 ## [1.1.1] - 2026-12-29
 
 ### Added — Continuous Auto-Releases on GitHub Push, Live Update Polling & 1-Click Restart

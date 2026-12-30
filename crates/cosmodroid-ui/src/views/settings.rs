@@ -22,6 +22,7 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
     );
 
     col = col.push(cosmic_theme_card(state));
+    col = col.push(engine_and_instances_card(state));
     col = col.push(github_updater_card(state));
     col = col.push(release_tools_card(state));
     col = col.push(global_preferences_section(state));
@@ -228,9 +229,96 @@ fn cosmic_theme_card(state: &UiState) -> Element<'_, Message> {
     )
 }
 
+fn engine_and_instances_card(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
+    let header =
+        widget::row::with_capacity(4)
+            .push(widget::text::title4(
+                "Android Motoru & Örnek Yönetimi (Gelişmiş)",
+            ))
+            .push(h_spacer())
+            .push(widget::button::standard("Çoklu Örnek / Sync").on_press(
+                Message::ToggleContextPage(crate::state::ContextPage::MultiInstanceManager),
+            ))
+            .push(
+                widget::button::suggested("+ Yeni Örnek").on_press(Message::ToggleContextPage(
+                    crate::state::ContextPage::CreateInstance,
+                )),
+            )
+            .spacing(sp.space_xs)
+            .align_y(Alignment::Center);
+
+    let mut col = widget::column::with_capacity(state.instances.len() + 3)
+        .push(header)
+        .push(widget::text::caption(
+            "Normal kullanımda Android motoru arka planda sessizce yönetilir; buradan VM örneklerini manuel başlatabilir, klonlayabilir veya ham Android masaüstünü açabilirsin.",
+        ))
+        .spacing(sp.space_xs);
+
+    if state.instances.is_empty() {
+        col = col.push(widget::text::caption(
+            "Henüz oluşturulmuş örnek yok — bir uygulama açtığında veya imaj indirildiğinde otomatik oluşturulur.",
+        ));
+    } else {
+        for inst in &state.instances {
+            let status = state.runtime_state_for(inst.id);
+            let is_running = status == "running" || status == "paused" || status == "starting";
+            let action_btn = if is_running {
+                widget::button::destructive("Durdur").on_press(Message::StopInstance(inst.id))
+            } else {
+                widget::button::suggested("Başlat").on_press(Message::StartInstance(inst.id))
+            };
+            let row = widget::row::with_capacity(6)
+                .push(
+                    widget::column::with_capacity(2)
+                        .push(widget::text::body(&inst.name))
+                        .push(widget::text::caption(format!(
+                            "{} • {} • {}x{} • {} vCPU / {} MiB • {status}",
+                            inst.device_profile.display_name,
+                            inst.hypervisor.as_str(),
+                            inst.display.width,
+                            inst.display.height,
+                            inst.resources.vcpus,
+                            inst.resources.memory_mib
+                        )))
+                        .spacing(2),
+                )
+                .push(h_spacer())
+                .push(
+                    widget::button::standard("Ekran")
+                        .on_press(Message::OpenInstanceViewport(inst.id)),
+                )
+                .push(widget::button::standard("Klonla").on_press(Message::CloneInstance(inst.id)))
+                .push(widget::button::standard("Sıfırla").on_press(Message::ResetInstance(inst.id)))
+                .push(action_btn)
+                .spacing(sp.space_xs)
+                .align_y(Alignment::Center);
+            col = col.push(row);
+        }
+    }
+
+    cosmic_card(col)
+}
+
 fn global_preferences_section(state: &UiState) -> Element<'_, Message> {
     widget::settings::section()
         .title("Genel Tercihler (config.ron)")
+        .add(
+            widget::settings::item::builder(
+                "Açılışta Android motorunu arka planda otomatik hazırla (Auto-Warm)",
+            )
+            .control(
+                widget::toggler(state.global_config.auto_start_engine_on_launch)
+                    .on_toggle(Message::SetAutoStartEngineOnLaunch),
+            ),
+        )
+        .add(
+            widget::settings::item::builder("Gelişmiş: GRUB / ham Android açılış ekranını gizleme")
+                .control(
+                    widget::toggler(state.global_config.show_raw_boot_screen)
+                        .on_toggle(Message::SetShowRawBootScreen),
+                ),
+        )
         .add(
             widget::settings::item::builder("İlk açılışta Android imajını otomatik indir").control(
                 widget::toggler(state.global_config.auto_download_image_on_first_launch)

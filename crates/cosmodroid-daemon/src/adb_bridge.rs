@@ -5,7 +5,9 @@
 //! installs APKs / Split-APKs / OBBs, lists installed packages, launches or stops apps,
 //! injects navigation keyevents, and updates the guest clipboard via `adb -s 127.0.0.1:<port>`.
 
-use std::path::Path;
+use std::fs;
+use std::io::{Read, Seek};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -13,10 +15,16 @@ use cosmodroid_proto::{InstalledAppInfo, PackagePart, PackagePartKind};
 use tokio::process::Command;
 use tokio::time::timeout;
 use tracing::{debug, info};
+use zip::ZipArchive;
 
 const ADB_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const ADB_BOOT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const ADB_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+const ADB_APK_PULL_TIMEOUT: Duration = Duration::from_secs(8);
 const ADB_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_NEW_ICON_PULLS_PER_LIST: usize = 16;
+const MAX_ICON_BYTES: usize = 512 * 1024;
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Computes the deterministic localhost TCP port forwarded to Android guest port `5555`
 /// for an instance's `vsock_cid` (CID `10` -> `5555`, CID `11` -> `5556`, ...).
@@ -24,6 +32,73 @@ const ADB_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 pub fn adb_port_for_cid(vsock_cid: u32) -> u16 {
     let offset = u16::try_from(vsock_cid.saturating_sub(10)).unwrap_or(0);
     5555u16.saturating_add(offset)
+}
+
+/// Returns `true` once the Android guest reports `sys.boot_completed == 1` over ADB.
+pub async fn check_boot_completed(port: u16) -> bool {
+    let serial = format!("127.0.0.1:{port}");
+    let Ok(conn) = run_adb(&["connect", &serial], ADB_BOOT_PROBE_TIMEOUT).await else {
+        return false;
+    };
+    let combined = format!("{}\n{}", conn.stdout, conn.stderr).to_ascii_lowercase();
+    if !combined.contains("connected to") && !combined.contains("already connected") {
+        return false;
+    }
+    let Ok(out) = run_adb(
+        &["-s", &serial, "shell", "getprop", "sys.boot_completed"],
+        ADB_BOOT_PROBE_TIMEOUT,
+    )
+    .await
+    else {
+        return false;
+    };
+    out.success && out.stdout.trim() == "1"
+}
+
+/// Hides Android's top status bar and bottom navigation bar (`immersive.full=*`), suppresses
+/// Android's fullscreen reminder banner, and disables guest screen-off sleep so apps look native.
+pub async fn apply_immersive_zero_bars(port: u16) -> Result<(), (String, String)> {
+    let serial = ensure_connected(port).await?;
+    let cmds: &[&[&str]] = &[
+        &[
+            "-s",
+            &serial,
+            "shell",
+            "settings",
+            "put",
+            "global",
+            "policy_control",
+            "immersive.full=*",
+        ],
+        &[
+            "-s",
+            &serial,
+            "shell",
+            "settings",
+            "put",
+            "secure",
+            "immersive_mode_confirmations",
+            "confirmed",
+        ],
+        &[
+            "-s",
+            &serial,
+            "shell",
+            "settings",
+            "put",
+            "system",
+            "screen_off_timeout",
+            "2147483647",
+        ],
+    ];
+    for args in cmds {
+        let _ = run_adb(args, ADB_CMD_TIMEOUT).await;
+    }
+    info!(
+        serial,
+        "applied immersive.full=* zero-bar mode to Android guest"
+    );
+    Ok(())
 }
 
 /// Ensures `adb` is connected to `127.0.0.1:<port>` and the guest responds as `device`.
@@ -149,8 +224,19 @@ pub async fn list_installed_apps(
     port: u16,
     include_system: bool,
 ) -> Result<Vec<InstalledAppInfo>, (String, String)> {
+    list_installed_apps_cached(port, include_system, None, None).await
+}
+
+/// Lists installed Android packages via `adb shell pm list packages -f` and populates
+/// cached or freshly extracted PNG app icons (and optional `aapt` labels) for third-party apps.
+pub async fn list_installed_apps_cached(
+    port: u16,
+    include_system: bool,
+    guest_icon_cache: Option<&Path>,
+    store_icon_cache: Option<&Path>,
+) -> Result<Vec<InstalledAppInfo>, (String, String)> {
     let serial = ensure_connected(port).await?;
-    let mut args = vec!["-s", &serial, "shell", "pm", "list", "packages"];
+    let mut args = vec!["-s", &serial, "shell", "pm", "list", "packages", "-f"];
     if !include_system {
         args.push("-3");
     }
@@ -161,7 +247,47 @@ pub async fn list_installed_apps(
             non_empty_detail(&out.stdout, &out.stderr),
         ));
     }
-    Ok(parse_pm_packages_output(&out.stdout, !include_system))
+
+    let entries = parse_pm_packages_with_paths(&out.stdout, !include_system);
+    if let Some(dir) = guest_icon_cache {
+        let _ = fs::create_dir_all(dir);
+    }
+
+    let mut apps = Vec::with_capacity(entries.len());
+    let mut pulled_count = 0usize;
+
+    for (mut info, apk_path) in entries {
+        if let Some(cached_label) = read_cached_label(guest_icon_cache, &info.package_name) {
+            info.label = cached_label;
+        }
+        if let Some(bytes) = read_cached_icon(store_icon_cache, &info.package_name)
+            .or_else(|| read_cached_icon(guest_icon_cache, &info.package_name))
+        {
+            info.icon_png = Some(bytes);
+        } else if !info.is_system_app
+            && pulled_count < MAX_NEW_ICON_PULLS_PER_LIST
+            && !has_icon_miss_marker(guest_icon_cache, &info.package_name)
+            && let Some(remote_apk) = apk_path.as_deref()
+        {
+            pulled_count += 1;
+            let (icon_opt, label_opt) =
+                pull_and_extract_apk_metadata(&serial, &info.package_name, remote_apk).await;
+            if let Some(label) = label_opt {
+                write_cached_label(guest_icon_cache, &info.package_name, &label);
+                info.label = label;
+            }
+            if let Some(bytes) = icon_opt {
+                write_cached_icon(guest_icon_cache, &info.package_name, &bytes);
+                info.icon_png = Some(bytes);
+            } else {
+                write_icon_miss_marker(guest_icon_cache, &info.package_name);
+            }
+        }
+        apps.push(info);
+    }
+
+    apps.sort_by_key(|a| a.label.to_lowercase());
+    Ok(apps)
 }
 
 /// Launches an Android application inside the running VM using its launcher intent.
@@ -326,30 +452,259 @@ fn non_empty_detail(stdout: &str, stderr: &str) -> String {
     }
 }
 
-/// Parses `pm list packages` output (`package:org.videolan.vlc`) into sorted [`InstalledAppInfo`] entries.
+/// Parses `pm list packages -f` (`package:/data/app/.../base.apk=org.videolan.vlc`) as well
+/// as plain `package:org.videolan.vlc` lines into `(InstalledAppInfo, Option<apk_path>)`.
 #[must_use]
-pub fn parse_pm_packages_output(raw: &str, third_party_only: bool) -> Vec<InstalledAppInfo> {
-    let mut apps: Vec<InstalledAppInfo> = raw
+pub fn parse_pm_packages_with_paths(
+    raw: &str,
+    third_party_only: bool,
+) -> Vec<(InstalledAppInfo, Option<String>)> {
+    let mut apps: Vec<(InstalledAppInfo, Option<String>)> = raw
         .lines()
         .filter_map(|line| {
             let trimmed = line.trim();
-            let pkg = trimmed.strip_prefix("package:")?.trim();
+            let rest = trimmed.strip_prefix("package:")?.trim();
+            if rest.is_empty() {
+                return None;
+            }
+            let (apk_path, pkg) = match rest.rsplit_once('=') {
+                Some((path, pkg_name)) if path.starts_with('/') && !pkg_name.trim().is_empty() => {
+                    (Some(path.trim().to_string()), pkg_name.trim())
+                }
+                _ => (None, rest),
+            };
             if pkg.is_empty() {
                 return None;
             }
-            Some(InstalledAppInfo {
-                label: friendly_label_from_package(pkg),
-                package_name: pkg.to_string(),
-                version_name: String::new(),
-                version_code: 0,
-                is_system_app: !third_party_only && is_likely_system_package(pkg),
-                icon_png: None,
-            })
+            Some((
+                InstalledAppInfo {
+                    label: friendly_label_from_package(pkg),
+                    package_name: pkg.to_string(),
+                    version_name: String::new(),
+                    version_code: 0,
+                    is_system_app: !third_party_only && is_likely_system_package(pkg),
+                    icon_png: None,
+                },
+                apk_path,
+            ))
         })
         .collect();
-    apps.sort_by_key(|a| a.label.to_lowercase());
-    apps.dedup_by(|a, b| a.package_name == b.package_name);
+    apps.sort_by_key(|(a, _)| a.label.to_lowercase());
+    apps.dedup_by(|(a, _), (b, _)| a.package_name == b.package_name);
     apps
+}
+
+async fn pull_and_extract_apk_metadata(
+    serial: &str,
+    package_name: &str,
+    remote_apk: &str,
+) -> (Option<Vec<u8>>, Option<String>) {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "cosmodroid-apk-{}-{}.apk",
+        sanitize_pkg_filename(package_name),
+        std::process::id()
+    ));
+    let tmp_str = tmp_path.to_string_lossy().into_owned();
+    let pulled = run_adb(
+        &["-s", serial, "pull", remote_apk, &tmp_str],
+        ADB_APK_PULL_TIMEOUT,
+    )
+    .await;
+    if !pulled.is_ok_and(|o| o.success) || !tmp_path.is_file() {
+        let _ = fs::remove_file(&tmp_path);
+        return (None, None);
+    }
+
+    let label = extract_aapt_label(&tmp_path).await;
+    let path_for_zip = tmp_path.clone();
+    let icon =
+        tokio::task::spawn_blocking(move || extract_best_icon_png_from_apk_file(&path_for_zip))
+            .await
+            .ok()
+            .flatten();
+    let _ = fs::remove_file(&tmp_path);
+    (icon, label)
+}
+
+async fn extract_aapt_label(apk_path: &Path) -> Option<String> {
+    let mut cmd = Command::new("aapt");
+    cmd.args(["dump", "badging"])
+        .arg(apk_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = timeout(Duration::from_secs(3), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_aapt_application_label(&text)
+}
+
+fn parse_aapt_application_label(badging: &str) -> Option<String> {
+    for prefix in ["application-label-tr:'", "application-label:'"] {
+        for line in badging.lines() {
+            if let Some(rest) = line.strip_prefix(prefix)
+                && let Some(end) = rest.find('\'')
+            {
+                let label = rest[..end].trim();
+                if !label.is_empty() {
+                    return Some(label.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_best_icon_png_from_apk_file(path: &Path) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let mut zip = ZipArchive::new(file).ok()?;
+    extract_best_icon_png_from_zip(&mut zip)
+}
+
+/// Scans an Android APK archive in pure safe Rust and returns the highest-priority valid PNG
+/// launcher icon (preferring `xxxhdpi`/`xxhdpi` `ic_launcher_round.png` / `ic_launcher.png`).
+#[must_use]
+pub fn extract_best_icon_png_from_zip<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Option<Vec<u8>> {
+    let mut best_idx: Option<(i32, usize)> = None;
+    for idx in 0..zip.len() {
+        let Ok(entry) = zip.by_index(idx) else {
+            continue;
+        };
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        let size = usize::try_from(entry.size()).unwrap_or(usize::MAX);
+        if !(64..=MAX_ICON_BYTES).contains(&size) {
+            continue;
+        }
+        if let Some(score) = score_apk_icon_entry(&name, size)
+            && best_idx.is_none_or(|(best_score, _)| score > best_score)
+        {
+            best_idx = Some((score, idx));
+        }
+    }
+
+    let (_, winner_idx) = best_idx?;
+    let mut entry = zip.by_index(winner_idx).ok()?;
+    let mut buf = Vec::new();
+    entry.read_to_end(&mut buf).ok()?;
+    if buf.len() >= PNG_MAGIC.len() && buf.len() <= MAX_ICON_BYTES && &buf[..8] == PNG_MAGIC {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn score_apk_icon_entry(name: &str, size: usize) -> Option<i32> {
+    let lower = name.to_ascii_lowercase();
+    if !lower.starts_with("res/")
+        || Path::new(&lower).extension().is_none_or(|ext| ext != "png")
+        || lower.ends_with(".9.png")
+    {
+        return None;
+    }
+    let file_name = Path::new(&lower).file_name()?.to_str()?;
+    if file_name.contains("background")
+        || file_name.contains("monochrome")
+        || file_name.starts_with("abc_")
+        || file_name.contains("notification")
+        || file_name.contains("stat_notify")
+    {
+        return None;
+    }
+
+    let base_score = if file_name == "ic_launcher_round.png" {
+        500
+    } else if file_name == "ic_launcher.png" {
+        460
+    } else if file_name.contains("ic_launcher") && !file_name.contains("foreground") {
+        360
+    } else if file_name.contains("launcher") && !file_name.contains("foreground") {
+        320
+    } else if file_name == "app_icon.png" || file_name == "icon.png" {
+        280
+    } else if file_name.contains("ic_launcher_foreground") {
+        200
+    } else {
+        return None;
+    };
+
+    let dir_bonus = if lower.contains("mipmap") { 40 } else { 15 };
+    let dpi_bonus = if lower.contains("xxxhdpi") {
+        90
+    } else if lower.contains("xxhdpi") {
+        75
+    } else if lower.contains("xhdpi") {
+        55
+    } else if lower.contains("hdpi") {
+        35
+    } else if lower.contains("mdpi") {
+        15
+    } else {
+        25
+    };
+    let size_bonus = i32::try_from((size / 2048).min(40)).unwrap_or(0);
+    Some(base_score + dir_bonus + dpi_bonus + size_bonus)
+}
+
+fn sanitize_pkg_filename(pkg: &str) -> String {
+    pkg.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn cached_path(dir: Option<&Path>, pkg: &str, ext: &str) -> Option<PathBuf> {
+    dir.map(|d| d.join(format!("{}.{ext}", sanitize_pkg_filename(pkg))))
+}
+
+fn read_cached_icon(dir: Option<&Path>, pkg: &str) -> Option<Vec<u8>> {
+    let path = cached_path(dir, pkg, "png")?;
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() >= PNG_MAGIC.len() && bytes.len() <= MAX_ICON_BYTES && &bytes[..8] == PNG_MAGIC {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+fn write_cached_icon(dir: Option<&Path>, pkg: &str, bytes: &[u8]) {
+    if let Some(path) = cached_path(dir, pkg, "png") {
+        let _ = fs::write(path, bytes);
+    }
+}
+
+fn read_cached_label(dir: Option<&Path>, pkg: &str) -> Option<String> {
+    let path = cached_path(dir, pkg, "label")?;
+    let text = fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn write_cached_label(dir: Option<&Path>, pkg: &str, label: &str) {
+    if let Some(path) = cached_path(dir, pkg, "label") {
+        let _ = fs::write(path, label);
+    }
+}
+
+fn has_icon_miss_marker(dir: Option<&Path>, pkg: &str) -> bool {
+    cached_path(dir, pkg, "none").is_some_and(|p| p.exists())
+}
+
+fn write_icon_miss_marker(dir: Option<&Path>, pkg: &str) {
+    if let Some(path) = cached_path(dir, pkg, "none") {
+        let _ = fs::write(path, b"");
+    }
 }
 
 fn friendly_label_from_package(pkg: &str) -> String {
@@ -360,7 +715,16 @@ fn friendly_label_from_package(pkg: &str) -> String {
         "com.innersloth.spacemafia" => "Among Us".into(),
         "com.roblox.client" => "Roblox".into(),
         "com.supercell.brawlstars" => "Brawl Stars".into(),
+        "com.supercell.clashroyale" => "Clash Royale".into(),
+        "com.supercell.clashofclans" => "Clash of Clans".into(),
         "com.dts.freefiremax" => "Free Fire MAX".into(),
+        "com.dts.freefireth" => "Free Fire".into(),
+        "com.tencent.ig" => "PUBG Mobile".into(),
+        "com.miHoYo.GenshinImpact" => "Genshin Impact".into(),
+        "com.riotgames.league.wildrift" => "Wild Rift".into(),
+        "com.mobile.legends" => "Mobile Legends".into(),
+        "com.axlebolt.standoff2" => "Standoff 2".into(),
+        "com.mojang.minecraftpe" => "Minecraft".into(),
         "com.olzhas.carparking.multyplayer" => "Car Parking Multiplayer".into(),
         "com.firsttouchgames.dls7" => "Dream League Soccer".into(),
         "com.kiloo.subwaysurf" => "Subway Surfers".into(),
@@ -368,6 +732,16 @@ fn friendly_label_from_package(pkg: &str) -> String {
         "com.retroarch" => "RetroArch".into(),
         "io.anuke.mindustry" => "Mindustry".into(),
         "com.termux" => "Termux".into(),
+        "com.whatsapp" => "WhatsApp".into(),
+        "com.instagram.android" => "Instagram".into(),
+        "org.telegram.messenger" => "Telegram".into(),
+        "com.discord" => "Discord".into(),
+        "com.spotify.music" => "Spotify".into(),
+        "com.google.android.youtube" => "YouTube".into(),
+        "org.schabi.newpipe" => "NewPipe".into(),
+        "org.mozilla.firefox" => "Firefox".into(),
+        "com.android.chrome" => "Chrome".into(),
+        "com.netflix.mediaclient" => "Netflix".into(),
         _ => {
             let tail = Path::new(pkg)
                 .extension()
@@ -392,6 +766,9 @@ fn is_likely_system_package(pkg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Cursor, Write};
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
 
     #[test]
     fn adb_port_maps_deterministically_from_vsock_cid() {
@@ -402,16 +779,65 @@ mod tests {
     }
 
     #[test]
-    fn parses_pm_list_packages_with_friendly_labels() {
-        let raw =
-            "package:org.videolan.vlc\npackage:com.aurora.store\npackage:com.example.mygame\n";
-        let apps = parse_pm_packages_output(raw, true);
-        assert_eq!(apps.len(), 3);
-        assert_eq!(apps[0].package_name, "com.aurora.store");
-        assert_eq!(apps[0].label, "Aurora Store");
-        assert_eq!(apps[1].package_name, "com.example.mygame");
-        assert_eq!(apps[1].label, "Mygame");
-        assert_eq!(apps[2].package_name, "org.videolan.vlc");
-        assert_eq!(apps[2].label, "VLC for Android");
+    fn parses_pm_list_packages_with_and_without_apk_paths() {
+        let raw = "\
+package:/data/app/~~abc==/org.videolan.vlc-1==/base.apk=org.videolan.vlc
+package:/data/app/~~def==/com.aurora.store-2==/base.apk=com.aurora.store
+package:com.example.mygame
+";
+        let parsed = parse_pm_packages_with_paths(raw, true);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].0.package_name, "com.aurora.store");
+        assert_eq!(parsed[0].0.label, "Aurora Store");
+        assert_eq!(
+            parsed[0].1.as_deref(),
+            Some("/data/app/~~def==/com.aurora.store-2==/base.apk")
+        );
+        assert_eq!(parsed[1].0.package_name, "com.example.mygame");
+        assert_eq!(parsed[1].0.label, "Mygame");
+        assert_eq!(parsed[1].1, None);
+        assert_eq!(parsed[2].0.package_name, "org.videolan.vlc");
+        assert_eq!(parsed[2].0.label, "VLC for Android");
+    }
+
+    #[test]
+    fn extracts_highest_dpi_launcher_png_from_apk_zip() {
+        let mut raw_zip = Cursor::new(Vec::new());
+        let mut low_png = PNG_MAGIC.to_vec();
+        low_png.extend_from_slice(&[1u8; 200]);
+        let mut hi_png = PNG_MAGIC.to_vec();
+        hi_png.extend_from_slice(&[9u8; 400]);
+
+        {
+            let mut writer = ZipWriter::new(&mut raw_zip);
+            let opts = SimpleFileOptions::default();
+            writer
+                .start_file("res/mipmap-mdpi-v4/ic_launcher.png", opts)
+                .unwrap();
+            writer.write_all(&low_png).unwrap();
+            writer
+                .start_file("res/mipmap-xxxhdpi-v4/ic_launcher_round.png", opts)
+                .unwrap();
+            writer.write_all(&hi_png).unwrap();
+            writer
+                .start_file("res/drawable-xxxhdpi/ic_launcher_background.png", opts)
+                .unwrap();
+            writer.write_all(&hi_png).unwrap();
+            writer.finish().unwrap();
+        }
+
+        raw_zip.set_position(0);
+        let mut archive = ZipArchive::new(raw_zip).unwrap();
+        let extracted = extract_best_icon_png_from_zip(&mut archive).expect("icon png extracted");
+        assert_eq!(extracted, hi_png);
+    }
+
+    #[test]
+    fn parses_aapt_localized_and_default_application_labels() {
+        let sample = "package: name='com.demo'\napplication-label:'Demo App'\napplication-label-tr:'Demo Uygulama'\n";
+        assert_eq!(
+            parse_aapt_application_label(sample).as_deref(),
+            Some("Demo Uygulama")
+        );
     }
 }

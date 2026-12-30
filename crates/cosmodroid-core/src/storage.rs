@@ -3,7 +3,7 @@
 //! All writes are performed atomically (write to a sibling `.tmp` file then rename) so a
 //! power loss or crash never leaves a half-written `config.ron` or `instance.ron`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -74,6 +74,18 @@ pub struct GlobalConfig {
     /// Whether the user has completed or dismissed the Phase 8 Onboarding Wizard.
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// Silently warm up the default Android background engine when `CosmoDroid` opens.
+    #[serde(default = "default_true")]
+    pub auto_start_engine_on_launch: bool,
+    /// When `true`, skip the native COSMIC boot splash and show raw GRUB / Android boot frames.
+    #[serde(default)]
+    pub show_raw_boot_screen: bool,
+    /// Accumulated active playtime in seconds per Android package name.
+    #[serde(default)]
+    pub app_playtime_secs: BTreeMap<String, u64>,
+    /// Most recently launched Android package names (most recent first, max 12).
+    #[serde(default)]
+    pub recent_apps: Vec<String>,
 }
 
 impl Default for GlobalConfig {
@@ -94,7 +106,37 @@ impl Default for GlobalConfig {
             github_repo: default_github_repo(),
             check_app_updates_on_startup: true,
             onboarding_completed: false,
+            auto_start_engine_on_launch: true,
+            show_raw_boot_screen: false,
+            app_playtime_secs: BTreeMap::new(),
+            recent_apps: Vec::new(),
         }
+    }
+}
+
+impl GlobalConfig {
+    /// Moves `package_name` to the front of [`Self::recent_apps`] (capped at 12 entries).
+    pub fn record_app_launch(&mut self, package_name: &str) {
+        let trimmed = package_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_apps.retain(|p| p != trimmed);
+        self.recent_apps.insert(0, trimmed.to_string());
+        self.recent_apps.truncate(12);
+    }
+
+    /// Accumulates `secs` of active usage for `package_name`.
+    pub fn add_app_playtime(&mut self, package_name: &str, secs: u64) {
+        let trimmed = package_name.trim();
+        if trimmed.is_empty() || secs == 0 {
+            return;
+        }
+        let entry = self
+            .app_playtime_secs
+            .entry(trimmed.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(secs);
     }
 }
 
@@ -349,5 +391,27 @@ mod tests {
             "custom-org/cosmodroid-fork"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn global_config_tracks_recent_apps_and_playtime() {
+        let mut cfg = GlobalConfig::default();
+        assert!(cfg.auto_start_engine_on_launch);
+        assert!(!cfg.show_raw_boot_screen);
+
+        cfg.record_app_launch("com.aurora.store");
+        cfg.record_app_launch("org.videolan.vlc");
+        cfg.record_app_launch("com.aurora.store");
+        assert_eq!(
+            cfg.recent_apps,
+            vec![
+                "com.aurora.store".to_string(),
+                "org.videolan.vlc".to_string()
+            ]
+        );
+
+        cfg.add_app_playtime("com.aurora.store", 120);
+        cfg.add_app_playtime("com.aurora.store", 60);
+        assert_eq!(cfg.app_playtime_secs.get("com.aurora.store"), Some(&180));
     }
 }

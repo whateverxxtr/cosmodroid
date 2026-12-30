@@ -11,7 +11,7 @@ mod overlay_ops;
 mod release_ops;
 mod store_ops;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -73,6 +73,8 @@ pub struct Orchestrator {
     sync_sequence: AtomicU64,
     foreground_packages: Mutex<HashMap<Uuid, String>>,
     prev_cpu_samples: Mutex<HashMap<Uuid, (u64, Instant)>>,
+    boot_ready_instances: Arc<Mutex<HashSet<Uuid>>>,
+    boot_probe_in_flight: Arc<Mutex<HashSet<Uuid>>>,
     store: StoreAggregator,
     icons: IconCache,
     auth_store: PlayAuthStore,
@@ -146,6 +148,8 @@ impl Orchestrator {
             sync_sequence: AtomicU64::new(0),
             foreground_packages: Mutex::new(HashMap::new()),
             prev_cpu_samples: Mutex::new(HashMap::new()),
+            boot_ready_instances: Arc::new(Mutex::new(HashSet::new())),
+            boot_probe_in_flight: Arc::new(Mutex::new(HashSet::new())),
             store,
             icons,
             auth_store,
@@ -459,10 +463,57 @@ impl Orchestrator {
                 .state(inst.id)
                 .await
                 .unwrap_or(InstanceState::Stopped);
-            items.push(to_summary(&inst, state, &self.host_report));
+            let mut summary = to_summary(&inst, state, &self.host_report);
+            summary.boot_completed = self.check_or_spawn_boot_probe(&inst, state).await;
+            items.push(summary);
         }
 
         DaemonResponse::Instances { items }
+    }
+
+    async fn check_or_spawn_boot_probe(&self, inst: &InstanceConfig, state: InstanceState) -> bool {
+        if !matches!(state, InstanceState::Running | InstanceState::Paused) {
+            self.boot_ready_instances.lock().await.remove(&inst.id);
+            return false;
+        }
+        if self.boot_ready_instances.lock().await.contains(&inst.id) {
+            return true;
+        }
+        {
+            let mut in_flight = self.boot_probe_in_flight.lock().await;
+            if !in_flight.insert(inst.id) {
+                return false;
+            }
+        }
+
+        let uuid = inst.id;
+        let port = crate::adb_bridge::adb_port_for_cid(inst.vsock_cid);
+        let guest_unix = self.paths.runtime_dir.join(format!("guest-{uuid}.sock"));
+        let ready_set = Arc::clone(&self.boot_ready_instances);
+        let in_flight_set = Arc::clone(&self.boot_probe_in_flight);
+        let events = self.events.clone();
+
+        tokio::spawn(async move {
+            let ready = if guest_unix.exists() {
+                GuestClient::connect(&GuestEndpoint::UnixSocket(guest_unix.clone()))
+                    .await
+                    .is_ok()
+            } else {
+                crate::adb_bridge::check_boot_completed(port).await
+            };
+            if ready {
+                if !guest_unix.exists() {
+                    let _ = crate::adb_bridge::apply_immersive_zero_bars(port).await;
+                }
+                ready_set.lock().await.insert(uuid);
+                let _ = events.send(DaemonEvent::InstanceStateChanged {
+                    instance_id: uuid.to_string(),
+                    state: "running".into(),
+                });
+            }
+            in_flight_set.lock().await.remove(&uuid);
+        });
+        false
     }
 
     fn handle_create_instance(
@@ -522,6 +573,7 @@ impl Orchestrator {
                 message: err.to_string(),
             };
         }
+        self.boot_ready_instances.lock().await.remove(&uuid);
 
         match self.repo.delete_instance(uuid) {
             Ok(()) => DaemonResponse::Ok,
@@ -605,6 +657,7 @@ impl Orchestrator {
             resolved_gpu,
         };
 
+        self.boot_ready_instances.lock().await.remove(&uuid);
         self.broadcast_state(uuid, "starting");
         match self.hypervisor.start(&config, &artifacts).await {
             Ok(()) => {
@@ -656,6 +709,7 @@ impl Orchestrator {
         self.broadcast_state(uuid, "stopping");
         match self.hypervisor.stop(uuid).await {
             Ok(()) => {
+                self.boot_ready_instances.lock().await.remove(&uuid);
                 self.broadcast_state(uuid, "stopped");
                 DaemonResponse::Ok
             }
@@ -875,6 +929,7 @@ fn to_summary(inst: &InstanceConfig, state: InstanceState, report: &HostReport) 
         group: inst.group.clone(),
         eco_mode_enabled: inst.eco_mode.enabled,
         eco_target_fps: inst.eco_mode.target_fps,
+        boot_completed: false,
     }
 }
 
