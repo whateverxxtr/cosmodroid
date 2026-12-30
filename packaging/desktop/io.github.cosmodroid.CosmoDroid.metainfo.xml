@@ -59,6 +59,17 @@
   </requires>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.4.0" date="2026-12-30">
+      <description>
+        <p>Stage 3 2-Second VM Instant Resume, Background Eco-Sleep &amp; COSMIC System Tray, Live Android Desktop Notifications, PipeWire 48 kHz Duplex Microphone, and V4L2 USB Webcam Hot-Plug Passthrough.</p>
+        <ul>
+          <li>QEMU QMP disk hibernation (resume.vmstate) with hardware-fingerprinted validation, automatic cold-boot fallback, and &lt;100 ms Eco-Sleep pause fallback</li>
+          <li>Native COSMIC top-bar StatusNotifierItem system tray with live engine status and background Eco-Sleep on window close</li>
+          <li>Live Android to COSMIC desktop notification bridge with real app icons, click-to-open app tab actions, and a UI Notification Drawer</li>
+          <li>PipeWire 48 kHz duplex microphone with privacy toggle, real live audio mute, and pure-Rust /sys/class/video4linux USB webcam passthrough with live QMP hot-plugging</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.3.0" date="2026-12-30">
       <description>
         <p>Stage 2 BlueStacks-Style App Tabs, Zero Android Desktop Auto-Return, Dynamic Edge-to-Edge Resolution, Turkish Unicode IME &amp; Ctrl+V Paste, and Drag-and-Drop File Bridge.</p>

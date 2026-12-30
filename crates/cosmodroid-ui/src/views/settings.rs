@@ -22,6 +22,7 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
     );
 
     col = col.push(cosmic_theme_card(state));
+    col = col.push(media_hardware_bridge_card(state));
     col = col.push(engine_and_instances_card(state));
     col = col.push(github_updater_card(state));
     col = col.push(release_tools_card(state));
@@ -38,6 +39,102 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
     )
     .height(Length::Fill)
     .into()
+}
+
+fn media_hardware_bridge_card(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
+    let media = &state.host_media;
+    let active_inst = state
+        .viewport
+        .active_instance_id
+        .and_then(|id| state.instances.iter().find(|i| i.id == id))
+        .or_else(|| state.instances.first());
+
+    let audio_enabled = active_inst.is_none_or(|i| i.enable_audio);
+    let mic_enabled = active_inst.is_none_or(|i| i.enable_microphone);
+    let selected_cam = active_inst.and_then(|i| i.webcam_device.as_deref());
+
+    let header = widget::row::with_capacity(4)
+        .push(widget::text::title4(
+            "Mikrofon, Hoparlör, Webcam & Sistem Tepsisi Köprüsü",
+        ))
+        .push(h_spacer())
+        .push(widget::text::caption(format!(
+            "Ses: {} • Mikrofon: {} • Tepsi: {}",
+            media.audio_backend,
+            if media.microphone_available {
+                "Hazır"
+            } else {
+                "Yok"
+            },
+            if media.tray_registered {
+                "COSMIC Bağlı"
+            } else {
+                "Beklemede"
+            }
+        )))
+        .push(widget::button::standard("Donanımı Tara").on_press(Message::RefreshHostMediaDevices))
+        .spacing(sp.space_xs)
+        .align_y(Alignment::Center);
+
+    let toggles = widget::row::with_capacity(6)
+        .push(widget::text::body("Hoparlör (PipeWire 48 kHz)"))
+        .push(widget::toggler(audio_enabled).on_toggle(Message::ToggleActiveAudio))
+        .push(widget::space().width(Length::Fixed(16.0)))
+        .push(widget::text::body("Mikrofon (Oyun içi sesli sohbet)"))
+        .push(widget::toggler(mic_enabled).on_toggle(Message::ToggleActiveMicrophone))
+        .spacing(sp.space_xs)
+        .align_y(Alignment::Center);
+
+    let mut cam_row = widget::row::with_capacity(media.webcams.len() + 2)
+        .push(widget::text::caption("Linux V4L2/USB Webcam:"))
+        .push(
+            if selected_cam.is_none() {
+                widget::button::suggested("Kapalı")
+            } else {
+                widget::button::standard("Kapalı")
+            }
+            .on_press(Message::SelectActiveWebcam(None)),
+        )
+        .spacing(sp.space_xs)
+        .align_y(Alignment::Center);
+
+    for cam in &media.webcams {
+        let key = cam
+            .usb_id
+            .clone()
+            .unwrap_or_else(|| cam.device_path.clone());
+        let is_selected =
+            selected_cam == Some(key.as_str()) || selected_cam == Some(cam.device_path.as_str());
+        let label = match &cam.usb_id {
+            Some(usb) => format!("{} ({usb})", cam.name),
+            None => format!("{} ({})", cam.name, cam.device_path),
+        };
+        let btn = if is_selected {
+            widget::button::suggested(label)
+        } else {
+            widget::button::standard(label)
+        }
+        .on_press(Message::SelectActiveWebcam(Some(key)));
+        cam_row = cam_row.push(btn);
+    }
+
+    let mut col = widget::column::with_capacity(5)
+        .push(header)
+        .push(widget::text::caption(
+            "PipeWire çift yönlü ses/mikrofon PUBG/Discord aramalarında çalışır; seçilen USB UVC kamera çalışan Android'e anında (hot-plug) aktarılır.",
+        ))
+        .push(toggles)
+        .push(cam_row)
+        .spacing(sp.space_xs);
+
+    if media.webcams.is_empty() {
+        col = col.push(widget::text::caption(
+            "Bağlı /dev/video* USB webcam algılanmadı — bir kamera bağladıktan sonra 'Donanımı Tara'ya tıklayın.",
+        ));
+    }
+
+    cosmic_card(col)
 }
 
 fn github_updater_card(state: &UiState) -> Element<'_, Message> {
@@ -267,23 +364,30 @@ fn engine_and_instances_card(state: &UiState) -> Element<'_, Message> {
         for inst in &state.instances {
             let status = state.runtime_state_for(inst.id);
             let is_running = status == "running" || status == "paused" || status == "starting";
+            let has_hib = state
+                .live_summaries
+                .iter()
+                .find(|s| s.id == inst.id.to_string())
+                .is_some_and(|s| s.has_hibernate_state);
             let action_btn = if is_running {
                 widget::button::destructive("Durdur").on_press(Message::StopInstance(inst.id))
             } else {
-                widget::button::suggested("Başlat").on_press(Message::StartInstance(inst.id))
+                widget::button::suggested(if has_hib { "2 sn Uyandır" } else { "Başlat" })
+                    .on_press(Message::StartInstance(inst.id))
             };
-            let row = widget::row::with_capacity(6)
+            let mut row = widget::row::with_capacity(8)
                 .push(
                     widget::column::with_capacity(2)
                         .push(widget::text::body(&inst.name))
                         .push(widget::text::caption(format!(
-                            "{} • {} • {}x{} • {} vCPU / {} MiB • {status}",
+                            "{} • {} • {}x{} • {} vCPU / {} MiB • {status}{}",
                             inst.device_profile.display_name,
                             inst.hypervisor.as_str(),
                             inst.display.width,
                             inst.display.height,
                             inst.resources.vcpus,
-                            inst.resources.memory_mib
+                            inst.resources.memory_mib,
+                            if has_hib { " • 2 sn Hazır" } else { "" }
                         )))
                         .spacing(2),
                 )
@@ -291,7 +395,19 @@ fn engine_and_instances_card(state: &UiState) -> Element<'_, Message> {
                 .push(
                     widget::button::standard("Ekran")
                         .on_press(Message::OpenInstanceViewport(inst.id)),
-                )
+                );
+            if status == "running" {
+                row = row.push(
+                    widget::button::standard("Uyku (2 sn)")
+                        .on_press(Message::HibernateActiveEngine),
+                );
+            } else if has_hib {
+                row = row.push(
+                    widget::button::standard("Uyku Sil")
+                        .on_press(Message::ClearHibernateState(inst.id)),
+                );
+            }
+            row = row
                 .push(widget::button::standard("Klonla").on_press(Message::CloneInstance(inst.id)))
                 .push(widget::button::standard("Sıfırla").on_press(Message::ResetInstance(inst.id)))
                 .push(action_btn)
@@ -314,6 +430,42 @@ fn global_preferences_section(state: &UiState) -> Element<'_, Message> {
             .control(
                 widget::toggler(state.global_config.auto_start_engine_on_launch)
                     .on_toggle(Message::SetAutoStartEngineOnLaunch),
+            ),
+        )
+        .add(
+            widget::settings::item::builder(
+                "2 saniyede Anında Açılış (VM RAM durum kaydı / Instant Resume)",
+            )
+            .control(
+                widget::toggler(state.global_config.enable_instant_resume)
+                    .on_toggle(Message::SetEnableInstantResume),
+            ),
+        )
+        .add(
+            widget::settings::item::builder(
+                "Pencere kapanınca motoru arka planda Eco-Uyku'da (0% CPU) tut",
+            )
+            .control(
+                widget::toggler(state.global_config.background_eco_sleep_on_close)
+                    .on_toggle(Message::SetBackgroundEcoSleepOnClose),
+            ),
+        )
+        .add(
+            widget::settings::item::builder(
+                "Android bildirimlerini COSMIC Masaüstü Bildirim Merkezine aktar",
+            )
+            .control(
+                widget::toggler(state.global_config.forward_android_notifications)
+                    .on_toggle(Message::SetForwardAndroidNotifications),
+            ),
+        )
+        .add(
+            widget::settings::item::builder(
+                "COSMIC üst panel Sistem Tepsisi (StatusNotifierItem) simgesi",
+            )
+            .control(
+                widget::toggler(state.global_config.enable_system_tray)
+                    .on_toggle(Message::SetEnableSystemTray),
             ),
         )
         .add(

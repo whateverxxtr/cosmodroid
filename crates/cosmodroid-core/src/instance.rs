@@ -258,6 +258,12 @@ pub struct InstanceConfig {
     /// Unique `virtio-vsock` Context ID (`>= 3`) assigned to this VM.
     pub vsock_cid: u32,
     pub enable_audio: bool,
+    /// Forward host PipeWire/PulseAudio microphone input into the Android VM (voice chat/calls).
+    #[serde(default = "default_enable_microphone")]
+    pub enable_microphone: bool,
+    /// Optional Linux V4L2/USB webcam selector (`"vid:pid"` or `"/dev/videoN"`) passed to Android.
+    #[serde(default)]
+    pub webcam_device: Option<String>,
     pub enable_shared_folder: bool,
     /// Overlay IDs explicitly disabled for this VM instance even when globally enabled.
     #[serde(default)]
@@ -275,6 +281,10 @@ pub struct InstanceConfig {
     #[serde(default)]
     pub sensors: SensorSimulationConfig,
     pub created_at: DateTime<Utc>,
+}
+
+const fn default_enable_microphone() -> bool {
+    true
 }
 
 impl InstanceConfig {
@@ -296,6 +306,8 @@ impl InstanceConfig {
             device_profile: profile,
             vsock_cid,
             enable_audio: true,
+            enable_microphone: true,
+            webcam_device: None,
             enable_shared_folder: true,
             disabled_overlays: Vec::new(),
             group: None,

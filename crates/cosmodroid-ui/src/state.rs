@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use cosmodroid_core::{DeviceProfile, GlobalConfig, ImageManifest, InstanceConfig, Orientation};
 use cosmodroid_doctor::HostReport;
 use cosmodroid_proto::{
-    AppUpdateCheckInfo, AppUpdateInfo, InstalledAppInfo, InstanceSummary, InstanceTelemetry,
-    OverlaySummary, ResourceBudgetInfo, SnapshotSummary, StoreDetailsInfo, StoreSearchSummary,
-    SyncStatusInfo,
+    AppUpdateCheckInfo, AppUpdateInfo, HostMediaDevicesInfo, InstalledAppInfo, InstanceSummary,
+    InstanceTelemetry, OverlaySummary, ResourceBudgetInfo, SnapshotSummary, StoreDetailsInfo,
+    StoreSearchSummary, SyncStatusInfo,
 };
 use cosmodroid_store::{CompatibilityBadge, StoreAppDetails, StoreSource};
 use cosmodroid_updater::{SetupStatus, inspect_setup_status, render_privileged_fix_script};
@@ -65,6 +65,18 @@ pub enum ContextPage {
     KeymapperEditor,
     MultiInstanceManager,
     OnboardingWizard,
+    Notifications,
+}
+
+/// Forwarded Android notification displayed in the COSMIC Notifications drawer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestNotificationUi {
+    pub id: u64,
+    pub package_name: String,
+    pub app_label: String,
+    pub title: String,
+    pub body: String,
+    pub received_at: String,
 }
 
 /// Top-level Store view tabs (`Keşfet` vs `Yüklü Uygulamalar`).
@@ -427,6 +439,10 @@ pub struct UiState {
     pub viewport: ViewportState,
     pub open_app_tabs: Vec<OpenAppTab>,
     pub dragging_file_over: bool,
+    pub host_media: HostMediaDevicesInfo,
+    pub notifications: Vec<GuestNotificationUi>,
+    pub next_notification_id: u64,
+    pub hibernating_engine: bool,
     pub library_query: String,
     pub auto_warm_attempted: bool,
     pub guest_apps_synced_for_boot: bool,
@@ -510,6 +526,38 @@ impl UiState {
             .find(|s| s.id == id_str)
             .is_some_and(|s| s.boot_completed)
             || self.viewport.boot_completed
+    }
+
+    /// Returns whether the active Android engine has a saved 2-second Instant Resume RAM state.
+    pub fn active_has_hibernate_state(&self) -> bool {
+        let Some(id) = self.viewport.active_instance_id else {
+            return false;
+        };
+        let id_str = id.to_string();
+        self.live_summaries
+            .iter()
+            .find(|s| s.id == id_str)
+            .is_some_and(|s| s.has_hibernate_state)
+    }
+
+    /// Records a newly forwarded Android notification at the top of the UI inbox (capped at 12).
+    pub fn push_guest_notification(&mut self, package_name: String, title: String, body: String) {
+        let app_label = self.app_label_for(&package_name);
+        let id = self.next_notification_id;
+        self.next_notification_id = self.next_notification_id.saturating_add(1);
+        let received_at = chrono::Local::now().format("%H:%M").to_string();
+        self.notifications.insert(
+            0,
+            GuestNotificationUi {
+                id,
+                package_name,
+                app_label,
+                title,
+                body,
+                received_at,
+            },
+        );
+        self.notifications.truncate(12);
     }
 
     /// Returns the foreground Android package reported for the active engine instance, if known.
@@ -1050,6 +1098,15 @@ mod tests {
             viewport: ViewportState::default(),
             open_app_tabs: Vec::new(),
             dragging_file_over: false,
+            host_media: HostMediaDevicesInfo {
+                webcams: Vec::new(),
+                audio_backend: "PipeWire".into(),
+                microphone_available: true,
+                tray_registered: false,
+            },
+            notifications: Vec::new(),
+            next_notification_id: 1,
+            hibernating_engine: false,
             library_query: String::new(),
             auto_warm_attempted: false,
             guest_apps_synced_for_boot: false,
@@ -1164,6 +1221,9 @@ mod tests {
             eco_target_fps: 15,
             boot_completed: false,
             foreground_package: None,
+            has_hibernate_state: false,
+            enable_microphone: true,
+            webcam_device: None,
         });
         assert!(state.should_mask_boot_screen());
 
@@ -1246,5 +1306,20 @@ mod tests {
         assert_eq!(pw % 2, 0);
         assert_eq!(ph % 2, 0);
         assert!(ph > pw);
+    }
+
+    #[test]
+    fn records_and_caps_guest_notifications_newest_first() {
+        let mut state = sample_state();
+        for i in 0..15 {
+            state.push_guest_notification(
+                "com.whatsapp".into(),
+                format!("Mesaj {i}"),
+                "Selam".into(),
+            );
+        }
+        assert_eq!(state.notifications.len(), 12);
+        assert_eq!(state.notifications[0].title, "Mesaj 14");
+        assert_eq!(state.notifications[11].title, "Mesaj 3");
     }
 }

@@ -93,6 +93,8 @@ pub fn print_hypervisor_dry_run(
         ),
         virtiofs_socket_path: None,
         passt_socket_path: None,
+        hibernate_resume_path: None,
+        webcam_usb: None,
         resolved_gpu,
     };
 

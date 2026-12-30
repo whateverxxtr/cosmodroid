@@ -41,6 +41,7 @@ pub(crate) struct QemuCapabilities {
     pub has_virtio_vga_gl: bool,
     pub has_venus: bool,
     pub has_rutabaga: bool,
+    pub has_usb_host: bool,
     pub audio_driver: Option<&'static str>,
     pub vhost_vsock_accessible: bool,
 }
@@ -56,6 +57,7 @@ impl QemuCapabilities {
             has_virtio_vga_gl: true,
             has_venus: true,
             has_rutabaga: true,
+            has_usb_host: true,
             audio_driver: Some("pipewire"),
             vhost_vsock_accessible: true,
         }
@@ -88,6 +90,91 @@ impl QemuBackend {
     pub async fn active_count(&self) -> usize {
         self.running.lock().await.len()
     }
+
+    async fn spawn_and_wait_qmp(
+        &self,
+        config: &InstanceConfig,
+        artifacts: &LaunchArtifacts,
+        caps: &QemuCapabilities,
+        log_path: &Path,
+    ) -> Result<Child, HypervisorError> {
+        let args = build_qemu_args_with_caps(config, artifacts, caps)?;
+        prepare_runtime_sockets(artifacts).await?;
+
+        if let Some(parent) = log_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let stdout_log = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(log_path)?;
+        let stderr_log = stdout_log.try_clone()?;
+
+        info!(
+            instance_id = %config.id,
+            name = %config.name,
+            gpu = ?artifacts.resolved_gpu,
+            iso_boot = artifacts.boot_iso_path.is_some(),
+            embedded_vnc = artifacts.vnc_socket_path.is_some(),
+            instant_resume = artifacts.hibernate_resume_path.is_some(),
+            webcam = ?artifacts.webcam_usb,
+            adb_port = ?artifacts.adb_host_port,
+            audio = ?caps.audio_driver,
+            mic = config.enable_microphone,
+            "launching QEMU Android VM"
+        );
+
+        let mut cmd = Command::new(&self.qemu_binary);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_log))
+            .stderr(Stdio::from(stderr_log))
+            .kill_on_drop(true);
+        if artifacts.display_dbus_addr.is_none() && artifacts.vnc_socket_path.is_none() {
+            inject_wayland_display_env(&mut cmd);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                HypervisorError::BinaryNotFound {
+                    binary: self.qemu_binary.clone(),
+                }
+            } else {
+                HypervisorError::Io(err)
+            }
+        })?;
+
+        let deadline = Instant::now() + QMP_READY_TIMEOUT;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                let tail = read_log_tail(log_path);
+                let detail = if tail.is_empty() {
+                    status.to_string()
+                } else {
+                    format!("{status}: {tail}")
+                };
+                return Err(HypervisorError::ExitedEarly {
+                    status: detail,
+                    log_path: log_path.to_path_buf(),
+                });
+            }
+
+            if artifacts.qmp_socket_path.exists()
+                && QmpClient::connect(&artifacts.qmp_socket_path).await.is_ok()
+            {
+                return Ok(child);
+            }
+
+            if Instant::now() >= deadline {
+                let _ = child.kill().await;
+                return Err(HypervisorError::StartupTimeout {
+                    log_path: log_path.to_path_buf(),
+                });
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 #[async_trait]
@@ -111,89 +198,42 @@ impl HypervisorBackend for QemuBackend {
         verify_launch_files(artifacts)?;
         let mut effective_artifacts = artifacts.clone();
         check_adb_port_available(config.id, &mut effective_artifacts);
-
         let caps = probe_qemu_capabilities(&self.qemu_binary).await?;
-        let args = build_qemu_args_with_caps(config, &effective_artifacts, &caps)?;
-        prepare_runtime_sockets(&effective_artifacts).await?;
-
         let log_path = effective_artifacts.userdata_disk_path.parent().map_or_else(
             || PathBuf::from("/tmp/cosmodroid-qemu.log"),
             |d| d.join("qemu.log"),
         );
-        if let Some(parent) = log_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
 
-        let stdout_log = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&log_path)?;
-        let stderr_log = stdout_log.try_clone()?;
-
-        info!(
-            instance_id = %config.id,
-            name = %config.name,
-            gpu = ?effective_artifacts.resolved_gpu,
-            iso_boot = effective_artifacts.boot_iso_path.is_some(),
-            embedded_vnc = effective_artifacts.vnc_socket_path.is_some(),
-            adb_port = ?effective_artifacts.adb_host_port,
-            audio = ?caps.audio_driver,
-            "launching QEMU Android VM"
-        );
-
-        let mut cmd = Command::new(&self.qemu_binary);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_log))
-            .stderr(Stdio::from(stderr_log))
-            .kill_on_drop(true);
-        if effective_artifacts.display_dbus_addr.is_none()
-            && effective_artifacts.vnc_socket_path.is_none()
-        {
-            inject_wayland_display_env(&mut cmd);
-        }
-
-        let mut child = cmd.spawn().map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                HypervisorError::BinaryNotFound {
-                    binary: self.qemu_binary.clone(),
-                }
-            } else {
-                HypervisorError::Io(err)
-            }
-        })?;
-
-        // Wait until QMP responds or detect early QEMU exit
-        let deadline = Instant::now() + QMP_READY_TIMEOUT;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let tail = read_log_tail(&log_path);
-                let detail = if tail.is_empty() {
-                    status.to_string()
-                } else {
-                    format!("{status}: {tail}")
-                };
-                return Err(HypervisorError::ExitedEarly {
-                    status: detail,
-                    log_path,
-                });
-            }
-
-            if effective_artifacts.qmp_socket_path.exists()
-                && QmpClient::connect(&effective_artifacts.qmp_socket_path)
-                    .await
-                    .is_ok()
+        let child = if let Some(resume_path) = effective_artifacts.hibernate_resume_path.clone() {
+            match self
+                .try_instant_resume(config, &effective_artifacts, &caps, &log_path)
+                .await
             {
-                break;
+                Ok(resumed_child) => {
+                    if let Some(inst_dir) = resume_path.parent() {
+                        crate::hibernate::clear_hibernate_state(inst_dir).await;
+                    }
+                    info!(instance_id = %config.id, "QEMU Instant Resume completed cleanly");
+                    resumed_child
+                }
+                Err(err) => {
+                    warn!(
+                        instance_id = %config.id,
+                        %err,
+                        "Instant Resume state could not be restored; clearing state and falling back to cold boot"
+                    );
+                    if let Some(inst_dir) = resume_path.parent() {
+                        crate::hibernate::clear_hibernate_state(inst_dir).await;
+                    }
+                    effective_artifacts.hibernate_resume_path = None;
+                    self.spawn_and_wait_qmp(config, &effective_artifacts, &caps, &log_path)
+                        .await?
+                }
             }
-
-            if Instant::now() >= deadline {
-                let _ = child.kill().await;
-                return Err(HypervisorError::StartupTimeout { log_path });
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
+        } else {
+            self.spawn_and_wait_qmp(config, &effective_artifacts, &caps, &log_path)
+                .await?
+        };
 
         let mut map = self.running.lock().await;
         map.insert(
@@ -301,6 +341,97 @@ impl HypervisorBackend for QemuBackend {
     async fn pid(&self, instance_id: Uuid) -> Option<u32> {
         let map = self.running.lock().await;
         map.get(&instance_id).and_then(|vm| vm.child.id())
+    }
+
+    async fn hibernate(
+        &self,
+        instance_id: Uuid,
+        target_state_path: &Path,
+    ) -> Result<(), HypervisorError> {
+        let socket = {
+            let map = self.running.lock().await;
+            map.get(&instance_id)
+                .map(|vm| vm.qmp_socket.clone())
+                .ok_or(HypervisorError::NotRunning(instance_id))?
+        };
+        if let Some(parent) = target_state_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut qmp = QmpClient::connect(&socket).await?;
+        qmp.pause().await?;
+        if let Err(err) = qmp.migrate_to_file(target_state_path).await {
+            let _ = tokio::fs::remove_file(target_state_path).await;
+            let _ = qmp.resume().await;
+            return Err(HypervisorError::Qmp(err));
+        }
+
+        // Migration succeeded cleanly — gracefully terminate QEMU while preserving userdata & vmstate
+        let _ = qmp.quit().await;
+        let vm_opt = self.running.lock().await.remove(&instance_id);
+        if let Some(mut vm) = vm_opt {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if vm.child.try_wait()?.is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(80)).await;
+            }
+            if vm.child.try_wait()?.is_none() {
+                let _ = vm.child.kill().await;
+                let _ = vm.child.wait().await;
+            }
+            let _ = tokio::fs::remove_file(&vm.qmp_socket).await;
+            if let Some(vnc) = &vm.vnc_socket {
+                let _ = tokio::fs::remove_file(vnc).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_live_webcam(
+        &self,
+        instance_id: Uuid,
+        webcam_usb: Option<(u16, u16)>,
+    ) -> Result<(), HypervisorError> {
+        let Some(socket) = ({
+            let map = self.running.lock().await;
+            map.get(&instance_id).map(|vm| vm.qmp_socket.clone())
+        }) else {
+            return Ok(());
+        };
+        let mut qmp = QmpClient::connect(&socket).await?;
+        let _ = qmp.unplug_usb_webcam().await;
+        if let Some((vid, pid)) = webcam_usb {
+            qmp.hotplug_usb_webcam(vid, pid).await?;
+        }
+        Ok(())
+    }
+}
+
+impl QemuBackend {
+    async fn try_instant_resume(
+        &self,
+        config: &InstanceConfig,
+        artifacts: &LaunchArtifacts,
+        caps: &QemuCapabilities,
+        log_path: &Path,
+    ) -> Result<Child, HypervisorError> {
+        let mut child = self
+            .spawn_and_wait_qmp(config, artifacts, caps, log_path)
+            .await?;
+        let resume_res = async {
+            let mut qmp = QmpClient::connect(&artifacts.qmp_socket_path).await?;
+            qmp.wait_incoming_migrate().await?;
+            qmp.resume().await?;
+            Ok::<(), HypervisorError>(())
+        }
+        .await;
+        if let Err(err) = resume_res {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(err);
+        }
+        Ok(child)
     }
 }
 
@@ -712,16 +843,48 @@ fn push_audio_net_fs_args(
         && let Some(driver) = caps.audio_driver
     {
         args.push("-audiodev".into());
-        args.push(format!("{driver},id=snd0"));
+        let audiodev_arg = if driver == "pipewire" {
+            if config.enable_microphone {
+                "pipewire,id=snd0,out.mixing-engine=on,out.frequency=48000,out.channels=2,in.mixing-engine=on,in.frequency=48000,in.channels=1".to_string()
+            } else {
+                "pipewire,id=snd0,out.mixing-engine=on,out.frequency=48000,out.channels=2"
+                    .to_string()
+            }
+        } else {
+            format!("{driver},id=snd0")
+        };
+        args.push(audiodev_arg);
+
         if iso_mode {
             args.push("-device".into());
             args.push("intel-hda".into());
             args.push("-device".into());
-            args.push("hda-duplex,audiodev=snd0".into());
+            args.push(if config.enable_microphone {
+                "hda-duplex,audiodev=snd0".into()
+            } else {
+                "hda-output,audiodev=snd0".into()
+            });
         } else {
             args.push("-device".into());
-            args.push("virtio-sound-pci,audiodev=snd0".into());
+            args.push(if config.enable_microphone {
+                "virtio-sound-pci,audiodev=snd0,streams=2".into()
+            } else {
+                "virtio-sound-pci,audiodev=snd0,streams=1".into()
+            });
         }
+    }
+
+    if let Some((vendor_id, product_id)) = artifacts.webcam_usb
+        && caps.has_usb_host
+    {
+        if !iso_mode {
+            args.push("-device".into());
+            args.push("qemu-xhci".into());
+        }
+        args.push("-device".into());
+        args.push(format!(
+            "usb-host,id=cosmodroid-cam0,vendorid=0x{vendor_id:04x},productid=0x{product_id:04x}"
+        ));
     }
 
     if !iso_mode
@@ -751,6 +914,11 @@ fn push_audio_net_fs_args(
     }
     args.push("-device".into());
     args.push("virtio-net-pci,netdev=net0".into());
+
+    if let Some(resume_path) = &artifacts.hibernate_resume_path {
+        args.push("-incoming".into());
+        args.push(format!("file:{}", resume_path.display()));
+    }
 }
 
 async fn probe_qemu_capabilities(qemu_binary: &str) -> Result<QemuCapabilities, HypervisorError> {
@@ -784,6 +952,7 @@ async fn probe_qemu_capabilities(qemu_binary: &str) -> Result<QemuCapabilities, 
         has_virtio_vga_gl: device_out.contains("\"virtio-vga-gl\""),
         has_venus: gl_dev_out.contains("venus="),
         has_rutabaga: device_out.contains("\"virtio-gpu-rutabaga\""),
+        has_usb_host: device_out.contains("\"usb-host\""),
         audio_driver,
         vhost_vsock_accessible,
     })
@@ -914,6 +1083,8 @@ mod tests {
             adb_host_port: None,
             virtiofs_socket_path: Some(PathBuf::from("/run/cosmodroid/fs-1.sock")),
             passt_socket_path: None,
+            hibernate_resume_path: None,
+            webcam_usb: None,
             resolved_gpu: gpu,
         }
     }
@@ -929,6 +1100,8 @@ mod tests {
         assert!(joined.contains("system.erofs,format=raw,if=virtio,readonly=on"));
         assert!(joined.contains("vhost-vsock-pci,guest-cid=10"));
         assert!(joined.contains("pipewire,id=snd0"));
+        assert!(joined.contains("in.frequency=48000"));
+        assert!(joined.contains("virtio-sound-pci,audiodev=snd0,streams=2"));
         assert!(joined.contains("vhost-user-fs-pci,chardev=charfs0,tag=cosmodroid_share"));
         assert!(joined.contains("dbus,addr=unix:path=/run/cosmodroid/display-1.sock,gl=on"));
         assert!(joined.contains("cosmodroid.brand=asus"));
@@ -1003,6 +1176,7 @@ mod tests {
         assert!(joined.contains("-display gtk,gl=on"));
         assert!(joined.contains("usb-tablet"));
         assert!(joined.contains("intel-hda"));
+        assert!(joined.contains("hda-duplex,audiodev=snd0"));
         assert!(!joined.contains("-kernel"));
     }
 
@@ -1020,6 +1194,7 @@ mod tests {
             has_virtio_vga_gl: false,
             has_venus: false,
             has_rutabaga: false,
+            has_usb_host: false,
             audio_driver: Some("pa"),
             vhost_vsock_accessible: false,
         };
@@ -1070,6 +1245,7 @@ mod tests {
             has_virtio_vga_gl: true,
             has_venus: false,
             has_rutabaga: false,
+            has_usb_host: false,
             audio_driver: None,
             vhost_vsock_accessible: false,
         };
@@ -1081,6 +1257,26 @@ mod tests {
         assert!(joined.contains("-display none"));
         assert!(joined.contains("-vnc unix:/run/cosmodroid/vnc-2.sock,share=force-shared"));
         assert!(joined.contains("user,id=net0,hostfwd=tcp:127.0.0.1:5556-:5555"));
+    }
+
+    #[test]
+    fn qemu_args_support_instant_resume_usb_webcam_and_mic_privacy_toggle() {
+        let mut cfg = InstanceConfig::new_default("Cam & Resume", "bliss-os-16-x86_64", 12);
+        cfg.enable_microphone = false;
+        let mut artifacts = sample_artifacts(GpuBackend::Virgl);
+        artifacts.boot_iso_path = Some(PathBuf::from("/images/Bliss.iso"));
+        artifacts.display_dbus_addr = None;
+        artifacts.vnc_socket_path = Some(PathBuf::from("/run/cosmodroid/vnc-12.sock"));
+        artifacts.webcam_usb = Some((0x046d, 0x0825));
+        artifacts.hibernate_resume_path = Some(PathBuf::from("/instances/1/resume.vmstate"));
+
+        let args = build_qemu_args(&cfg, &artifacts).unwrap();
+        let joined = args.join(" ");
+
+        assert!(joined.contains("hda-output,audiodev=snd0"));
+        assert!(!joined.contains("in.frequency=48000"));
+        assert!(joined.contains("usb-host,id=cosmodroid-cam0,vendorid=0x046d,productid=0x0825"));
+        assert!(joined.contains("-incoming file:/instances/1/resume.vmstate"));
     }
 
     #[tokio::test]

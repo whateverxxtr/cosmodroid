@@ -395,6 +395,183 @@ pub fn sanitize_guest_filename(name: &str) -> String {
     }
 }
 
+/// Active user-facing Android notification extracted from `dumpsys notification --noredact`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestNotificationRecord {
+    pub key: String,
+    pub package_name: String,
+    pub title: String,
+    pub text: String,
+}
+
+/// Polls active user-app notifications inside the running Android guest over ADB.
+pub async fn query_active_notifications(port: u16) -> Vec<GuestNotificationRecord> {
+    let Ok(serial) = ensure_connected(port).await else {
+        return Vec::new();
+    };
+    let Ok(out) = run_adb(
+        &[
+            "-s",
+            &serial,
+            "shell",
+            "dumpsys",
+            "notification",
+            "--noredact",
+        ],
+        ADB_CONNECT_TIMEOUT,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    if !out.success {
+        return Vec::new();
+    }
+    parse_notifications_from_dumpsys(&out.stdout)
+}
+
+/// Parses user-facing notifications from Android 12–15 `dumpsys notification --noredact` output,
+/// filtering out low-level system notifications (`android`, `systemui`, `downloads`, etc.).
+#[must_use]
+pub fn parse_notifications_from_dumpsys(raw: &str) -> Vec<GuestNotificationRecord> {
+    let mut records = Vec::new();
+    let mut current: Option<GuestNotificationRecord> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("NotificationRecord(") {
+            flush_notification_record(&mut current, &mut records);
+            if let Some(pkg) = extract_token_after(trimmed, "pkg=") {
+                let key = extract_token_after(trimmed, "key=")
+                    .map_or_else(|| pkg.clone(), |k| k.trim_end_matches(':').to_string());
+                current = Some(GuestNotificationRecord {
+                    key,
+                    package_name: pkg,
+                    title: String::new(),
+                    text: String::new(),
+                });
+            }
+            continue;
+        }
+        let Some(rec) = current.as_mut() else {
+            continue;
+        };
+        if let Some(val) = trimmed.strip_prefix("android.title=") {
+            if let Some(clean) = clean_dumpsys_extra_value(val) {
+                rec.title = clean;
+            }
+        } else if let Some(val) = trimmed
+            .strip_prefix("android.text=")
+            .or_else(|| trimmed.strip_prefix("android.bigText="))
+            && rec.text.is_empty()
+            && let Some(clean) = clean_dumpsys_extra_value(val)
+        {
+            rec.text = clean;
+        }
+    }
+    flush_notification_record(&mut current, &mut records);
+    records
+}
+
+fn flush_notification_record(
+    current: &mut Option<GuestNotificationRecord>,
+    out: &mut Vec<GuestNotificationRecord>,
+) {
+    let Some(rec) = current.take() else {
+        return;
+    };
+    if is_noisy_system_notification_pkg(&rec.package_name)
+        || (rec.title.is_empty() && rec.text.is_empty())
+    {
+        return;
+    }
+    out.push(rec);
+}
+
+fn is_noisy_system_notification_pkg(pkg: &str) -> bool {
+    matches!(
+        pkg,
+        "android"
+            | "com.android.systemui"
+            | "com.android.providers.downloads"
+            | "com.android.shell"
+            | "com.android.vending"
+            | "com.android.settings"
+    ) || is_android_launcher_package(pkg)
+}
+
+fn extract_token_after(line: &str, prefix: &str) -> Option<String> {
+    let rest = line.split(prefix).nth(1)?;
+    let token = rest
+        .split(|c: char| c.is_whitespace() || c == ')' || c == ',')
+        .next()?
+        .trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+fn clean_dumpsys_extra_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return None;
+    }
+    let unwrapped = if let Some(inner) = trimmed
+        .strip_prefix("String (")
+        .or_else(|| trimmed.strip_prefix("SpannableString ("))
+        .or_else(|| trimmed.strip_prefix("SpannedString ("))
+    {
+        inner.strip_suffix(')').unwrap_or(inner)
+    } else {
+        trimmed
+    };
+    let clean = unwrapped.trim();
+    if clean.is_empty() || clean == "null" || clean.starts_with("String [length=") {
+        None
+    } else {
+        Some(clean.chars().take(200).collect())
+    }
+}
+
+/// Mutes or unmutes Android's media audio stream over ADB (`cmd media_session volume`).
+pub async fn set_guest_audio_mute(port: u16, muted: bool) -> Result<(), (String, String)> {
+    let serial = ensure_connected(port).await?;
+    let level = if muted { "0" } else { "10" };
+    let out = run_adb(
+        &[
+            "-s",
+            &serial,
+            "shell",
+            "cmd",
+            "media_session",
+            "volume",
+            "--stream",
+            "3",
+            "--set",
+            level,
+        ],
+        ADB_CMD_TIMEOUT,
+    )
+    .await?;
+    if out.success {
+        return Ok(());
+    }
+    let fallback = run_adb(
+        &["-s", &serial, "shell", "input", "keyevent", "164"],
+        ADB_CMD_TIMEOUT,
+    )
+    .await?;
+    if fallback.success {
+        return Ok(());
+    }
+    Err((
+        "adb_mute_failed".into(),
+        non_empty_detail(&out.stdout, &out.stderr),
+    ))
+}
+
 /// Ensures `adb` is connected to `127.0.0.1:<port>` and the guest responds as `device`.
 pub async fn ensure_connected(port: u16) -> Result<String, (String, String)> {
     let serial = format!("127.0.0.1:{port}");
@@ -1178,5 +1355,34 @@ package:com.example.mygame
             posix_shell_quote("Türkiye'nin $100 & en iyisi; ğüşıİöç"),
             "'Türkiye'\\''nin $100 & en iyisi; ğüşıİöç'"
         );
+    }
+
+    #[test]
+    fn parses_android_notifications_from_dumpsys_and_filters_system_noise() {
+        let sample = "\
+  NotificationRecord(0x1a2b3c: pkg=android user=UserHandle{0} id=1 tag=null key=0|android|1|null|1000: Notification(channel=USB))
+    extras={
+      android.title=String (USB debugging connected)
+      android.text=String (Tap to turn off)
+    }
+  NotificationRecord(0x4d5e6f: pkg=com.whatsapp user=UserHandle{0} id=42 tag=chat key=0|com.whatsapp|42|chat|10120: Notification(channel=messages))
+    extras={
+      android.title=String (Ahmet)
+      android.text=String (Akşam maça geliyor musun?)
+    }
+  NotificationRecord(0x7a8b9c: pkg=com.discord user=UserHandle{0} id=99 tag=dm key=0|com.discord|99|dm|10125: Notification(channel=dm))
+    extras={
+      android.title=Discord
+      android.text=Yeni sesli sohbet daveti
+    }
+";
+        let records = parse_notifications_from_dumpsys(sample);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].package_name, "com.whatsapp");
+        assert_eq!(records[0].title, "Ahmet");
+        assert_eq!(records[0].text, "Akşam maça geliyor musun?");
+        assert_eq!(records[1].package_name, "com.discord");
+        assert_eq!(records[1].title, "Discord");
+        assert_eq!(records[1].text, "Yeni sesli sohbet daveti");
     }
 }

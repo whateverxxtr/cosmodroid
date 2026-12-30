@@ -116,16 +116,39 @@ fn subtle_engine_status_bar(state: &UiState) -> Option<Element<'_, Message>> {
     }
 
     let rt = state.active_runtime_state();
-    if rt == "stopped" {
+    if rt == "paused" {
+        let wake_btn = if let Some(id) = state.viewport.active_instance_id {
+            widget::button::suggested("Şimdi Uyandır (<1 sn)").on_press(Message::ResumeInstance(id))
+        } else {
+            widget::button::suggested("Şimdi Uyandır").on_press(Message::WarmDefaultEngine)
+        };
         let bar = widget::row::with_capacity(3)
             .push(widget::text::caption(
-                "Android motoru beklemede. Herhangi bir uygulamaya tıkladığında otomatik uyanır.",
+                "Android motoru Eco-Uyku modunda (0% CPU, 0 FPS) — herhangi bir uygulamaya tıkladığında <1 saniyede uyanır.",
             ))
             .push(h_spacer())
-            .push(
-                widget::button::standard("Motoru Arka Planda Hazırla")
-                    .on_press(Message::WarmDefaultEngine),
+            .push(wake_btn)
+            .align_y(Alignment::Center)
+            .spacing(sp.space_s);
+        return Some(cosmic_card(bar));
+    }
+
+    if rt == "stopped" {
+        let (caption, btn_label) = if state.active_has_hibernate_state() {
+            (
+                "Anında Açılış (2 sn) uyku durumu hazır — bir uygulamaya tıkladığında boot beklemeden doğrudan uyanır.",
+                "2 sn'de Uyandır",
             )
+        } else {
+            (
+                "Android motoru beklemede. Herhangi bir uygulamaya tıkladığında otomatik uyanır.",
+                "Motoru Arka Planda Hazırla",
+            )
+        };
+        let bar = widget::row::with_capacity(3)
+            .push(widget::text::caption(caption))
+            .push(h_spacer())
+            .push(widget::button::standard(btn_label).on_press(Message::WarmDefaultEngine))
             .align_y(Alignment::Center)
             .spacing(sp.space_s);
         return Some(cosmic_card(bar));

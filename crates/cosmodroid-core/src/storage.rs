@@ -84,6 +84,18 @@ pub struct GlobalConfig {
     /// an Android app back to the Android home launcher instead of showing the Bliss OS desktop.
     #[serde(default = "default_true")]
     pub hide_android_desktop: bool,
+    /// Enable QEMU RAM state snapshot (`Instant Resume`) for ~2-second restarts when supported.
+    #[serde(default = "default_true")]
+    pub enable_instant_resume: bool,
+    /// Keep the Android engine in low-power Eco-Sleep (paused, 0% CPU) when the window is closed/hidden.
+    #[serde(default = "default_true")]
+    pub background_eco_sleep_on_close: bool,
+    /// Forward Android app notifications natively into COSMIC Desktop (`org.freedesktop.Notifications`).
+    #[serde(default = "default_true")]
+    pub forward_android_notifications: bool,
+    /// Register a `StatusNotifierItem` icon in COSMIC's top panel Status Area for quick wake/sleep.
+    #[serde(default = "default_true")]
+    pub enable_system_tray: bool,
     /// Accumulated active playtime in seconds per Android package name.
     #[serde(default)]
     pub app_playtime_secs: BTreeMap<String, u64>,
@@ -113,6 +125,10 @@ impl Default for GlobalConfig {
             auto_start_engine_on_launch: true,
             show_raw_boot_screen: false,
             hide_android_desktop: true,
+            enable_instant_resume: true,
+            background_eco_sleep_on_close: true,
+            forward_android_notifications: true,
+            enable_system_tray: true,
             app_playtime_secs: BTreeMap::new(),
             recent_apps: Vec::new(),
         }

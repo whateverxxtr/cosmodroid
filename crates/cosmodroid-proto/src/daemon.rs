@@ -30,6 +30,7 @@ pub enum DaemonPayload {
 
 /// Compact runtime summary of a configured Android VM instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct InstanceSummary {
     pub id: String,
     pub name: String,
@@ -57,6 +58,31 @@ pub struct InstanceSummary {
     pub boot_completed: bool,
     #[serde(default)]
     pub foreground_package: Option<String>,
+    #[serde(default)]
+    pub has_hibernate_state: bool,
+    #[serde(default)]
+    pub enable_microphone: bool,
+    #[serde(default)]
+    pub webcam_device: Option<String>,
+}
+
+/// Detected host Linux V4L2 / USB webcam candidate for Android camera passthrough.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostWebcamInfo {
+    pub device_path: String,
+    pub name: String,
+    pub usb_id: Option<String>,
+    pub vendor_id: Option<u16>,
+    pub product_id: Option<u16>,
+}
+
+/// Summary of host audio, microphone, webcam, and desktop tray bridge status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostMediaDevicesInfo {
+    pub webcams: Vec<HostWebcamInfo>,
+    pub audio_backend: String,
+    pub microphone_available: bool,
+    pub tray_registered: bool,
 }
 
 /// Compact search result card returned to the COSMIC Store UI.
@@ -425,6 +451,23 @@ pub enum DaemonRequest {
         instance_id: String,
         host_path: String,
     },
+    HibernateInstance {
+        instance_id: String,
+    },
+    ClearHibernateState {
+        instance_id: String,
+    },
+    SetGuestAudioMute {
+        instance_id: String,
+        muted: bool,
+    },
+    ListHostMediaDevices,
+    SetInstanceMediaDevices {
+        instance_id: String,
+        enable_audio: bool,
+        enable_microphone: bool,
+        webcam_device: Option<String>,
+    },
     GetPlayAuthStatus,
     AuthenticatePlayAnonymous {
         dispenser_url: Option<String>,
@@ -647,6 +690,14 @@ pub enum DaemonResponse {
     SupportBundleExported {
         summary: SupportBundleInfo,
     },
+    HibernateResult {
+        instance_id: String,
+        mode: String,
+        message: String,
+    },
+    HostMediaDevices {
+        info: HostMediaDevicesInfo,
+    },
     Ok,
     Error {
         code: String,
@@ -679,6 +730,10 @@ pub enum DaemonEvent {
         package_name: String,
         title: String,
         body: String,
+    },
+    NotificationActionClicked {
+        instance_id: String,
+        package_name: String,
     },
     ForegroundPackageChanged {
         instance_id: String,

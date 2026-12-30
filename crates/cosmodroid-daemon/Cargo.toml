@@ -26,6 +26,7 @@ cosmodroid-input.workspace = true
 cosmodroid-proto.workspace = true
 cosmodroid-store.workspace = true
 cosmodroid-updater.workspace = true
+futures-util.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-vsock.workspace = true

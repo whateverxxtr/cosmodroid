@@ -6,6 +6,7 @@ pub mod display_bridge;
 mod keymapper_tasks;
 mod multi_instance_tasks;
 mod release_tasks;
+mod stage3_tasks;
 pub mod state;
 mod store_tasks;
 mod viewport_tasks;

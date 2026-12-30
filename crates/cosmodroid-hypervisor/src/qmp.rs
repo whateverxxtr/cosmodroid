@@ -47,6 +47,14 @@ pub struct QmpStatus {
     pub status: String,
 }
 
+/// Subset of QEMU `query-migrate` response fields used for Instant Resume state save/load.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct QmpMigrateStatus {
+    pub status: String,
+    #[serde(default, rename = "error-desc")]
+    pub error_desc: Option<String>,
+}
+
 /// Connected `QMP` client bound to a QEMU control socket.
 pub struct QmpClient {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
@@ -133,6 +141,12 @@ impl QmpClient {
         Ok(serde_json::from_value(val)?)
     }
 
+    /// Queries the current VM migration status (`active`, `completed`, `failed`, `none`).
+    pub async fn query_migrate(&mut self) -> Result<QmpMigrateStatus, QmpError> {
+        let val = self.execute("query-migrate", None).await?;
+        Ok(serde_json::from_value(val)?)
+    }
+
     /// Pauses VM vCPU execution (used by Eco-Mode).
     pub async fn pause(&mut self) -> Result<(), QmpError> {
         let _ = self.execute("stop", None).await?;
@@ -142,6 +156,88 @@ impl QmpClient {
     /// Resumes paused VM vCPU execution.
     pub async fn resume(&mut self) -> Result<(), QmpError> {
         let _ = self.execute("cont", None).await?;
+        Ok(())
+    }
+
+    /// Saves the paused VM's live RAM & device state to `path` via QEMU's native `file:` URI
+    /// (`Instant Resume` hibernate) and waits until migration completes or fails.
+    pub async fn migrate_to_file(&mut self, path: &Path) -> Result<(), QmpError> {
+        let uri = format!("file:{}", path.display());
+        let _ = self.execute("migrate", Some(json!({ "uri": uri }))).await?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            let st = self.query_migrate().await?;
+            match st.status.as_str() {
+                "completed" => return Ok(()),
+                "failed" | "cancelled" => {
+                    return Err(QmpError::CommandFailed {
+                        class: "MigrateFailed".into(),
+                        desc: st.error_desc.unwrap_or_else(|| {
+                            format!("migration ended with status {}", st.status)
+                        }),
+                    });
+                }
+                _ => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(QmpError::Timeout);
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+        }
+    }
+
+    /// Waits for an `-incoming file:...` Instant Resume migration to finish before calling `cont`.
+    pub async fn wait_incoming_migrate(&mut self) -> Result<(), QmpError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let st = self.query_migrate().await?;
+            match st.status.as_str() {
+                "completed" | "none" => return Ok(()),
+                "failed" | "cancelled" => {
+                    return Err(QmpError::CommandFailed {
+                        class: "IncomingMigrateFailed".into(),
+                        desc: st
+                            .error_desc
+                            .unwrap_or_else(|| format!("incoming load ended with {}", st.status)),
+                    });
+                }
+                _ => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(QmpError::Timeout);
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+            }
+        }
+    }
+
+    /// Live-attaches a Linux USB UVC webcam (`usb-host`) to a running QEMU VM.
+    pub async fn hotplug_usb_webcam(
+        &mut self,
+        vendor_id: u16,
+        product_id: u16,
+    ) -> Result<(), QmpError> {
+        let _ = self
+            .execute(
+                "device_add",
+                Some(json!({
+                    "driver": "usb-host",
+                    "id": "cosmodroid-cam0",
+                    "vendorid": vendor_id,
+                    "productid": product_id,
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Detaches any previously hot-plugged `cosmodroid-cam0` USB webcam from a running QEMU VM.
+    pub async fn unplug_usb_webcam(&mut self) -> Result<(), QmpError> {
+        let _ = self
+            .execute("device_del", Some(json!({ "id": "cosmodroid-cam0" })))
+            .await?;
         Ok(())
     }
 
@@ -192,6 +288,7 @@ mod tests {
                 .unwrap();
 
             let mut running = true;
+            let mut migrate_polls = 0u8;
             let mut line = String::new();
             while reader.read_line(&mut line).await.unwrap() > 0 {
                 let cmd: Value = serde_json::from_str(&line).unwrap();
@@ -199,8 +296,25 @@ mod tests {
 
                 let name = cmd["execute"].as_str().unwrap();
                 match name {
-                    "qmp_capabilities" => {
+                    "qmp_capabilities" | "device_add" | "device_del" => {
                         write_half.write_all(b"{\"return\":{}}\n").await.unwrap();
+                    }
+                    "migrate" => {
+                        migrate_polls = 0;
+                        write_half.write_all(b"{\"return\":{}}\n").await.unwrap();
+                    }
+                    "query-migrate" => {
+                        migrate_polls += 1;
+                        let st = if migrate_polls == 1 {
+                            "active"
+                        } else {
+                            "completed"
+                        };
+                        let reply = json!({ "return": { "status": st } });
+                        write_half
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .unwrap();
                     }
                     "query-status" => {
                         // Emit an unsolicited async event right before the real reply
@@ -246,6 +360,13 @@ mod tests {
         let paused = client.query_status().await.unwrap();
         assert!(!paused.running);
         assert_eq!(paused.status, "paused");
+
+        client
+            .migrate_to_file(Path::new("/tmp/test-resume.vmstate"))
+            .await
+            .unwrap();
+        client.hotplug_usb_webcam(0x046d, 0x0825).await.unwrap();
+        client.unplug_usb_webcam().await.unwrap();
 
         client.resume().await.unwrap();
         let resumed = client.query_status().await.unwrap();

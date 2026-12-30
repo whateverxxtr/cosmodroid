@@ -1062,7 +1062,7 @@ impl CosmoDroidApp {
         self.activate_section(crate::state::AppSection::Instances);
         self.attach_vnc_if_available(instance_id);
 
-        let rt_state = self.state.runtime_state_for(instance_id);
+        let rt_state = self.state.runtime_state_for(instance_id).to_string();
         let ready = self.state.active_boot_completed()
             || self.state.viewport.reveal_raw_viewport
             || self.state.global_config.show_raw_boot_screen;
@@ -1071,13 +1071,15 @@ impl CosmoDroidApp {
             self.state.viewport.pending_launch_package = Some(package_name);
             self.state.viewport.boot_completed = false;
             self.state.viewport.boot_started_at = Some(std::time::Instant::now());
-            self.state.last_toast = Some(format!(
-                "Motor başlatılıyor — '{label}' hazır olur olmaz açılacak."
-            ));
+            self.state.last_toast = Some(if self.state.active_has_hibernate_state() {
+                format!("Anında Açılış (2 sn) — '{label}' uyandırılıyor...")
+            } else {
+                format!("Motor başlatılıyor — '{label}' hazır olur olmaz açılacak.")
+            });
             return self.spawn_silent_engine_start(instance_id);
         }
 
-        if !ready {
+        if !ready && rt_state != "paused" {
             self.state.viewport.pending_launch_package = Some(package_name);
             self.state.last_toast = Some(format!(
                 "Android motoru hazırlanıyor — '{label}' hazır olur olmaz açılacak."
@@ -1085,8 +1087,13 @@ impl CosmoDroidApp {
             return Task::none();
         }
 
+        let waking_from_sleep = rt_state == "paused";
         self.state.viewport.pending_launch_package = None;
-        self.state.last_toast = Some(format!("'{label}' başlatılıyor..."));
+        self.state.last_toast = Some(if waking_from_sleep {
+            format!("Eco-Uykudan uyandırılıyor — '{label}' açılıyor...")
+        } else {
+            format!("'{label}' başlatılıyor...")
+        });
         let socket = self.paths.daemon_socket();
         let pkg_reply = package_name.clone();
         let launch_task = Task::perform(
@@ -1094,6 +1101,14 @@ impl CosmoDroidApp {
                 let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
                     .await
                     .map_err(|e| format!("cosmodroid-daemon bağlantısı yok: {e}"))?;
+                if waking_from_sleep {
+                    let _ = client
+                        .call(DaemonRequest::ResumeInstance {
+                            instance_id: instance_id.to_string(),
+                        })
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
                 match client
                     .call(DaemonRequest::LaunchApp {
                         instance_id: instance_id.to_string(),

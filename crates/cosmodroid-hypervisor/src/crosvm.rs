@@ -396,6 +396,8 @@ mod tests {
             adb_host_port: None,
             virtiofs_socket_path: Some(PathBuf::from("/run/cosmodroid/fs.sock")),
             passt_socket_path: None,
+            hibernate_resume_path: None,
+            webcam_usb: None,
             resolved_gpu: gpu,
         }
     }

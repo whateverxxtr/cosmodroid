@@ -4,13 +4,14 @@
 pub mod crosvm;
 pub mod disk;
 pub mod gpu;
+pub mod hibernate;
 pub mod qemu;
 pub mod qmp;
 pub mod snapshots;
 pub mod telemetry;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -22,8 +23,13 @@ use uuid::Uuid;
 pub use crosvm::{CrosvmBackend, build_crosvm_args};
 pub use disk::{Qcow2DiskInfo, clone_userdata_cow, ensure_userdata_disk, inspect_disk};
 pub use gpu::{fallback_chain_for, resolve_gpu_backend};
+pub use hibernate::{
+    HIBERNATE_META_FILE, HIBERNATE_STATE_FILE, HibernateMetadata, clear_hibernate_state,
+    compute_vm_fingerprint, has_hibernate_state, valid_hibernate_state_path,
+    write_hibernate_metadata,
+};
 pub use qemu::{QemuBackend, build_qemu_args};
-pub use qmp::{QmpClient, QmpError, QmpStatus};
+pub use qmp::{QmpClient, QmpError, QmpMigrateStatus, QmpStatus};
 pub use snapshots::{
     create_snapshot, delete_snapshot, list_snapshots, restore_snapshot, validate_snapshot_name,
 };
@@ -101,6 +107,10 @@ pub struct LaunchArtifacts {
     pub adb_host_port: Option<u16>,
     pub virtiofs_socket_path: Option<PathBuf>,
     pub passt_socket_path: Option<PathBuf>,
+    /// Optional validated Instant Resume RAM state file (`resume.vmstate`) to load via `-incoming`.
+    pub hibernate_resume_path: Option<PathBuf>,
+    /// Optional host USB UVC webcam `(vendor_id, product_id)` passed via `usb-host`.
+    pub webcam_usb: Option<(u16, u16)>,
     pub resolved_gpu: GpuBackend,
 }
 
@@ -133,6 +143,25 @@ pub trait HypervisorBackend: Send + Sync {
     /// Returns the host OS process ID for a running/paused VM (used for `/proc/<pid>` telemetry).
     async fn pid(&self, _instance_id: Uuid) -> Option<u32> {
         None
+    }
+
+    /// Suspends the VM's live RAM/device state to `target_state_path` and exits cleanly for
+    /// 2–3 second Instant Resume on the next launch.
+    async fn hibernate(
+        &self,
+        _instance_id: Uuid,
+        _target_state_path: &Path,
+    ) -> Result<(), HypervisorError> {
+        Err(HypervisorError::NotImplemented(self.kind()))
+    }
+
+    /// Live hot-plugs or unplugs a USB UVC webcam on a running VM without rebooting.
+    async fn set_live_webcam(
+        &self,
+        _instance_id: Uuid,
+        _webcam_usb: Option<(u16, u16)>,
+    ) -> Result<(), HypervisorError> {
+        Ok(())
     }
 }
 
@@ -253,5 +282,44 @@ impl HypervisorBackend for MultiHypervisorBackend {
             return Some(pid);
         }
         self.crosvm.pid(instance_id).await
+    }
+
+    async fn hibernate(
+        &self,
+        instance_id: Uuid,
+        target_state_path: &Path,
+    ) -> Result<(), HypervisorError> {
+        let kind = self
+            .active_engines
+            .lock()
+            .await
+            .get(&instance_id)
+            .copied()
+            .unwrap_or(HypervisorKind::Qemu);
+        let res = self
+            .backend_for(kind)
+            .hibernate(instance_id, target_state_path)
+            .await;
+        if res.is_ok() {
+            self.active_engines.lock().await.remove(&instance_id);
+        }
+        res
+    }
+
+    async fn set_live_webcam(
+        &self,
+        instance_id: Uuid,
+        webcam_usb: Option<(u16, u16)>,
+    ) -> Result<(), HypervisorError> {
+        let kind = self
+            .active_engines
+            .lock()
+            .await
+            .get(&instance_id)
+            .copied()
+            .unwrap_or(HypervisorKind::Qemu);
+        self.backend_for(kind)
+            .set_live_webcam(instance_id, webcam_usb)
+            .await
     }
 }

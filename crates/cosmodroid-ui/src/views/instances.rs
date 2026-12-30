@@ -251,11 +251,12 @@ fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
 
 fn build_collapsed_side_rail<'a>() -> Element<'a, Message> {
     let sp = cosmic::theme::spacing();
-    let rail = widget::column::with_capacity(7)
+    let rail = widget::column::with_capacity(8)
         .push(widget::button::standard("«").on_press(Message::ToggleViewportToolbar))
         .push(widget::button::standard("⊞").on_press(Message::FitGuestDisplay))
         .push(widget::button::standard("↻").on_press(Message::ToggleOrientation))
         .push(widget::button::standard("P").on_press(Message::PasteHostClipboard))
+        .push(widget::button::standard("☾").on_press(Message::HibernateActiveEngine))
         .push(v_spacer())
         .push(widget::button::standard("←").on_press(Message::AndroidNavBack))
         .push(widget::button::standard("⌂").on_press(Message::JumpToLibrary))
@@ -300,7 +301,7 @@ fn build_expanded_side_toolbar(state: &UiState) -> Element<'_, Message> {
         ))
     };
 
-    let col = widget::column::with_capacity(14)
+    let col = widget::column::with_capacity(15)
         .push(widget::button::text("Daralt »").on_press(Message::ToggleViewportToolbar))
         .push(widget::button::suggested("Ekrana Sığdır").on_press(Message::FitGuestDisplay))
         .push(
@@ -319,6 +320,14 @@ fn build_expanded_side_toolbar(state: &UiState) -> Element<'_, Message> {
                 "Sessiz"
             })
             .on_press(Message::ToggleMute),
+        )
+        .push(
+            widget::button::standard(if state.hibernating_engine {
+                "Uyutuluyor..."
+            } else {
+                "Uyku (2 sn)"
+            })
+            .on_press(Message::HibernateActiveEngine),
         )
         .push(
             widget::button::standard(if state.viewport.show_fps_hud {

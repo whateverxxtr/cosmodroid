@@ -5,11 +5,14 @@ pub mod client;
 pub mod guest_client;
 mod guest_ops;
 mod input_ops;
+pub mod media_hw;
 mod multi_instance_ops;
 pub mod notifications;
 mod overlay_ops;
 mod release_ops;
+mod stage3_ops;
 mod store_ops;
+pub mod tray;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -74,6 +77,11 @@ pub struct Orchestrator {
     sync_sequence: AtomicU64,
     foreground_packages: Arc<Mutex<HashMap<Uuid, String>>>,
     foreground_probe_in_flight: Arc<Mutex<HashSet<Uuid>>>,
+    seen_notifications: Arc<Mutex<HashMap<Uuid, HashSet<String>>>>,
+    notif_probe_in_flight: Arc<Mutex<HashSet<Uuid>>>,
+    notif_last_poll: Arc<Mutex<HashMap<Uuid, Instant>>>,
+    notification_targets: Arc<Mutex<HashMap<u32, (Uuid, String)>>>,
+    tray: tray::TrayHandle,
     prev_cpu_samples: Mutex<HashMap<Uuid, (u64, Instant)>>,
     boot_ready_instances: Arc<Mutex<HashSet<Uuid>>>,
     boot_probe_in_flight: Arc<Mutex<HashSet<Uuid>>>,
@@ -94,6 +102,7 @@ impl Orchestrator {
         paths.ensure_all()?;
         let repo = ConfigRepository::new(paths.clone());
         let global = repo.load_global_config().unwrap_or_default();
+        let enable_tray = global.enable_system_tray;
         let images = HttpImageManager::new(paths.clone())?;
         let auth_store = PlayAuthStore::in_config_dir(&paths.config_dir);
         let saved_session = auth_store.load().ok().flatten();
@@ -111,14 +120,20 @@ impl Orchestrator {
             Some(paths.store_cache_dir()),
         )?;
         let host_report = run_diagnostics();
-        Ok(Self::with_components(
+        let mut orch = Self::with_components(
             paths,
             repo,
             Arc::new(MultiHypervisorBackend::default()),
             images,
             host_report,
         )
-        .with_store(store))
+        .with_store(store);
+        orch.tray = tray::TrayHandle::spawn_if_enabled(enable_tray);
+        notifications::spawn_notification_action_listener(
+            Arc::clone(&orch.notification_targets),
+            orch.events.clone(),
+        );
+        Ok(orch)
     }
 
     /// Constructs an [`Orchestrator`] with injected dependencies (useful for testing or
@@ -150,6 +165,11 @@ impl Orchestrator {
             sync_sequence: AtomicU64::new(0),
             foreground_packages: Arc::new(Mutex::new(HashMap::new())),
             foreground_probe_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            seen_notifications: Arc::new(Mutex::new(HashMap::new())),
+            notif_probe_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            notif_last_poll: Arc::new(Mutex::new(HashMap::new())),
+            notification_targets: Arc::new(Mutex::new(HashMap::new())),
+            tray: tray::TrayHandle::default(),
             prev_cpu_samples: Mutex::new(HashMap::new()),
             boot_ready_instances: Arc::new(Mutex::new(HashSet::new())),
             boot_probe_in_flight: Arc::new(Mutex::new(HashSet::new())),
@@ -398,6 +418,30 @@ impl Orchestrator {
 
     async fn handle_store_or_play_request(&self, request: DaemonRequest) -> DaemonResponse {
         match request {
+            DaemonRequest::HibernateInstance { instance_id } => {
+                self.handle_hibernate_instance(&instance_id).await
+            }
+            DaemonRequest::ClearHibernateState { instance_id } => {
+                self.handle_clear_hibernate_state(&instance_id).await
+            }
+            DaemonRequest::SetGuestAudioMute { instance_id, muted } => {
+                self.handle_set_guest_audio_mute(&instance_id, muted).await
+            }
+            DaemonRequest::ListHostMediaDevices => self.handle_list_host_media_devices().await,
+            DaemonRequest::SetInstanceMediaDevices {
+                instance_id,
+                enable_audio,
+                enable_microphone,
+                webcam_device,
+            } => {
+                self.handle_set_instance_media_devices(
+                    &instance_id,
+                    enable_audio,
+                    enable_microphone,
+                    webcam_device,
+                )
+                .await
+            }
             DaemonRequest::SearchStore { query, limit } => {
                 self.handle_search_store(&query, limit).await
             }
@@ -495,6 +539,10 @@ impl Orchestrator {
             summary.boot_completed = self.check_or_spawn_boot_probe(&inst, state).await;
             summary.foreground_package = self
                 .read_or_spawn_foreground_probe(&inst, summary.boot_completed)
+                .await;
+            summary.has_hibernate_state =
+                cosmodroid_hypervisor::has_hibernate_state(&self.paths.instance_dir(inst.id));
+            self.read_or_spawn_notification_probe(&inst, summary.boot_completed)
                 .await;
             items.push(summary);
         }
@@ -718,6 +766,13 @@ impl Orchestrator {
             .map(|(rec, path)| OverlayMount { id: rec.id, path })
             .collect();
 
+        let (hibernate_resume_path, webcam_usb) = self.resolve_stage3_launch_extras(
+            uuid,
+            &config,
+            boot_files.boot_iso_path.is_some(),
+            resolved_gpu,
+        );
+
         let artifacts = LaunchArtifacts {
             kernel_path: boot_files.kernel_path,
             initrd_path: boot_files.initrd_path,
@@ -732,6 +787,8 @@ impl Orchestrator {
             adb_host_port: Some(crate::adb_bridge::adb_port_for_cid(config.vsock_cid)),
             virtiofs_socket_path: None,
             passt_socket_path: None,
+            hibernate_resume_path,
+            webcam_usb,
             resolved_gpu,
         };
 
@@ -739,6 +796,7 @@ impl Orchestrator {
         self.broadcast_state(uuid, "starting");
         match self.hypervisor.start(&config, &artifacts).await {
             Ok(()) => {
+                self.tray.set_status_text("Android Motoru Aktif").await;
                 self.broadcast_state(uuid, "running");
                 self.check_and_emit_budget_warning().await;
                 DaemonResponse::InstanceDisplayReady {
@@ -754,6 +812,29 @@ impl Orchestrator {
                 }
             }
         }
+    }
+
+    fn resolve_stage3_launch_extras(
+        &self,
+        uuid: Uuid,
+        config: &InstanceConfig,
+        iso_mode: bool,
+        resolved_gpu: cosmodroid_core::GpuBackend,
+    ) -> (Option<PathBuf>, Option<(u16, u16)>) {
+        let global_cfg = self.repo.load_global_config().unwrap_or_default();
+        let inst_dir = self.paths.instance_dir(uuid);
+        let hibernate_resume_path = if global_cfg.enable_instant_resume {
+            let expected_fp =
+                cosmodroid_hypervisor::compute_vm_fingerprint(config, iso_mode, resolved_gpu);
+            cosmodroid_hypervisor::valid_hibernate_state_path(&inst_dir, &expected_fp)
+        } else {
+            None
+        };
+        let webcam_usb = config.webcam_device.as_deref().and_then(|sel| {
+            let cams = media_hw::enumerate_v4l2_webcams();
+            media_hw::resolve_webcam_usb_id(sel, &cams)
+        });
+        (hibernate_resume_path, webcam_usb)
     }
 
     fn resolve_display_endpoints(&self, uuid: Uuid) -> (Option<String>, Option<PathBuf>, String) {
@@ -788,6 +869,9 @@ impl Orchestrator {
         match self.hypervisor.stop(uuid).await {
             Ok(()) => {
                 self.boot_ready_instances.lock().await.remove(&uuid);
+                self.seen_notifications.lock().await.remove(&uuid);
+                self.notif_last_poll.lock().await.remove(&uuid);
+                self.tray.set_status_text("Android Motoru Beklemede").await;
                 self.broadcast_state(uuid, "stopped");
                 DaemonResponse::Ok
             }
@@ -804,6 +888,7 @@ impl Orchestrator {
         };
         match self.hypervisor.pause(uuid).await {
             Ok(()) => {
+                self.tray.set_status_text("Eco-Uyku (0 FPS)").await;
                 self.broadcast_state(uuid, "paused");
                 DaemonResponse::Ok
             }
@@ -820,6 +905,7 @@ impl Orchestrator {
         };
         match self.hypervisor.resume(uuid).await {
             Ok(()) => {
+                self.tray.set_status_text("Android Motoru Aktif").await;
                 self.broadcast_state(uuid, "running");
                 DaemonResponse::Ok
             }
@@ -1009,6 +1095,9 @@ fn to_summary(inst: &InstanceConfig, state: InstanceState, report: &HostReport) 
         eco_target_fps: inst.eco_mode.target_fps,
         boot_completed: false,
         foreground_package: None,
+        has_hibernate_state: false,
+        enable_microphone: inst.enable_microphone,
+        webcam_device: inst.webcam_device.clone(),
     }
 }
 

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-30
+
+### Added — Stage 3: 2-Second VM Instant Resume, Background Eco-Sleep & COSMIC Tray, Live Android Notifications, PipeWire Duplex Mic & V4L2 USB Webcam
+- **2-Second VM Instant Resume & Eco-Sleep Fallback (`cosmodroid-hypervisor`, `cosmodroid-daemon`, `cosmodroid-ui`)**:
+  - Added QEMU QMP disk hibernation (`migrate file:resume.vmstate`) paired with hardware-fingerprinted metadata (`resume.meta.ron`) and `-incoming file:` + `wait_incoming_migrate` + `resume` on next launch, with automatic cold-boot fallback if hardware/config changes or a restore fails.
+  - Added automatic `<100 ms` QMP `stop`/`cont` Eco-Sleep (`InstanceState::Paused`, 0% CPU / 0 FPS) fallback whenever an active VirGL/Venus GPU driver carries a QEMU disk-migration blocker, plus 1-click **`Uyku (2 sn)`**, **`2 sn Uyandır`**, **`Uyku Sil`** controls in the header, side rail, and Settings.
+- **Background Eco-Sleep & Native COSMIC System Tray (`cosmodroid-daemon::tray`, `cosmodroid-ui::stage3_tasks`)**:
+  - Implemented a zero-dependency pure safe-Rust `org.kde.StatusNotifierItem` D-Bus service over `zbus` registering with `org.kde.StatusNotifierWatcher` in COSMIC's top Status Area, showing live engine status (`Aktif`, `Eco-Uyku`, `2 sn Hazır`) and bringing CosmoDroid back on click.
+  - Added automatic focus-loss Eco-Sleep / focus-gain instant wake and background Eco-Sleep on window close (`background_eco_sleep_on_close = true`) so closing or minimizing the UI keeps apps ready at ~0% CPU.
+- **Live Android -> COSMIC Desktop Notification Bridge & Notification Drawer (`cosmodroid-daemon::notifications`, `cosmodroid-daemon::adb_bridge`, `cosmodroid-ui`)**:
+  - Added non-blocking background `dumpsys notification --noredact` polling that suppresses boot-time backlog noise, extracts real cached app PNG icons, and forwards new Android notifications to `org.freedesktop.Notifications` with clickable **`CosmoDroid'da Aç`** actions (`ActionInvoked` D-Bus listener -> jumps straight to that app's tab).
+  - Added a header **`Bildirim (N)`** button and COSMIC Context Drawer (`ContextPage::Notifications`) listing recent guest notifications with 1-click app opening and clear controls.
+- **PipeWire 48 kHz Duplex Microphone, Live Audio Mute & V4L2 USB Webcam Passthrough (`cosmodroid-daemon::media_hw`, `cosmodroid-hypervisor::qemu`, `cosmodroid-ui::views::settings`)**:
+  - Upgraded QEMU audio args to 48 kHz PipeWire duplex (`out` stereo + `in` mono) with a per-instance privacy toggle (`enable_microphone`) switching cleanly between `hda-duplex` and output-only `hda-output`.
+  - Connected the live **`Ses Açık / Sessiz`** toggle to real `DaemonRequest::SetGuestAudioMute` (host `pactl` per-VM-PID sink-input mute + ADB guest media mute fallback).
+  - Added a pure safe-Rust `/sys/class/video4linux` USB UVC webcam scanner (`enumerate_v4l2_webcams`), `qemu-xhci` + `usb-host` passthrough, live QMP `device_add`/`device_del` webcam hot-plugging, and a **Ses, Mikrofon, Kamera & COSMIC Sistem Tepsisi** settings card with **`Donanımı Tara`**.
+
 ## [1.3.0] - 2026-12-30
 
 ### Added — Stage 2: BlueStacks-Style App Tabs, Zero Android Desktop, Dynamic `wm size`, Turkish IME & Drag-and-Drop Bridge

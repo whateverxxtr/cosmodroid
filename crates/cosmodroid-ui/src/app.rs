@@ -21,8 +21,9 @@ use cosmodroid_input::{
 };
 use cosmodroid_proto::{
     AppUpdateAppliedInfo, AppUpdateCheckInfo, AppUpdateInfo, DaemonEvent, DaemonRequest,
-    DaemonResponse, InstalledAppInfo, InstanceSummary, InstanceTelemetry, OverlaySummary,
-    ResourceBudgetInfo, SnapshotSummary, StoreDetailsInfo, StoreSearchSummary, SyncStatusInfo,
+    DaemonResponse, HostMediaDevicesInfo, InstalledAppInfo, InstanceSummary, InstanceTelemetry,
+    OverlaySummary, ResourceBudgetInfo, SnapshotSummary, StoreDetailsInfo, StoreSearchSummary,
+    SyncStatusInfo,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -96,10 +97,24 @@ pub enum Message {
     GuestTextSent(Result<(), String>),
     PasteHostClipboard,
     WindowResized(u32, u32),
+    WindowFocusChanged(bool),
+    WindowCloseRequested,
     FileHoveredOverWindow(bool),
     FilesDroppedOnWindow(Vec<PathBuf>),
     GuestFilePushed(Result<String, String>),
     OpenRawAndroidDesktop,
+    GuestAudioMuteResult(Result<(), String>),
+    HibernateActiveEngine,
+    HibernateFinished(Result<String, String>),
+    ClearHibernateState(Uuid),
+    RefreshHostMediaDevices,
+    HostMediaDevicesLoaded(Result<HostMediaDevicesInfo, String>),
+    ToggleActiveAudio(bool),
+    ToggleActiveMicrophone(bool),
+    SelectActiveWebcam(Option<String>),
+    MediaDevicesUpdated(Result<String, String>),
+    OpenNotificationApp(String),
+    ClearNotifications,
     RunDoctor,
     DoctorCompleted(Box<HostReport>),
     RefreshDaemon,
@@ -184,6 +199,10 @@ pub enum Message {
     SetAutoStartEngineOnLaunch(bool),
     SetShowRawBootScreen(bool),
     SetHideAndroidDesktop(bool),
+    SetEnableInstantResume(bool),
+    SetBackgroundEcoSleepOnClose(bool),
+    SetForwardAndroidNotifications(bool),
+    SetEnableSystemTray(bool),
     ToggleOrientation,
     ToggleMute,
     ToggleFpsHud,
@@ -374,6 +393,7 @@ impl cosmic::Application for CosmoDroidApp {
         let mut startup_tasks = vec![
             app.update_title(),
             app.spawn_daemon_poll(),
+            app.spawn_refresh_host_media_devices(),
             app.spawn_fetch_store_icons(featured_icon_jobs),
         ];
         if auto_check_updates {
@@ -407,7 +427,7 @@ impl cosmic::Application for CosmoDroidApp {
     }
 
     fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
-        let mut items: Vec<Element<'_, Self::Message>> = Vec::with_capacity(4);
+        let mut items: Vec<Element<'_, Self::Message>> = Vec::with_capacity(6);
         if let Some(ver) = &self.state.updater.last_applied_version {
             items.push(
                 widget::button::suggested(format!("Yeniden Başlat (v{ver})"))
@@ -439,12 +459,21 @@ impl cosmic::Application for CosmoDroidApp {
                 DaemonConnectionState::Offline(_) => ("Motor: Kapalı", Message::RestartDaemon),
                 DaemonConnectionState::Connected { .. } => {
                     let rt = self.state.active_runtime_state();
-                    if self.state.active_boot_completed() {
+                    if rt == "paused" {
+                        let wake = self
+                            .state
+                            .viewport
+                            .active_instance_id
+                            .map_or(Message::WarmDefaultEngine, Message::ResumeInstance);
+                        ("Motor: Eco-Uyku", wake)
+                    } else if self.state.active_boot_completed() {
                         ("Motor: Hazır", Message::RefreshDaemon)
                     } else if rt == "starting" || rt == "running" {
                         ("Motor: Hazırlanıyor...", Message::RefreshDaemon)
                     } else if self.state.needs_first_launch_image() {
                         ("Kurulum Bekliyor", Message::JumpToLibrary)
+                    } else if self.state.active_has_hibernate_state() {
+                        ("Motor: 2 sn Hazır", Message::WarmDefaultEngine)
                     } else {
                         ("Motor: Beklemede", Message::WarmDefaultEngine)
                     }
@@ -452,6 +481,28 @@ impl cosmic::Application for CosmoDroidApp {
             };
             items.push(widget::button::standard(badge).on_press(action).into());
         }
+        if self.state.active_runtime_state() == "running" && self.state.active_boot_completed() {
+            items.push(
+                widget::button::standard(if self.state.hibernating_engine {
+                    "Uyutuluyor..."
+                } else {
+                    "Uyku"
+                })
+                .on_press(Message::HibernateActiveEngine)
+                .into(),
+            );
+        }
+        let notif_count = self.state.notifications.len();
+        let notif_btn = if notif_count > 0 {
+            widget::button::suggested(format!("Bildirim ({notif_count})"))
+        } else {
+            widget::button::standard("Bildirimler")
+        };
+        items.push(
+            notif_btn
+                .on_press(Message::ToggleContextPage(ContextPage::Notifications))
+                .into(),
+        );
         items.push(
             widget::button::standard("Keymapper")
                 .on_press(Message::ToggleContextPage(ContextPage::KeymapperEditor))
@@ -522,6 +573,11 @@ impl cosmic::Application for CosmoDroidApp {
                 Message::ToggleContextPage(ContextPage::OnboardingWizard),
             )
             .title("CosmoDroid Kurulum Sihirbazı"),
+            ContextPage::Notifications => widget::context_drawer(
+                self.notifications_drawer(),
+                Message::ToggleContextPage(ContextPage::Notifications),
+            )
+            .title("Android Bildirimleri"),
         }
     }
 
@@ -587,6 +643,15 @@ impl cosmic::Application for CosmoDroidApp {
                     if !paths.is_empty() =>
                 {
                     return Some(Message::FilesDroppedOnWindow(paths));
+                }
+                cosmic::iced::Event::Window(cosmic::iced::window::Event::Focused) => {
+                    return Some(Message::WindowFocusChanged(true));
+                }
+                cosmic::iced::Event::Window(cosmic::iced::window::Event::Unfocused) => {
+                    return Some(Message::WindowFocusChanged(false));
+                }
+                cosmic::iced::Event::Window(cosmic::iced::window::Event::CloseRequested) => {
+                    return Some(Message::WindowCloseRequested);
                 }
                 _ => {}
             }
@@ -765,6 +830,10 @@ impl CosmoDroidApp {
             },
             open_app_tabs: Vec::new(),
             dragging_file_over: false,
+            host_media: crate::stage3_tasks::initial_host_media_info(),
+            notifications: Vec::new(),
+            next_notification_id: 1,
+            hibernating_engine: false,
             library_query: String::new(),
             auto_warm_attempted: false,
             guest_apps_synced_for_boot: false,
@@ -910,6 +979,22 @@ impl CosmoDroidApp {
             | Message::FilesDroppedOnWindow(_)
             | Message::GuestFilePushed(_)
             | Message::OpenRawAndroidDesktop) => self.handle_viewport_stage2_message(msg),
+            Message::DaemonEventReceived(evt) => self.on_daemon_event(evt),
+            msg @ (Message::ToggleMute
+            | Message::GuestAudioMuteResult(_)
+            | Message::HibernateActiveEngine
+            | Message::HibernateFinished(_)
+            | Message::ClearHibernateState(_)
+            | Message::RefreshHostMediaDevices
+            | Message::HostMediaDevicesLoaded(_)
+            | Message::ToggleActiveAudio(_)
+            | Message::ToggleActiveMicrophone(_)
+            | Message::SelectActiveWebcam(_)
+            | Message::MediaDevicesUpdated(_)
+            | Message::OpenNotificationApp(_)
+            | Message::ClearNotifications
+            | Message::WindowFocusChanged(_)
+            | Message::WindowCloseRequested) => self.handle_stage3_message(msg),
             other => {
                 self.handle_sync_message(other);
                 Task::none()
@@ -955,7 +1040,6 @@ impl CosmoDroidApp {
                 self.state.host_report = *report;
                 self.state.last_toast = Some("Sistem donanım taraması güncellendi.".into());
             }
-            Message::DaemonEventReceived(evt) => self.on_daemon_event(evt),
             Message::ImageDownloadProgress(prog) => self.state.download_progress = Some(prog),
             Message::ImageDownloadFinished(res) => self.on_image_download_finished(res),
             Message::SetImageChannel(ch) => {
@@ -985,8 +1069,11 @@ impl CosmoDroidApp {
             | Message::SetEcoMode(_)
             | Message::SetAutoStartEngineOnLaunch(_)
             | Message::SetShowRawBootScreen(_)
-            | Message::SetHideAndroidDesktop(_) => self.handle_preference_toggle(&message),
-            Message::ToggleMute => self.state.viewport.muted = !self.state.viewport.muted,
+            | Message::SetHideAndroidDesktop(_)
+            | Message::SetEnableInstantResume(_)
+            | Message::SetBackgroundEcoSleepOnClose(_)
+            | Message::SetForwardAndroidNotifications(_)
+            | Message::SetEnableSystemTray(_) => self.handle_preference_toggle(&message),
             Message::ToggleFpsHud => {
                 self.state.viewport.show_fps_hud = !self.state.viewport.show_fps_hud;
             }
@@ -1018,6 +1105,22 @@ impl CosmoDroidApp {
             }
             Message::SetHideAndroidDesktop(v) => {
                 self.state.global_config.hide_android_desktop = v;
+            }
+            Message::SetEnableInstantResume(v) => {
+                self.state.global_config.enable_instant_resume = v;
+            }
+            Message::SetBackgroundEcoSleepOnClose(v) => {
+                self.state.global_config.background_eco_sleep_on_close = v;
+            }
+            Message::SetForwardAndroidNotifications(v) => {
+                self.state.global_config.forward_android_notifications = v;
+            }
+            Message::SetEnableSystemTray(v) => {
+                self.state.global_config.enable_system_tray = v;
+                self.state.last_toast = Some(
+                    "Sistem tepsisi ayarı kaydedildi (değişikliğin uygulanması için motoru yenileyin)."
+                        .into(),
+                );
             }
             _ => return,
         }
@@ -1332,7 +1435,7 @@ impl CosmoDroidApp {
         }
     }
 
-    fn on_daemon_event(&mut self, evt: DaemonEvent) {
+    fn on_daemon_event(&mut self, evt: DaemonEvent) -> Task<cosmic::Action<Message>> {
         match evt {
             DaemonEvent::AppInstallProgress {
                 package_name,
@@ -1368,26 +1471,7 @@ impl CosmoDroidApp {
                 });
             }
             DaemonEvent::ForegroundPackageChanged { package_name, .. } => {
-                if let Some(found) = self
-                    .state
-                    .keymapper
-                    .saved_profiles
-                    .iter()
-                    .find(|p| p.package_name == package_name)
-                    .cloned()
-                {
-                    let prof_name = found.profile_name.clone();
-                    self.state
-                        .keymapper
-                        .package_input
-                        .clone_from(&found.package_name);
-                    self.state.keymapper.active_profile = found;
-                    self.state.viewport.status_banner =
-                        format!("Ön plan: {package_name} • Aktif Keymap: {prof_name}");
-                } else {
-                    self.state.viewport.status_banner =
-                        format!("Ön plan uygulaması: {package_name}");
-                }
+                self.on_foreground_package_changed(&package_name);
             }
             DaemonEvent::EcoModeChanged {
                 enabled,
@@ -1418,7 +1502,48 @@ impl CosmoDroidApp {
                     "Yeni CosmoDroid sürümü yayınlandı: v{current_version} -> v{latest_version} ({html_url})"
                 ));
             }
-            DaemonEvent::InstanceStateChanged { .. } | DaemonEvent::AndroidNotification { .. } => {}
+            DaemonEvent::AndroidNotification {
+                package_name,
+                title,
+                body,
+                ..
+            } => {
+                let preview = if body.is_empty() {
+                    title.clone()
+                } else {
+                    format!("{title}: {body}")
+                };
+                self.state
+                    .push_guest_notification(package_name, title, body);
+                self.state.last_toast = Some(format!("Bildirim • {preview}"));
+            }
+            DaemonEvent::NotificationActionClicked { package_name, .. } => {
+                return self.spawn_launch_guest_app(package_name);
+            }
+            DaemonEvent::InstanceStateChanged { .. } => {}
+        }
+        Task::none()
+    }
+
+    fn on_foreground_package_changed(&mut self, package_name: &str) {
+        if let Some(found) = self
+            .state
+            .keymapper
+            .saved_profiles
+            .iter()
+            .find(|p| p.package_name == package_name)
+            .cloned()
+        {
+            let prof_name = found.profile_name.clone();
+            self.state
+                .keymapper
+                .package_input
+                .clone_from(&found.package_name);
+            self.state.keymapper.active_profile = found;
+            self.state.viewport.status_banner =
+                format!("Ön plan: {package_name} • Aktif Keymap: {prof_name}");
+        } else {
+            self.state.viewport.status_banner = format!("Ön plan uygulaması: {package_name}");
         }
     }
 
