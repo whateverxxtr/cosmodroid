@@ -1,5 +1,5 @@
 Name:           cosmodroid
-Version:        1.4.0
+Version:        1.5.0
 Release:        1%{?dist}
 Summary:        COSMIC-native, KVM + VirtIO-GPU Android emulator for Linux
 License:        GPL-3.0-or-later

@@ -572,6 +572,91 @@ pub async fn set_guest_audio_mute(port: u16, muted: bool) -> Result<(), (String,
     ))
 }
 
+/// Injects a single tap (`x2 = None`) or timed swipe (`x2 = Some(...)`) into Android over ADB.
+pub async fn inject_guest_gesture(
+    port: u16,
+    x1: u32,
+    y1: u32,
+    x2: Option<u32>,
+    y2: Option<u32>,
+    duration_ms: u32,
+) -> Result<(), (String, String)> {
+    let serial = ensure_connected(port).await?;
+    let xs1 = x1.to_string();
+    let ys1 = y1.to_string();
+    let out = if let (Some(tx), Some(ty)) = (x2, y2) {
+        let xs2 = tx.to_string();
+        let ys2 = ty.to_string();
+        let dur = duration_ms.clamp(30, 4_000).to_string();
+        run_adb(
+            &[
+                "-s", &serial, "shell", "input", "swipe", &xs1, &ys1, &xs2, &ys2, &dur,
+            ],
+            ADB_CMD_TIMEOUT,
+        )
+        .await?
+    } else {
+        run_adb(
+            &["-s", &serial, "shell", "input", "tap", &xs1, &ys1],
+            ADB_CONNECT_TIMEOUT,
+        )
+        .await?
+    };
+    if !out.success {
+        return Err((
+            "adb_gesture_failed".into(),
+            non_empty_detail(&out.stdout, &out.stderr),
+        ));
+    }
+    Ok(())
+}
+
+/// Captures a raw PNG screenshot from Android (`adb exec-out screencap -p`) and writes it atomically.
+pub async fn capture_screenshot_png(
+    port: u16,
+    output_path: &Path,
+) -> Result<u64, (String, String)> {
+    let serial = ensure_connected(port).await?;
+    let cmd_out = tokio::time::timeout(
+        ADB_CMD_TIMEOUT,
+        Command::new("adb")
+            .args(["-s", &serial, "exec-out", "screencap", "-p"])
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        (
+            "adb_timeout".into(),
+            "Android ekran görüntüsü zaman aşımına uğradı.".into(),
+        )
+    })?
+    .map_err(|e| ("adb_io".into(), e.to_string()))?;
+
+    if !cmd_out.status.success()
+        || cmd_out.stdout.len() < 8
+        || &cmd_out.stdout[..8] != b"\x89PNG\r\n\x1a\n"
+    {
+        return Err((
+            "adb_screencap_failed".into(),
+            "ADB screencap geçerli bir PNG görüntüsü üretemedi.".into(),
+        ));
+    }
+
+    if let Some(parent) = output_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| ("io_error".into(), e.to_string()))?;
+    }
+    let tmp = output_path.with_extension("png.tmp");
+    tokio::fs::write(&tmp, &cmd_out.stdout)
+        .await
+        .map_err(|e| ("io_error".into(), e.to_string()))?;
+    tokio::fs::rename(&tmp, output_path)
+        .await
+        .map_err(|e| ("io_error".into(), e.to_string()))?;
+    Ok(cmd_out.stdout.len() as u64)
+}
+
 /// Ensures `adb` is connected to `127.0.0.1:<port>` and the guest responds as `device`.
 pub async fn ensure_connected(port: u16) -> Result<String, (String, String)> {
     let serial = format!("127.0.0.1:{port}");

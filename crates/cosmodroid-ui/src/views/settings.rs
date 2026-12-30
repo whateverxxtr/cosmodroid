@@ -22,6 +22,7 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
     );
 
     col = col.push(cosmic_theme_card(state));
+    col = col.push(gpu_and_gaming_engine_card(state));
     col = col.push(media_hardware_bridge_card(state));
     col = col.push(engine_and_instances_card(state));
     col = col.push(github_updater_card(state));
@@ -39,6 +40,134 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
     )
     .height(Length::Fill)
     .into()
+}
+
+fn gpu_and_gaming_engine_card(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
+    let cfg = &state.global_config;
+
+    let fps_row = widget::row::with_capacity(5)
+        .push(widget::text::body("Hedef Yenileme Hızı:"))
+        .push(fps_chip("60 FPS", cfg.target_fps <= 60, 60))
+        .push(fps_chip(
+            "90 FPS",
+            cfg.target_fps > 60 && cfg.target_fps <= 90,
+            90,
+        ))
+        .push(fps_chip("120 FPS", cfg.target_fps > 90, 120))
+        .push(h_spacer())
+        .push(widget::text::caption(format!(
+            "Aktif Aktarım: {}",
+            state.viewport.transport.label()
+        )))
+        .spacing(sp.space_xs)
+        .align_y(Alignment::Center);
+
+    let cas_row = widget::row::with_capacity(5)
+        .push(widget::text::body(
+            "AMD FidelityFX CAS Keskinleştirme (GPU):",
+        ))
+        .push(cas_chip("Kapalı", cfg.cas_sharpness == 0, 0))
+        .push(cas_chip(
+            "%35 (Hafif)",
+            (1..=50).contains(&cfg.cas_sharpness),
+            35,
+        ))
+        .push(cas_chip(
+            "%65 (Dengeli)",
+            (51..=80).contains(&cfg.cas_sharpness),
+            65,
+        ))
+        .push(cas_chip("%95 (Ultra)", cfg.cas_sharpness > 80, 95))
+        .spacing(sp.space_xs)
+        .align_y(Alignment::Center);
+
+    let toggles = widget::column::with_capacity(5)
+        .push(stage4_toggle_row(
+            "wgpu Kalıcı GPU Doku & CAS WGSL Shader Motoru (60–120 FPS, sıfır atlas kopyası)",
+            cfg.use_wgpu_gpu_viewport,
+            Message::SetUseWgpuGpuViewport,
+        ))
+        .push(stage4_toggle_row(
+            "QEMU D-Bus GPU (DMA-BUF / GL) ekran köprüsünü tercih et (desteklenmezse otomatik GL/RFB)",
+            cfg.prefer_dbus_gpu_display,
+            Message::SetPreferDbusGpuDisplay,
+        ))
+        .push(stage4_toggle_row(
+            "Oyun içi dinamik merkez nişangâhı göster (FPS modu / F1 kilitliyken)",
+            cfg.show_fps_crosshair,
+            Message::SetShowFpsCrosshair,
+        ))
+        .push(stage4_toggle_row(
+            "Son 30 saniye klip döngü tamponunu açık tut (F10 ile ~/Videos/CosmoDroid/Clips kaydı)",
+            cfg.enable_replay_buffer,
+            Message::SetEnableReplayBuffer,
+        ))
+        .push(stage4_toggle_row(
+            "Bilinen oyunlar açılırken hazır 120 FPS Keymapper profilini otomatik uygula",
+            cfg.auto_apply_game_profile,
+            Message::SetAutoApplyGameProfile,
+        ))
+        .spacing(sp.space_xxs);
+
+    let quick_actions = widget::row::with_capacity(4)
+        .push(widget::button::standard("Ekran Görüntüsü (F9)").on_press(Message::CaptureScreenshot))
+        .push(widget::button::standard("Son 30 sn Klip (F10)").on_press(Message::SaveReplayClip))
+        .push(
+            widget::button::suggested("Canlı HUD Düzenle (F2)")
+                .on_press(Message::ToggleKeymapHudEdit),
+        )
+        .spacing(sp.space_xs);
+
+    cosmic_card(
+        widget::column::with_capacity(6)
+            .push(widget::text::title4(
+                "60–120 FPS GPU Motoru, CAS Keskinleştirme & Pro Oyuncu Paketi",
+            ))
+            .push(fps_row)
+            .push(cas_row)
+            .push(toggles)
+            .push(quick_actions)
+            .spacing(sp.space_xs),
+    )
+}
+
+fn stage4_toggle_row<'a>(
+    label: &'a str,
+    checked: bool,
+    on_toggle: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    widget::row::with_capacity(3)
+        .push(widget::text::caption(label))
+        .push(h_spacer())
+        .push(widget::toggler(checked).on_toggle(on_toggle))
+        .spacing(cosmic::theme::spacing().space_xs)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn fps_chip(label: &str, selected: bool, fps: u32) -> Element<'_, Message> {
+    if selected {
+        widget::button::suggested(label)
+            .on_press(Message::SetTargetFps(fps))
+            .into()
+    } else {
+        widget::button::standard(label)
+            .on_press(Message::SetTargetFps(fps))
+            .into()
+    }
+}
+
+fn cas_chip(label: &str, selected: bool, value: u8) -> Element<'_, Message> {
+    if selected {
+        widget::button::suggested(label)
+            .on_press(Message::SetCasSharpness(value))
+            .into()
+    } else {
+        widget::button::standard(label)
+            .on_press(Message::SetCasSharpness(value))
+            .into()
+    }
 }
 
 fn media_hardware_bridge_card(state: &UiState) -> Element<'_, Message> {

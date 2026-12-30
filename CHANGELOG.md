@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-30
+
+### Added — Stage 4: 60–120 FPS `wgpu` GPU + AMD FidelityFX CAS Shader Engine, QEMU D-Bus Display, Live `F2` Drag-and-Drop Keymapper HUD, Visual Macro Recorder & `F9/F10` Clip Capture
+- **Persistent `wgpu` GPU Texture & AMD FidelityFX CAS WGSL Shader (`cosmodroid-ui::cas_shader`, `cosmodroid-ui::views::instances`)**:
+  - Replaced per-frame image atlas churn with a persistent VRAM `wgpu::Texture` uploaded directly via `queue.write_texture` only when frame sequence advances, paired with an authentic 5-tap **AMD FidelityFX Contrast Adaptive Sharpening (CAS)** WGSL fragment shader (`0%`, `35%`, `65%`, `95%` live in-game toggle, zero `unsafe` code).
+- **60–120 FPS Pipelined Display Engine & QEMU `org.qemu.Display1` D-Bus Bridge (`cosmodroid-ui::dbus_display`, `cosmodroid-ui::vnc_client`, `cosmodroid-hypervisor::qemu`)**:
+  - Added pipelined RFB update requests with live-adjustable `60 / 90 / 120 FPS` atomic pacing (`GlobalConfig::target_fps`).
+  - Added a pure safe-Rust QEMU `org.qemu.Display1.Listener` peer D-Bus display bridge (`Scanout`, `Update`, `ScanoutDMABUF`, `UpdateDMABUF`, `Mouse`, `Keyboard`) over a dedicated `RegisterListener` socketpair, plus QEMU `-display help` probing (`has_dbus_display`) and automatic fallback to embedded `egl-headless` GL/RFB if a host QEMU build omits D-Bus display.
+- **Live In-Game `F2` Transparent Drag-and-Drop Keymapper HUD, Dynamic Crosshair & MOBA Right-Click Move (`cosmodroid-ui::viewport_hud`, `cosmodroid-ui::viewport_widget`, `cosmodroid-input`)**:
+  - Added a transparent interactive HUD stacked directly over the GPU viewport displaying glowing circular keycaps, WASD joystick ring, MOBA skillshot halos, live FPS/CAS/Clip telemetry pill, and a dynamic center FPS crosshair (`F1`).
+  - Pressing **`F2`** activates live drag-and-drop HUD editing directly on top of the running game (repositioning any button in real time with opacity presets `%35 / %72 / %100` and quick `+ Tuş / + WASD / + FPS / + MOBA` buttons).
+  - Added live keyboard/mouse execution for WASD D-Pad steering, Tap/Skill/Swipe/Macro hotkeys, and **MOBA Right-Click Move** (`KeymapProfile::moba_right_click_move`).
+- **Curated 120 FPS Game Profiles & Visual Macro Recorder (`cosmodroid-input::game_presets`, `cosmodroid-input::macro_recorder`)**:
+  - Shipped 7 curated 120 FPS presets (`Brawl Stars`, `PUBG Mobile`, `Call of Duty: Mobile`, `Free Fire MAX`, `Mobile Legends`, `Genshin Impact`, `Roblox`) with automatic game-launch activation (`auto_apply_game_profile = true`).
+  - Added a live **Visual Macro Recorder & Loop Scheduler** capturing real viewport taps, swipes, and delays with `1× / 3× / 5× / 10×` loop playback and 1-click `.ron` profile saving.
+- **Instant `F9` Screenshot & Rolling 30-Second `F10` Clip Recorder (`cosmodroid-ui::media_capture`, `cosmodroid-daemon`)**:
+  - Added a zero-dependency pure safe-Rust RFC 2083 PNG encoder for `<20 ms` **`F9`** screenshots (`~/Videos/CosmoDroid/Screenshots/`) with ADB `screencap -p` daemon fallback (`DaemonRequest::CaptureScreenshot`).
+  - Added a memory-capped rolling 30-second replay ring buffer powering **`F10`** H.264 `.mp4` clip export (`~/Videos/CosmoDroid/Clips/` via `ffmpeg`, with safe PNG keyframe fallback when `ffmpeg` is absent).
+
 ## [1.4.0] - 2026-12-30
 
 ### Added — Stage 3: 2-Second VM Instant Resume, Background Eco-Sleep & COSMIC Tray, Live Android Notifications, PipeWire Duplex Mic & V4L2 USB Webcam

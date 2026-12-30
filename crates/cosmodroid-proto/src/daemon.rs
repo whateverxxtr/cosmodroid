@@ -581,6 +581,20 @@ pub enum DaemonRequest {
     ExportSupportBundle {
         output_path: Option<String>,
     },
+    /// Injects a single tap (`x2 = None`) or timed swipe (`x2 = Some(...)`) into the guest over ADB.
+    InjectGuestGesture {
+        instance_id: String,
+        x1: u32,
+        y1: u32,
+        x2: Option<u32>,
+        y2: Option<u32>,
+        duration_ms: u32,
+    },
+    /// Captures a PNG screenshot directly from the guest via `adb exec-out screencap -p` as fallback.
+    CaptureScreenshot {
+        instance_id: String,
+        output_path: String,
+    },
     SubscribeEvents,
 }
 
@@ -697,6 +711,10 @@ pub enum DaemonResponse {
     },
     HostMediaDevices {
         info: HostMediaDevicesInfo,
+    },
+    MediaCaptured {
+        path: String,
+        bytes: u64,
     },
     Ok,
     Error {

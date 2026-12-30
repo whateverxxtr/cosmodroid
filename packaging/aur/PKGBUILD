@@ -1,6 +1,6 @@
 # Maintainer: CosmoDroid Contributors <https://github.com/whateverxxtr/cosmodroid>
 pkgname=cosmodroid
-pkgver=1.4.0
+pkgver=1.5.0
 pkgrel=1
 pkgdesc='COSMIC-native, KVM + VirtIO-GPU Android emulator and gaming platform for Linux'
 arch=('x86_64' 'aarch64')
@@ -12,6 +12,7 @@ optdepends=(
   'qemu-desktop: Recommended KVM + VirtIO-GPU Venus hypervisor backend'
   'android-tools: ADB bridge for 1-click APK installation, dynamic resize, Unicode IME & file drop'
   'wl-clipboard: Seamless Wayland Ctrl+V host clipboard pasting into Android apps'
+  'ffmpeg: Hardware-friendly H.264 MP4 encoding for F10 rolling 30-second gameplay clips'
   'crosvm: Lightweight multi-instance hypervisor with NVIDIA gfxstream support'
   'mesa: Vulkan VirtIO-GPU Venus driver for AMD and Intel GPUs'
   'pipewire: Low-latency host audio bridge'

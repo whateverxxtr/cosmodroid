@@ -427,6 +427,24 @@ impl Orchestrator {
             DaemonRequest::SetGuestAudioMute { instance_id, muted } => {
                 self.handle_set_guest_audio_mute(&instance_id, muted).await
             }
+            DaemonRequest::InjectGuestGesture {
+                instance_id,
+                x1,
+                y1,
+                x2,
+                y2,
+                duration_ms,
+            } => {
+                self.handle_inject_guest_gesture(&instance_id, x1, y1, x2, y2, duration_ms)
+                    .await
+            }
+            DaemonRequest::CaptureScreenshot {
+                instance_id,
+                output_path,
+            } => {
+                self.handle_capture_screenshot(&instance_id, &output_path)
+                    .await
+            }
             DaemonRequest::ListHostMediaDevices => self.handle_list_host_media_devices().await,
             DaemonRequest::SetInstanceMediaDevices {
                 instance_id,
@@ -841,20 +859,29 @@ impl Orchestrator {
         let display_mode = std::env::var("COSMODROID_DISPLAY_MODE")
             .unwrap_or_default()
             .to_ascii_lowercase();
-        match display_mode.as_str() {
+        let prefer_dbus = self
+            .repo
+            .load_global_config()
+            .is_ok_and(|c| c.prefer_dbus_gpu_display);
+        let effective_mode = if display_mode.is_empty() && prefer_dbus {
+            "dbus"
+        } else {
+            display_mode.as_str()
+        };
+        let vnc_sock = self.paths.runtime_dir.join(format!("vnc-{uuid}.sock"));
+        match effective_mode {
             "dbus" => {
-                let sock = format!(
-                    "unix:path={}",
-                    self.paths
-                        .runtime_dir
-                        .join(format!("display-{uuid}.sock"))
-                        .display()
-                );
-                (Some(sock.clone()), None, sock)
+                let dbus_path = self.paths.runtime_dir.join(format!("display-{uuid}.sock"));
+                let sock = format!("unix:path={}", dbus_path.display());
+                // Provide fallback VNC path too so QEMU builds without `-display dbus` still boot embedded.
+                (
+                    Some(sock),
+                    Some(vnc_sock),
+                    format!("dbus+unix://{}", dbus_path.display()),
+                )
             }
             "native" | "window" => (None, None, "native-window".to_string()),
             _ => {
-                let vnc_sock = self.paths.runtime_dir.join(format!("vnc-{uuid}.sock"));
                 let uri = format!("vnc+unix://{}", vnc_sock.display());
                 (None, Some(vnc_sock), uri)
             }

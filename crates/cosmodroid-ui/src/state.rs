@@ -221,11 +221,16 @@ pub struct OpenAppTab {
 pub struct ViewportState {
     pub active_instance_id: Option<Uuid>,
     pub display_socket: Option<String>,
+    pub dbus_socket_path: Option<PathBuf>,
     pub vnc_socket_path: Option<PathBuf>,
     pub vnc_connected: bool,
     pub vnc_resolution: Option<(u32, u32)>,
     pub vnc_frame: Option<(u32, u32, cosmic::widget::image::Handle)>,
+    pub gpu_frame: Option<crate::cas_shader::GpuFrameData>,
     pub vnc_input_tx: Option<tokio::sync::mpsc::UnboundedSender<VncInputCommand>>,
+    pub target_fps_atomic: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub replay_buffer: crate::media_capture::SharedReplayBuffer,
+    pub saving_clip: bool,
     pub transport: TransportMode,
     pub orientation: Orientation,
     pub show_fps_hud: bool,
@@ -253,11 +258,18 @@ impl Default for ViewportState {
         Self {
             active_instance_id: None,
             display_socket: None,
+            dbus_socket_path: None,
             vnc_socket_path: None,
             vnc_connected: false,
             vnc_resolution: None,
             vnc_frame: None,
+            gpu_frame: None,
             vnc_input_tx: None,
+            target_fps_atomic: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(60)),
+            replay_buffer: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::media_capture::ReplayClipBuffer::default(),
+            )),
+            saving_clip: false,
             transport: TransportMode::Disconnected,
             orientation: Orientation::Landscape,
             show_fps_hud: false,
@@ -304,8 +316,10 @@ impl Default for CreateInstanceDraft {
     }
 }
 
-/// Client-side state for the visual COSMIC Keymapper Editor, Wayland FPS lock, and Gamepads.
+/// Client-side state for the visual COSMIC Keymapper Editor, `F2` live HUD, Wayland FPS lock,
+/// Visual Macro Recorder, and Linux Gamepads.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct KeymapperUiState {
     pub saved_profiles: Vec<cosmodroid_input::KeymapProfile>,
     pub active_profile: cosmodroid_input::KeymapProfile,
@@ -318,6 +332,15 @@ pub struct KeymapperUiState {
     pub fps_pointer_locked: bool,
     pub wayland_fps_summary: String,
     pub gamepads: Vec<cosmodroid_input::GamepadDeviceInfo>,
+    pub hud_edit_mode: bool,
+    pub hud_selected_binding: Option<usize>,
+    pub runtime_enabled: bool,
+    pub macro_recorder: cosmodroid_input::MacroRecorder,
+    pub macro_hotkey_draft: String,
+    pub macro_label_draft: String,
+    pub macro_loop_count: u8,
+    pub macro_playing: bool,
+    pub live_pressed_keys: std::collections::HashSet<String>,
 }
 
 impl Default for KeymapperUiState {
@@ -335,6 +358,15 @@ impl Default for KeymapperUiState {
             fps_pointer_locked: false,
             wayland_fps_summary: cosmodroid_input::probe_wayland_pointer_support().summary,
             gamepads: Vec::new(),
+            hud_edit_mode: false,
+            hud_selected_binding: None,
+            runtime_enabled: true,
+            macro_recorder: cosmodroid_input::MacroRecorder::default(),
+            macro_hotkey_draft: "KeyM".into(),
+            macro_label_draft: "Hızlı Kombo".into(),
+            macro_loop_count: 1,
+            macro_playing: false,
+            live_pressed_keys: std::collections::HashSet::new(),
         }
     }
 }

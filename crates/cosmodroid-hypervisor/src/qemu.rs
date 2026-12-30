@@ -36,6 +36,7 @@ struct RunningVm {
 pub(crate) struct QemuCapabilities {
     pub has_gtk: bool,
     pub has_sdl: bool,
+    pub has_dbus_display: bool,
     pub has_egl_headless: bool,
     pub has_dri_render_node: bool,
     pub has_virtio_vga_gl: bool,
@@ -52,6 +53,7 @@ impl QemuCapabilities {
         Self {
             has_gtk: true,
             has_sdl: true,
+            has_dbus_display: true,
             has_egl_headless: true,
             has_dri_render_node: true,
             has_virtio_vga_gl: true,
@@ -463,6 +465,19 @@ async fn prepare_runtime_sockets(artifacts: &LaunchArtifacts) -> Result<(), Hype
             let _ = tokio::fs::remove_file(vnc_sock).await;
         }
     }
+    if let Some(dbus_sock) = artifacts
+        .display_dbus_addr
+        .as_deref()
+        .and_then(|addr| addr.strip_prefix("unix:path="))
+    {
+        let sock_path = Path::new(dbus_sock);
+        if let Some(parent) = sock_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if sock_path.exists() {
+            let _ = tokio::fs::remove_file(sock_path).await;
+        }
+    }
     Ok(())
 }
 
@@ -781,15 +796,18 @@ fn resolve_display_mode(
     caps: &QemuCapabilities,
     want_gl: bool,
 ) -> Result<ResolvedDisplay, HypervisorError> {
-    if let Some(addr) = &artifacts.display_dbus_addr {
+    if let Some(addr) = &artifacts.display_dbus_addr
+        && caps.has_dbus_display
+    {
+        let gl_enabled = want_gl && caps.has_dri_render_node;
         return Ok(ResolvedDisplay {
-            display_arg: if want_gl {
+            display_arg: if gl_enabled {
                 format!("dbus,addr={addr},gl=on")
             } else {
                 format!("dbus,addr={addr}")
             },
             vnc_arg: None,
-            gl_enabled: want_gl,
+            gl_enabled,
         });
     }
     if let Some(vnc_sock) = &artifacts.vnc_socket_path {
@@ -947,6 +965,7 @@ async fn probe_qemu_capabilities(qemu_binary: &str) -> Result<QemuCapabilities, 
     Ok(QemuCapabilities {
         has_gtk: has_line(&display_out, "gtk"),
         has_sdl: has_line(&display_out, "sdl"),
+        has_dbus_display: has_line(&display_out, "dbus"),
         has_egl_headless: has_line(&display_out, "egl-headless"),
         has_dri_render_node: has_accessible_dri_render_node(),
         has_virtio_vga_gl: device_out.contains("\"virtio-vga-gl\""),
@@ -1189,6 +1208,7 @@ mod tests {
         let limited = QemuCapabilities {
             has_gtk: false,
             has_sdl: true,
+            has_dbus_display: false,
             has_egl_headless: false,
             has_dri_render_node: false,
             has_virtio_vga_gl: false,
@@ -1240,6 +1260,7 @@ mod tests {
         let no_egl = QemuCapabilities {
             has_gtk: false,
             has_sdl: false,
+            has_dbus_display: false,
             has_egl_headless: false,
             has_dri_render_node: false,
             has_virtio_vga_gl: true,

@@ -224,6 +224,33 @@ pub enum Message {
     SaveKeymapProfile,
     DeleteKeymapProfile(String),
     KeymapSaved(Result<String, String>),
+    ToggleKeymapHudEdit,
+    SetKeymapHudOpacity(u8),
+    QuickAddHudBinding(usize),
+    ToggleKeymapRuntime(bool),
+    ToggleMobaRightClickMove(bool),
+    ApplyGamePreset(String),
+    ToggleMacroRecording,
+    ClearRecordedMacro,
+    AddMacroWaitStep(u32),
+    MacroHotkeyDraftChanged(String),
+    MacroLabelDraftChanged(String),
+    SetMacroLoopCount(u8),
+    SaveRecordedMacro,
+    PlayRecordedMacro,
+    PlayMacroBinding(usize),
+    MacroPlaybackFinished(Result<String, String>),
+    CaptureScreenshot,
+    SaveReplayClip,
+    MediaCaptureFinished(Result<String, String>),
+    SetTargetFps(u32),
+    SetCasSharpness(u8),
+    SetUseWgpuGpuViewport(bool),
+    SetPreferDbusGpuDisplay(bool),
+    SetShowFpsCrosshair(bool),
+    SetEnableReplayBuffer(bool),
+    SetReplayBufferSecs(u16),
+    SetAutoApplyGameProfile(bool),
     RefreshTelemetry,
     TelemetryLoaded(Result<(Vec<InstanceTelemetry>, ResourceBudgetInfo), String>),
     SwitchInstanceHypervisor(Uuid, HypervisorKind),
@@ -659,14 +686,33 @@ impl cosmic::Application for CosmoDroidApp {
                 return None;
             }
             if let cosmic::iced::Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
-                key: cosmic::iced::keyboard::Key::Character(ref ch),
+                ref key,
                 modifiers,
                 ..
             }) = event
-                && modifiers.control()
-                && ch.eq_ignore_ascii_case("k")
             {
-                return Some(Message::FocusLibrarySearch);
+                if modifiers.control()
+                    && matches!(key, cosmic::iced::keyboard::Key::Character(ch) if ch.eq_ignore_ascii_case("k"))
+                {
+                    return Some(Message::FocusLibrarySearch);
+                }
+                if !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
+                    match key {
+                        cosmic::iced::keyboard::Key::Named(
+                            cosmic::iced::keyboard::key::Named::F1,
+                        ) => return Some(Message::ToggleFpsPointerLock),
+                        cosmic::iced::keyboard::Key::Named(
+                            cosmic::iced::keyboard::key::Named::F2,
+                        ) => return Some(Message::ToggleKeymapHudEdit),
+                        cosmic::iced::keyboard::Key::Named(
+                            cosmic::iced::keyboard::key::Named::F9,
+                        ) => return Some(Message::CaptureScreenshot),
+                        cosmic::iced::keyboard::Key::Named(
+                            cosmic::iced::keyboard::key::Named::F10,
+                        ) => return Some(Message::SaveReplayClip),
+                        _ => {}
+                    }
+                }
             }
             None
         });
@@ -814,6 +860,10 @@ impl CosmoDroidApp {
             create_draft.image_id.clone_from(&first_img.id);
         }
 
+        let target_fps = global_config.target_fps.clamp(30, 144);
+        let enable_replay_buffer = global_config.enable_replay_buffer;
+        let replay_buffer_secs = global_config.replay_buffer_secs;
+
         UiState {
             daemon: DaemonConnectionState::Checking,
             host_report,
@@ -826,6 +876,15 @@ impl CosmoDroidApp {
             create_draft,
             viewport: ViewportState {
                 active_instance_id,
+                target_fps_atomic: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+                    target_fps,
+                )),
+                replay_buffer: std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::media_capture::ReplayClipBuffer::new(
+                        enable_replay_buffer,
+                        replay_buffer_secs,
+                    ),
+                )),
                 ..ViewportState::default()
             },
             open_app_tabs: Vec::new(),
@@ -980,6 +1039,15 @@ impl CosmoDroidApp {
             | Message::GuestFilePushed(_)
             | Message::OpenRawAndroidDesktop) => self.handle_viewport_stage2_message(msg),
             Message::DaemonEventReceived(evt) => self.on_daemon_event(evt),
+            other => self.handle_stage3_or_stage4_message(other),
+        }
+    }
+
+    fn handle_stage3_or_stage4_message(
+        &mut self,
+        message: Message,
+    ) -> Task<cosmic::Action<Message>> {
+        match message {
             msg @ (Message::ToggleMute
             | Message::GuestAudioMuteResult(_)
             | Message::HibernateActiveEngine
@@ -995,6 +1063,33 @@ impl CosmoDroidApp {
             | Message::ClearNotifications
             | Message::WindowFocusChanged(_)
             | Message::WindowCloseRequested) => self.handle_stage3_message(msg),
+            msg @ (Message::ToggleKeymapHudEdit
+            | Message::SetKeymapHudOpacity(_)
+            | Message::QuickAddHudBinding(_)
+            | Message::ToggleKeymapRuntime(_)
+            | Message::ToggleMobaRightClickMove(_)
+            | Message::ApplyGamePreset(_)
+            | Message::ToggleMacroRecording
+            | Message::ClearRecordedMacro
+            | Message::AddMacroWaitStep(_)
+            | Message::MacroHotkeyDraftChanged(_)
+            | Message::MacroLabelDraftChanged(_)
+            | Message::SetMacroLoopCount(_)
+            | Message::SaveRecordedMacro
+            | Message::PlayRecordedMacro
+            | Message::PlayMacroBinding(_)
+            | Message::MacroPlaybackFinished(_)
+            | Message::CaptureScreenshot
+            | Message::SaveReplayClip
+            | Message::MediaCaptureFinished(_)
+            | Message::SetTargetFps(_)
+            | Message::SetCasSharpness(_)
+            | Message::SetUseWgpuGpuViewport(_)
+            | Message::SetPreferDbusGpuDisplay(_)
+            | Message::SetShowFpsCrosshair(_)
+            | Message::SetEnableReplayBuffer(_)
+            | Message::SetReplayBufferSecs(_)
+            | Message::SetAutoApplyGameProfile(_)) => self.handle_stage4_message(msg),
             other => {
                 self.handle_sync_message(other);
                 Task::none()
@@ -1220,7 +1315,22 @@ impl CosmoDroidApp {
                 .boot_started_at
                 .get_or_insert_with(std::time::Instant::now);
             self.state.guest_apps_synced_for_boot = false;
-            if let Some(vnc_path) = sock.strip_prefix("vnc+unix://") {
+            let fallback_vnc = self
+                .paths
+                .runtime_dir
+                .join(format!("vnc-{}.sock", outcome.instance_id));
+            if let Some(dbus_path) = sock
+                .strip_prefix("dbus+unix://")
+                .or_else(|| sock.strip_prefix("unix:path="))
+            {
+                self.state.viewport.dbus_socket_path = Some(PathBuf::from(dbus_path));
+                self.state.viewport.vnc_socket_path = Some(fallback_vnc);
+                self.state.viewport.transport = TransportMode::DmaBufZeroCopy;
+                if !outcome.silent {
+                    self.activate_section(AppSection::Instances);
+                }
+            } else if let Some(vnc_path) = sock.strip_prefix("vnc+unix://") {
+                self.state.viewport.dbus_socket_path = None;
                 self.state.viewport.vnc_socket_path = Some(PathBuf::from(vnc_path));
                 self.state.viewport.transport = TransportMode::EmbeddedVnc;
                 if !outcome.silent {
@@ -1240,32 +1350,45 @@ impl CosmoDroidApp {
                 width,
                 height,
                 input_tx,
+                transport,
             } => {
                 self.state.viewport.vnc_connected = true;
                 self.state.viewport.vnc_resolution = Some((width, height));
                 self.state.viewport.vnc_input_tx = Some(input_tx);
-                self.state.viewport.transport = TransportMode::EmbeddedVnc;
-                self.state.viewport.status_banner =
-                    format!("Gömülü Android ekranı bağlı ({width}x{height}).");
+                self.state.viewport.transport = transport;
+                self.state.viewport.status_banner = format!(
+                    "Gömülü Android ekranı bağlı ({width}x{height} • {}).",
+                    transport.label()
+                );
             }
             VncStreamEvent::Frame {
+                seq,
                 width,
                 height,
+                pixels,
                 handle,
                 fps,
                 frame_time_ms,
+                transport,
             } => {
                 self.state.viewport.vnc_connected = true;
                 self.state.viewport.vnc_resolution = Some((width, height));
                 self.state.viewport.vnc_frame = Some((width, height, handle));
+                self.state.viewport.gpu_frame = Some(crate::cas_shader::GpuFrameData {
+                    seq,
+                    width,
+                    height,
+                    pixels,
+                });
                 self.state.viewport.fps = fps;
                 self.state.viewport.frame_time_ms = frame_time_ms;
-                self.state.viewport.transport = TransportMode::EmbeddedVnc;
+                self.state.viewport.transport = transport;
             }
             VncStreamEvent::Disconnected(reason) => {
                 self.state.viewport.vnc_connected = false;
                 self.state.viewport.vnc_input_tx = None;
                 self.state.viewport.vnc_frame = None;
+                self.state.viewport.gpu_frame = None;
                 self.state.viewport.fps = 0.0;
                 self.state.viewport.frame_time_ms = 0.0;
                 self.state.viewport.transport = TransportMode::Disconnected;
@@ -1275,34 +1398,61 @@ impl CosmoDroidApp {
     }
 
     pub(crate) fn attach_vnc_if_available(&mut self, instance_id: Uuid) {
-        let candidate = self
+        let dbus_candidate = self
+            .paths
+            .runtime_dir
+            .join(format!("display-{instance_id}.sock"));
+        let vnc_candidate = self
             .paths
             .runtime_dir
             .join(format!("vnc-{instance_id}.sock"));
-        if candidate.exists() {
-            if self.state.viewport.vnc_socket_path.as_ref() != Some(&candidate) {
+        if dbus_candidate.exists() {
+            if self.state.viewport.dbus_socket_path.as_ref() != Some(&dbus_candidate) {
                 self.state.viewport.vnc_frame = None;
+                self.state.viewport.gpu_frame = None;
                 self.state.viewport.vnc_input_tx = None;
                 self.state.viewport.vnc_connected = false;
                 self.state.viewport.display_socket =
-                    Some(format!("vnc+unix://{}", candidate.display()));
-                self.state.viewport.vnc_socket_path = Some(candidate);
+                    Some(format!("dbus+unix://{}", dbus_candidate.display()));
+                self.state.viewport.dbus_socket_path = Some(dbus_candidate);
+                self.state.viewport.vnc_socket_path = Some(vnc_candidate);
+                self.state.viewport.transport = TransportMode::DmaBufZeroCopy;
+            }
+        } else if vnc_candidate.exists() {
+            if self.state.viewport.vnc_socket_path.as_ref() != Some(&vnc_candidate)
+                || self.state.viewport.dbus_socket_path.is_some()
+            {
+                self.state.viewport.vnc_frame = None;
+                self.state.viewport.gpu_frame = None;
+                self.state.viewport.vnc_input_tx = None;
+                self.state.viewport.vnc_connected = false;
+                self.state.viewport.display_socket =
+                    Some(format!("vnc+unix://{}", vnc_candidate.display()));
+                self.state.viewport.dbus_socket_path = None;
+                self.state.viewport.vnc_socket_path = Some(vnc_candidate);
                 self.state.viewport.transport = TransportMode::EmbeddedVnc;
             }
-        } else if self.state.viewport.vnc_socket_path.as_ref() != Some(&candidate) {
+        } else if self.state.viewport.vnc_socket_path.as_ref() != Some(&vnc_candidate)
+            && self.state.viewport.dbus_socket_path.as_ref() != Some(&dbus_candidate)
+        {
             self.detach_vnc();
         }
     }
 
     fn detach_vnc(&mut self) {
+        self.state.viewport.dbus_socket_path = None;
         self.state.viewport.vnc_socket_path = None;
         self.state.viewport.vnc_connected = false;
         self.state.viewport.vnc_resolution = None;
         self.state.viewport.vnc_frame = None;
+        self.state.viewport.gpu_frame = None;
         self.state.viewport.vnc_input_tx = None;
         self.state.viewport.fps = 0.0;
         self.state.viewport.frame_time_ms = 0.0;
         self.state.viewport.transport = TransportMode::Disconnected;
+        if let Ok(mut buf) = self.state.viewport.replay_buffer.lock() {
+            buf.clear();
+        }
     }
 
     fn on_guest_apps_loaded(&mut self, res: Result<Vec<InstalledAppInfo>, String>) {
@@ -1544,6 +1694,7 @@ impl CosmoDroidApp {
                 format!("Ön plan: {package_name} • Aktif Keymap: {prof_name}");
         } else {
             self.state.viewport.status_banner = format!("Ön plan uygulaması: {package_name}");
+            self.maybe_auto_apply_game_profile(package_name);
         }
     }
 

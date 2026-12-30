@@ -197,27 +197,88 @@ fn build_live_vnc_viewport<'a>(
     handle: &cosmic::widget::image::Handle,
 ) -> Element<'a, Message> {
     let sp = cosmic::theme::spacing();
-    let screen = crate::viewport_widget::AndroidViewportWidget::new(
-        handle.clone(),
-        width,
-        height,
-        Message::ViewportInput,
-    );
+    let hud_cfg = state.build_viewport_hud_config();
 
-    let mut live_col = widget::column::with_capacity(2)
-        .push(screen)
+    let canvas: Element<'a, Message> = if state.global_config.use_wgpu_gpu_viewport
+        && let Some(gpu_frame) = &state.viewport.gpu_frame
+    {
+        let sharpness = f32::from(state.global_config.cas_sharpness.min(100)) / 100.0;
+        let gpu_layer = cosmic::iced::widget::Shader::new(crate::cas_shader::CasViewportProgram {
+            frame: gpu_frame.clone(),
+            sharpness,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+        let overlay = crate::viewport_widget::AndroidViewportWidget::new(
+            None,
+            width,
+            height,
+            hud_cfg,
+            Message::ViewportInput,
+        );
+        cosmic::iced::widget::Stack::with_capacity(2)
+            .push(gpu_layer)
+            .push(overlay)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        crate::viewport_widget::AndroidViewportWidget::new(
+            Some(handle.clone()),
+            width,
+            height,
+            hud_cfg,
+            Message::ViewportInput,
+        )
+        .into()
+    };
+
+    let mut live_col = widget::column::with_capacity(3)
         .spacing(sp.space_xxs)
         .height(Length::Fill)
         .width(Length::Fill);
 
-    if state.viewport.show_keymap_overlay {
-        live_col = live_col.push(build_keymap_overlay_card(state));
+    if state.keymapper.hud_edit_mode {
+        live_col = live_col.push(build_hud_edit_toolbar(state));
     }
+    live_col = live_col.push(canvas);
 
     widget::container(live_col)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+fn build_hud_edit_toolbar(state: &UiState) -> Element<'_, Message> {
+    let sp = cosmic::theme::spacing();
+    let op = state.global_config.keymap_hud_opacity;
+    let bar = widget::row::with_capacity(10)
+        .push(widget::text::caption("F2 HUD:"))
+        .push(widget::button::standard("+ Tuş").on_press(Message::QuickAddHudBinding(0)))
+        .push(widget::button::standard("+ WASD").on_press(Message::QuickAddHudBinding(1)))
+        .push(widget::button::standard("+ FPS").on_press(Message::QuickAddHudBinding(2)))
+        .push(widget::button::standard("+ MOBA").on_press(Message::QuickAddHudBinding(3)))
+        .push(opacity_chip("%35", op <= 45, 35))
+        .push(opacity_chip("%72", (46..=85).contains(&op), 72))
+        .push(opacity_chip("%100", op > 85, 100))
+        .push(widget::button::suggested("Kaydet").on_press(Message::SaveKeymapProfile))
+        .push(widget::button::standard("Bitir (F2)").on_press(Message::ToggleKeymapHudEdit))
+        .spacing(sp.space_xxs)
+        .align_y(Alignment::Center);
+
+    cosmic_card(bar)
+}
+
+fn opacity_chip(label: &str, active: bool, value: u8) -> Element<'_, Message> {
+    if active {
+        widget::button::suggested(label)
+            .on_press(Message::SetKeymapHudOpacity(value))
+            .into()
+    } else {
+        widget::button::standard(label)
+            .on_press(Message::SetKeymapHudOpacity(value))
+            .into()
+    }
 }
 
 fn build_keymap_overlay_card(state: &UiState) -> Element<'_, Message> {
@@ -243,18 +304,28 @@ fn build_keymap_overlay_card(state: &UiState) -> Element<'_, Message> {
 
 fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
     if state.viewport.toolbar_collapsed {
-        build_collapsed_side_rail()
+        build_collapsed_side_rail(state)
     } else {
         build_expanded_side_toolbar(state)
     }
 }
 
-fn build_collapsed_side_rail<'a>() -> Element<'a, Message> {
+fn build_collapsed_side_rail(state: &UiState) -> Element<'_, Message> {
     let sp = cosmic::theme::spacing();
-    let rail = widget::column::with_capacity(8)
+    let hud_btn = if state.keymapper.hud_edit_mode {
+        widget::button::suggested("F2")
+    } else {
+        widget::button::standard("F2")
+    }
+    .on_press(Message::ToggleKeymapHudEdit);
+
+    let rail = widget::column::with_capacity(11)
         .push(widget::button::standard("«").on_press(Message::ToggleViewportToolbar))
         .push(widget::button::standard("⊞").on_press(Message::FitGuestDisplay))
         .push(widget::button::standard("↻").on_press(Message::ToggleOrientation))
+        .push(hud_btn)
+        .push(widget::button::standard("📷").on_press(Message::CaptureScreenshot))
+        .push(widget::button::standard("🎬").on_press(Message::SaveReplayClip))
         .push(widget::button::standard("P").on_press(Message::PasteHostClipboard))
         .push(widget::button::standard("☾").on_press(Message::HibernateActiveEngine))
         .push(v_spacer())
@@ -271,37 +342,65 @@ fn build_collapsed_side_rail<'a>() -> Element<'a, Message> {
         .into()
 }
 
+fn build_gaming_toolbar_buttons(
+    state: &UiState,
+) -> (
+    Element<'_, Message>,
+    Element<'_, Message>,
+    Element<'_, Message>,
+    Element<'_, Message>,
+) {
+    let next_cas = match state.global_config.cas_sharpness {
+        0 => 35,
+        1..=50 => 65,
+        51..=80 => 95,
+        _ => 0,
+    };
+    let cas_label = if state.global_config.cas_sharpness == 0 {
+        "CAS: Kapalı".to_string()
+    } else {
+        format!("CAS: %{}", state.global_config.cas_sharpness)
+    };
+    let cas_btn = if state.global_config.cas_sharpness > 0 {
+        widget::button::suggested(cas_label)
+    } else {
+        widget::button::standard(cas_label)
+    }
+    .on_press(Message::SetCasSharpness(next_cas))
+    .into();
+
+    let hud_edit_btn = if state.keymapper.hud_edit_mode {
+        widget::button::suggested("F2: Düzenle")
+    } else {
+        widget::button::standard("F2 HUD")
+    }
+    .on_press(Message::ToggleKeymapHudEdit)
+    .into();
+
+    let macro_btn = if state.keymapper.macro_recorder.is_recording() {
+        widget::button::destructive("● Durdur")
+    } else {
+        widget::button::standard("Makro Kayıt")
+    }
+    .on_press(Message::ToggleMacroRecording)
+    .into();
+
+    let clip_btn = if state.viewport.saving_clip {
+        widget::button::suggested("Kaydediliyor...")
+    } else {
+        widget::button::standard("Klip (F10)")
+    }
+    .on_press(Message::SaveReplayClip)
+    .into();
+
+    (cas_btn, hud_edit_btn, macro_btn, clip_btn)
+}
+
 fn build_expanded_side_toolbar(state: &UiState) -> Element<'_, Message> {
     let sp = cosmic::theme::spacing();
-    let fps_btn = if state.keymapper.fps_pointer_locked {
-        widget::button::suggested("FPS Kilidi")
-    } else {
-        widget::button::standard("FPS (F1)")
-    }
-    .on_press(Message::ToggleFpsPointerLock);
+    let (cas_btn, hud_edit_btn, macro_btn, clip_btn) = build_gaming_toolbar_buttons(state);
 
-    let eco_btn = if let Some(inst) = state
-        .viewport
-        .active_instance_id
-        .and_then(|id| state.instances.iter().find(|i| i.id == id))
-    {
-        let b = if inst.eco_mode.enabled {
-            widget::button::suggested("Eco: Açık")
-        } else {
-            widget::button::standard("Eco-Mode")
-        };
-        b.on_press(Message::ToggleInstanceEcoMode(
-            inst.id,
-            !inst.eco_mode.enabled,
-            cosmodroid_core::EcoModePolicy::ThrottleFps,
-        ))
-    } else {
-        widget::button::standard("Eco-Mode").on_press(Message::ToggleContextPage(
-            ContextPage::MultiInstanceManager,
-        ))
-    };
-
-    let col = widget::column::with_capacity(15)
+    let col = widget::column::with_capacity(18)
         .push(widget::button::text("Daralt »").on_press(Message::ToggleViewportToolbar))
         .push(widget::button::suggested("Ekrana Sığdır").on_press(Message::FitGuestDisplay))
         .push(
@@ -312,6 +411,19 @@ fn build_expanded_side_toolbar(state: &UiState) -> Element<'_, Message> {
             })
             .on_press(Message::ToggleOrientation),
         )
+        .push(cas_btn)
+        .push(hud_edit_btn)
+        .push(
+            widget::button::standard(if state.viewport.show_keymap_overlay {
+                "Tuşlar: Açık"
+            } else {
+                "Tuşlar"
+            })
+            .on_press(Message::ToggleKeymapOverlay),
+        )
+        .push(macro_btn)
+        .push(widget::button::standard("Foto (F9)").on_press(Message::CaptureScreenshot))
+        .push(clip_btn)
         .push(widget::button::standard("Yapıştır").on_press(Message::PasteHostClipboard))
         .push(
             widget::button::standard(if state.viewport.muted {
@@ -337,16 +449,6 @@ fn build_expanded_side_toolbar(state: &UiState) -> Element<'_, Message> {
             })
             .on_press(Message::ToggleFpsHud),
         )
-        .push(
-            widget::button::standard(if state.viewport.show_keymap_overlay {
-                "Tuşlar: Açık"
-            } else {
-                "Tuşlar"
-            })
-            .on_press(Message::ToggleKeymapOverlay),
-        )
-        .push(fps_btn)
-        .push(eco_btn)
         .push(
             widget::button::suggested("Keymapper")
                 .on_press(Message::ToggleContextPage(ContextPage::KeymapperEditor)),

@@ -3,6 +3,8 @@
 //! directly inside the `libcosmic` viewport with zero external windows.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cosmic::widget::image::Handle as ImageHandle;
@@ -12,7 +14,8 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::display_bridge::FrameStatsTracker;
+use crate::display_bridge::{FrameStatsTracker, TransportMode};
+use crate::media_capture::{ReplayClipBuffer, SharedReplayBuffer};
 
 const RFB_VERSION_3_8: &[u8; 12] = b"RFB 003.008\n";
 const SECURITY_TYPE_NONE: u8 = 1;
@@ -20,7 +23,6 @@ const ENCODING_RAW: i32 = 0;
 const ENCODING_COPY_RECT: i32 = 1;
 const ENCODING_DESKTOP_SIZE: i32 = -223;
 const MAX_DIMENSION: usize = 8192;
-const TARGET_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Interactive mouse or keyboard input forwarded from the embedded COSMIC viewport to QEMU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +33,7 @@ pub enum VncInputCommand {
     Key { down: bool, keysym: u32 },
 }
 
-/// Live events emitted by the background RFB 3.8 subscription to the `libcosmic` UI loop.
+/// Live events emitted by the background display subscription (`RFB` or `QEMU D-Bus`) to `libcosmic`.
 #[derive(Debug, Clone)]
 pub enum VncStreamEvent {
     /// Handshake succeeded; carries the input sender channel for mouse/keyboard events.
@@ -39,14 +41,18 @@ pub enum VncStreamEvent {
         width: u32,
         height: u32,
         input_tx: mpsc::UnboundedSender<VncInputCommand>,
+        transport: TransportMode,
     },
-    /// New RGBA8888 Android framebuffer ready for direct GPU presentation.
+    /// New RGBA8888 Android framebuffer ready for direct GPU CAS shader or image presentation.
     Frame {
+        seq: u64,
         width: u32,
         height: u32,
+        pixels: Arc<Vec<u8>>,
         handle: ImageHandle,
         fps: f32,
         frame_time_ms: f32,
+        transport: TransportMode,
     },
     /// Socket disconnected or not yet ready (subscription will keep retrying automatically).
     Disconnected(String),
@@ -66,6 +72,8 @@ enum WriterCommand {
 pub fn vnc_display_stream(
     socket_path: PathBuf,
 ) -> impl futures_util::Stream<Item = VncStreamEvent> {
+    let fps = Arc::new(AtomicU32::new(60));
+    let replay = Arc::new(Mutex::new(ReplayClipBuffer::new(false, 10)));
     cosmic::iced::stream::channel(
         8,
         move |mut output: cosmic::iced::futures::channel::mpsc::Sender<VncStreamEvent>| async move {
@@ -75,7 +83,14 @@ pub fn vnc_display_stream(
                     continue;
                 }
 
-                match run_vnc_session(&socket_path, &mut output).await {
+                match run_vnc_session_with_options(
+                    &socket_path,
+                    Arc::clone(&fps),
+                    Arc::clone(&replay),
+                    &mut output,
+                )
+                .await
+                {
                     Ok(()) => {
                         let _ = output
                             .send(VncStreamEvent::Disconnected(
@@ -94,8 +109,10 @@ pub fn vnc_display_stream(
     )
 }
 
-async fn run_vnc_session(
+pub(crate) async fn run_vnc_session_with_options(
     socket_path: &Path,
+    target_fps: Arc<AtomicU32>,
+    replay_buffer: SharedReplayBuffer,
     output: &mut cosmic::iced::futures::channel::mpsc::Sender<VncStreamEvent>,
 ) -> Result<(), String> {
     let mut stream = UnixStream::connect(socket_path)
@@ -160,10 +177,20 @@ async fn run_vnc_session(
             width: u32::from(init_w),
             height: u32::from(init_h),
             input_tx,
+            transport: TransportMode::EmbeddedVnc,
         })
         .await;
 
-    let read_result = run_rfb_reader_loop(&mut read_half, &writer_tx, output, init_w, init_h).await;
+    let read_result = run_rfb_reader_loop(
+        &mut read_half,
+        &writer_tx,
+        output,
+        init_w,
+        init_h,
+        target_fps,
+        replay_buffer,
+    )
+    .await;
 
     drop(writer_tx);
     input_forwarder.abort();
@@ -299,12 +326,15 @@ async fn run_rfb_reader_loop(
     output: &mut cosmic::iced::futures::channel::mpsc::Sender<VncStreamEvent>,
     mut fb_w: u16,
     mut fb_h: u16,
+    target_fps: Arc<AtomicU32>,
+    replay_buffer: SharedReplayBuffer,
 ) -> Result<(), String> {
     let mut framebuffer = vec![0u8; usize::from(fb_w) * usize::from(fb_h) * 4];
     let mut scratch: Vec<u8> = Vec::new();
     let mut stats = FrameStatsTracker::default();
+    let frame_seq = AtomicU64::new(0);
     let mut last_emit = Instant::now()
-        .checked_sub(TARGET_FRAME_INTERVAL)
+        .checked_sub(Duration::from_millis(20))
         .unwrap_or_else(Instant::now);
 
     loop {
@@ -325,34 +355,7 @@ async fn run_rfb_reader_loop(
                 )
                 .await?;
 
-                if dirty && !resized {
-                    let now = Instant::now();
-                    stats.record_frame_at(now);
-                    let handle = ImageHandle::from_rgba(
-                        u32::from(fb_w),
-                        u32::from(fb_h),
-                        framebuffer.clone(),
-                    );
-                    if output
-                        .send(VncStreamEvent::Frame {
-                            width: u32::from(fb_w),
-                            height: u32::from(fb_h),
-                            handle,
-                            fps: stats.fps(),
-                            frame_time_ms: stats.avg_frame_time_ms(),
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return Ok(());
-                    }
-                    let elapsed = now.saturating_duration_since(last_emit);
-                    if let Some(remaining) = TARGET_FRAME_INTERVAL.checked_sub(elapsed) {
-                        tokio::time::sleep(remaining).await;
-                    }
-                    last_emit = Instant::now();
-                }
-
+                // Pipeline the next frame request immediately before UI upload so QEMU stays busy
                 if writer_tx
                     .send(WriterCommand::RequestUpdate {
                         incremental: !resized,
@@ -362,6 +365,45 @@ async fn run_rfb_reader_loop(
                     .is_err()
                 {
                     return Ok(());
+                }
+
+                if dirty && !resized {
+                    let now = Instant::now();
+                    let fps_cap = target_fps.load(Ordering::Relaxed).clamp(15, 240);
+                    let target_interval = Duration::from_micros(1_000_000 / u64::from(fps_cap));
+                    if let Some(remaining) =
+                        target_interval.checked_sub(now.saturating_duration_since(last_emit))
+                    {
+                        tokio::time::sleep(remaining).await;
+                    }
+                    let emit_at = Instant::now();
+                    stats.record_frame_at(emit_at);
+                    last_emit = emit_at;
+
+                    let w = u32::from(fb_w);
+                    let h = u32::from(fb_h);
+                    let pixels = Arc::new(framebuffer.clone());
+                    if let Ok(mut buf) = replay_buffer.lock() {
+                        buf.push_frame(w, h, &pixels);
+                    }
+                    let seq = frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    let handle = ImageHandle::from_rgba(w, h, framebuffer.clone());
+                    if output
+                        .send(VncStreamEvent::Frame {
+                            seq,
+                            width: w,
+                            height: h,
+                            pixels,
+                            handle,
+                            fps: stats.fps(),
+                            frame_time_ms: stats.avg_frame_time_ms(),
+                            transport: TransportMode::EmbeddedVnc,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
                 }
             }
             1 => {
@@ -729,6 +771,7 @@ mod tests {
                 width,
                 height,
                 input_tx,
+                ..
             } => {
                 assert_eq!((width, height), (2, 2));
                 input_tx

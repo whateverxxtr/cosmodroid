@@ -5,7 +5,9 @@
 //! work identically across 1080p, 1440p, and 4K displays.
 
 pub mod engine;
+pub mod game_presets;
 pub mod gamepad;
+pub mod macro_recorder;
 pub mod multitouch;
 pub mod repository;
 pub mod wayland_pointer;
@@ -16,11 +18,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use engine::KeymapperEngine;
+pub use game_presets::{
+    GamePresetMeta, all_game_presets, built_in_game_preset_for, recommended_120fps_hint,
+};
 pub use gamepad::{
     GamepadBinding, GamepadButton, GamepadDeviceInfo, GamepadLayout, GamepadMapper, GamepadMode,
     apply_radial_deadzone, classify_gamepad_layout, default_fps_gamepad_bindings,
     enumerate_gamepads_in, enumerate_linux_gamepads,
 };
+pub use macro_recorder::{MacroRecorder, expand_macro_loop, format_macro_step};
 pub use multitouch::{
     EvdevEvent, FingerOwner, MAX_TOUCH_SLOTS, MultiTouchSynthesizer, TouchAction, TouchFrame,
     TouchPoint, evdev_codes,
@@ -109,6 +115,17 @@ pub enum MacroStep {
     },
 }
 
+/// Visual glyph category used by the transparent in-game `F2` Keymapper HUD overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudControlKind {
+    DPad,
+    Tap,
+    FpsAim,
+    Swipe,
+    MobaSkill,
+    Macro,
+}
+
 /// Individual virtual touch or camera control placed over the Android viewport.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlBinding {
@@ -166,6 +183,78 @@ pub enum ControlBinding {
 }
 
 impl ControlBinding {
+    /// Returns the visual [`HudControlKind`] for rendering inside the transparent `F2` HUD.
+    #[must_use]
+    pub const fn hud_kind(&self) -> HudControlKind {
+        match self {
+            Self::DPad { .. } => HudControlKind::DPad,
+            Self::Tap { .. } | Self::RepeatTap { .. } => HudControlKind::Tap,
+            Self::FpsAim { .. } => HudControlKind::FpsAim,
+            Self::Swipe { .. } => HudControlKind::Swipe,
+            Self::MobaSkillShot { .. } => HudControlKind::MobaSkill,
+            Self::Macro { .. } => HudControlKind::Macro,
+        }
+    }
+
+    /// Returns the normalized anchor point used to position and drag this binding on the HUD.
+    #[must_use]
+    pub fn primary_position(&self) -> Option<NormalizedPoint> {
+        match self {
+            Self::DPad { center, .. }
+            | Self::FpsAim { center, .. }
+            | Self::MobaSkillShot { center, .. } => Some(*center),
+            Self::Tap { position, .. } | Self::RepeatTap { position, .. } => Some(*position),
+            Self::Swipe { from, .. } => Some(*from),
+            Self::Macro { steps, .. } => steps.iter().find_map(|s| match s {
+                MacroStep::Tap { position, .. } => Some(*position),
+                MacroStep::Swipe { from, .. } => Some(*from),
+                MacroStep::Wait { .. } => None,
+            }),
+        }
+    }
+
+    /// Updates the normalized anchor point of this binding (used by live `F2` HUD drag-and-drop).
+    pub fn set_primary_position(&mut self, pos: NormalizedPoint) {
+        let clamped = pos.clamped();
+        match self {
+            Self::DPad { center, .. }
+            | Self::FpsAim { center, .. }
+            | Self::MobaSkillShot { center, .. } => *center = clamped,
+            Self::Tap { position, .. } | Self::RepeatTap { position, .. } => *position = clamped,
+            Self::Swipe { from, to, .. } => {
+                let dx = to.x - from.x;
+                let dy = to.y - from.y;
+                *from = clamped;
+                *to = NormalizedPoint::new(clamped.x + dx, clamped.y + dy);
+            }
+            Self::Macro { steps, .. } => {
+                if let Some(first_pt) = steps.iter_mut().find_map(|s| match s {
+                    MacroStep::Tap { position, .. } => Some(position),
+                    MacroStep::Swipe { from, .. } => Some(from),
+                    MacroStep::Wait { .. } => None,
+                }) {
+                    *first_pt = clamped;
+                }
+            }
+        }
+    }
+
+    /// Returns a compact uppercase keycap badge string (e.g. `"WASD"`, `"SPC"`, `"Q"`, `"F1"`).
+    #[must_use]
+    pub fn short_key_label(&self) -> String {
+        match self {
+            Self::DPad { .. } => "WASD".into(),
+            Self::FpsAim {
+                toggle_lock_key, ..
+            } => compact_key_badge(toggle_lock_key),
+            Self::Tap { key, .. }
+            | Self::Swipe { key, .. }
+            | Self::MobaSkillShot { key, .. }
+            | Self::RepeatTap { key, .. }
+            | Self::Macro { key, .. } => compact_key_badge(key),
+        }
+    }
+
     /// Returns a concise human-readable summary for the COSMIC Keymapper editor and CLI.
     pub fn summary(&self) -> String {
         match self {
@@ -242,6 +331,28 @@ impl ControlBinding {
     }
 }
 
+fn compact_key_badge(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(ch) = trimmed.strip_prefix("Key") {
+        return ch.to_ascii_uppercase();
+    }
+    if let Some(d) = trimmed.strip_prefix("Digit") {
+        return d.to_string();
+    }
+    match trimmed {
+        "Space" => "SPC".into(),
+        "ShiftLeft" | "ShiftRight" => "SHF".into(),
+        "ControlLeft" | "ControlRight" => "CTL".into(),
+        "MouseLeft" => "LMB".into(),
+        "MouseRight" => "RMB".into(),
+        other => other
+            .chars()
+            .take(4)
+            .collect::<String>()
+            .to_ascii_uppercase(),
+    }
+}
+
 /// Built-in starter preset archetype for generating new game profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeymapPresetKind {
@@ -273,6 +384,9 @@ pub struct KeymapProfile {
     pub gamepad_mode: GamepadMode,
     #[serde(default)]
     pub gamepad_bindings: Vec<GamepadBinding>,
+    /// Enable MOBA right-click cursor steering around the D-Pad center.
+    #[serde(default)]
+    pub moba_right_click_move: bool,
 }
 
 impl KeymapProfile {
@@ -320,6 +434,7 @@ impl KeymapProfile {
             ],
             gamepad_mode: GamepadMode::TouchMapped,
             gamepad_bindings: default_fps_gamepad_bindings(),
+            moba_right_click_move: false,
         }
     }
 
@@ -367,6 +482,7 @@ impl KeymapProfile {
             ],
             gamepad_mode: GamepadMode::TouchMapped,
             gamepad_bindings: default_fps_gamepad_bindings(),
+            moba_right_click_move: true,
         }
     }
 
@@ -414,6 +530,7 @@ impl KeymapProfile {
             ],
             gamepad_mode: GamepadMode::TouchMapped,
             gamepad_bindings: default_fps_gamepad_bindings(),
+            moba_right_click_move: false,
         }
     }
 

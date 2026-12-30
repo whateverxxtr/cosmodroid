@@ -85,6 +85,7 @@ impl CosmoDroidApp {
             }
             ViewportInputEvent::UnicodeText(text) => self.spawn_input_guest_text(text),
             ViewportInputEvent::PasteFromHost => self.spawn_paste_host_clipboard(),
+            other => self.handle_stage4_viewport_input(other),
         }
     }
 

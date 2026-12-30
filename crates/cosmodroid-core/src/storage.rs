@@ -42,6 +42,18 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_target_fps() -> u32 {
+    60
+}
+
+const fn default_keymap_hud_opacity() -> u8 {
+    72
+}
+
+const fn default_replay_buffer_secs() -> u16 {
+    30
+}
+
 /// Global user preferences persisted at `~/.config/cosmodroid/config.ron`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -96,6 +108,33 @@ pub struct GlobalConfig {
     /// Register a `StatusNotifierItem` icon in COSMIC's top panel Status Area for quick wake/sleep.
     #[serde(default = "default_true")]
     pub enable_system_tray: bool,
+    /// Target presentation frame rate (`60`, `90`, or `120` FPS) for the embedded GPU viewport.
+    #[serde(default = "default_target_fps")]
+    pub target_fps: u32,
+    /// Prefer QEMU `org.qemu.Display1` D-Bus GL / `DMA-BUF` display transport when QEMU supports it.
+    #[serde(default)]
+    pub prefer_dbus_gpu_display: bool,
+    /// Use the persistent `wgpu` GPU texture & AMD `FidelityFX` CAS WGSL shader pipeline for rendering.
+    #[serde(default = "default_true")]
+    pub use_wgpu_gpu_viewport: bool,
+    /// AMD `FidelityFX` Contrast Adaptive Sharpening intensity (`0` = off, `1..=100` = sharpened).
+    #[serde(default)]
+    pub cas_sharpness: u8,
+    /// Opacity percentage (`15..=100`) of the transparent in-game `F2` Keymapper HUD overlay.
+    #[serde(default = "default_keymap_hud_opacity")]
+    pub keymap_hud_opacity: u8,
+    /// Draw a crisp dynamic center crosshair when FPS mode or pointer lock is active.
+    #[serde(default = "default_true")]
+    pub show_fps_crosshair: bool,
+    /// Maintain a rolling RAM replay ring buffer for instant `F10` clip saving.
+    #[serde(default = "default_true")]
+    pub enable_replay_buffer: bool,
+    /// Rolling clip replay buffer duration in seconds (`10..=60`, default `30`).
+    #[serde(default = "default_replay_buffer_secs")]
+    pub replay_buffer_secs: u16,
+    /// Automatically activate curated built-in keymap profiles when launching supported games.
+    #[serde(default = "default_true")]
+    pub auto_apply_game_profile: bool,
     /// Accumulated active playtime in seconds per Android package name.
     #[serde(default)]
     pub app_playtime_secs: BTreeMap<String, u64>,
@@ -129,6 +168,15 @@ impl Default for GlobalConfig {
             background_eco_sleep_on_close: true,
             forward_android_notifications: true,
             enable_system_tray: true,
+            target_fps: default_target_fps(),
+            prefer_dbus_gpu_display: false,
+            use_wgpu_gpu_viewport: true,
+            cas_sharpness: 0,
+            keymap_hud_opacity: default_keymap_hud_opacity(),
+            show_fps_crosshair: true,
+            enable_replay_buffer: true,
+            replay_buffer_secs: default_replay_buffer_secs(),
+            auto_apply_game_profile: true,
             app_playtime_secs: BTreeMap::new(),
             recent_apps: Vec::new(),
         }

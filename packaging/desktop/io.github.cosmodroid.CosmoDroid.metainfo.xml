@@ -59,6 +59,17 @@
   </requires>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.5.0" date="2026-12-30">
+      <description>
+        <p>Stage 4 60–120 FPS wgpu GPU + AMD FidelityFX CAS Shader Engine, QEMU D-Bus Display Bridge, Live F2 Drag-and-Drop Keymapper HUD, Visual Macro Recorder, Curated 120 FPS Game Profiles, and F9/F10 Instant Screenshot &amp; 30-Second Clip Capture.</p>
+        <ul>
+          <li>Persistent wgpu VRAM texture pipeline with authentic 5-tap AMD FidelityFX CAS WGSL sharpening and live 60/90/120 FPS pacing</li>
+          <li>Pure safe-Rust QEMU org.qemu.Display1 D-Bus GL/DMA-BUF Listener bridge with automatic GL/RFB fallback</li>
+          <li>Live in-game F2 transparent drag-and-drop Keymapper HUD, dynamic FPS crosshair, MOBA right-click movement, and 7 curated 120 FPS game presets</li>
+          <li>Visual Macro Recorder with 1x-10x loop scheduling, pure-Rust F9 PNG screenshots, and F10 rolling 30-second MP4 clip capture</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.4.0" date="2026-12-30">
       <description>
         <p>Stage 3 2-Second VM Instant Resume, Background Eco-Sleep &amp; COSMIC System Tray, Live Android Desktop Notifications, PipeWire 48 kHz Duplex Microphone, and V4L2 USB Webcam Hot-Plug Passthrough.</p>

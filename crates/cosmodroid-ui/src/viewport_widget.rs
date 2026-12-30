@@ -1,6 +1,8 @@
 //! Interactive embedded Android display widget rendering live RGBA8888 frames inside
 //! `libcosmic` with aspect-ratio-preserving mouse, touch-drag, scroll, and keyboard forwarding.
 
+use std::time::Instant;
+
 use cosmic::Element;
 use cosmic::iced::advanced::image::Renderer as ImageRenderer;
 use cosmic::iced::advanced::widget::{Tree, tree};
@@ -11,20 +13,50 @@ use cosmic::iced::keyboard::key::Named;
 use cosmic::iced::{
     Background, Border, Color, Event, Length, Point, Radians, Rectangle, Size, border, keyboard,
 };
+use cosmodroid_input::NormalizedPoint;
 
 use crate::display_bridge::fit_aspect_ratio;
+use crate::viewport_hud::{
+    ViewportHudConfig, draw_viewport_hud, hit_test_hud_binding, point_to_normalized,
+};
 use crate::vnc_client::VncInputCommand;
 
 /// Unified input event emitted by [`AndroidViewportWidget`]:
-/// fast RFB pointer/ASCII key events, Turkish/Unicode IME text, and host `Ctrl+V` paste.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// fast RFB pointer/ASCII key events, Turkish/Unicode IME text, host `Ctrl+V` paste,
+/// `F2` live HUD drag-drop positioning, visual macro capture, and live keymapper execution.
+#[derive(Debug, Clone, PartialEq)]
 pub enum ViewportInputEvent {
-    /// Standard RFB pointer or ASCII/Named key sent straight to QEMU VNC.
+    /// Standard RFB pointer or ASCII/Named key sent straight to QEMU VNC / D-Bus.
     Vnc(VncInputCommand),
     /// Non-ASCII printable Unicode text (e.g. Turkish `ğ, ü, ş, ı, İ, ö, ç`) routed over ADB IME.
     UnicodeText(String),
     /// Host `Ctrl+V` paste request inside the focused Android viewport.
     PasteFromHost,
+    /// Repositioned a keymapper control via `F2` live HUD drag-and-drop.
+    MoveHudBinding {
+        index: usize,
+        position: NormalizedPoint,
+    },
+    /// Selected a keymapper control in `F2` HUD edit mode.
+    SelectHudBinding(usize),
+    /// Captured a tap gesture while Visual Macro Recording is active.
+    MacroTap {
+        position: NormalizedPoint,
+        hold_ms: u32,
+    },
+    /// Captured a swipe gesture while Visual Macro Recording is active.
+    MacroSwipe {
+        from: NormalizedPoint,
+        to: NormalizedPoint,
+        duration_ms: u32,
+    },
+    /// Live mapped key press/release routed to the active Keymapper profile (`WASD`/Skill/Macro).
+    KeymapKey { code: String, pressed: bool },
+    /// MOBA right-click movement steer around the D-Pad anchor.
+    MobaRightClick {
+        position: NormalizedPoint,
+        pressed: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -32,28 +64,36 @@ struct ViewportInteractionState {
     focused: bool,
     button_mask: u8,
     last_guest_pos: (u16, u16),
+    dragging_hud_binding: Option<usize>,
+    macro_press_origin: Option<(NormalizedPoint, Instant)>,
+    moba_rmb_active: bool,
 }
 
-/// Live interactive Android viewport widget backed by an `iced` RGBA `image::Handle`.
+/// Live interactive Android viewport widget with optional backing `image::Handle` (omitted when
+/// backed by the `wgpu` CAS GPU Shader layer in a `Stack`) plus transparent `F2` Keymapper HUD.
 pub struct AndroidViewportWidget<Message> {
-    handle: image::Handle,
+    backing_image: Option<image::Handle>,
     guest_width: u32,
     guest_height: u32,
+    hud: ViewportHudConfig,
     on_input: Box<dyn Fn(ViewportInputEvent) -> Message>,
 }
 
 impl<Message> AndroidViewportWidget<Message> {
-    /// Creates a new interactive Android screen widget presenting `handle` (`guest_width` x `guest_height`).
+    /// Creates an interactive Android viewport presenting `backing_image` (or transparent overlay
+    /// when `None` over the `wgpu` CAS shader) with the given [`ViewportHudConfig`].
     pub fn new(
-        handle: image::Handle,
+        backing_image: Option<image::Handle>,
         guest_width: u32,
         guest_height: u32,
+        hud: ViewportHudConfig,
         on_input: impl Fn(ViewportInputEvent) -> Message + 'static,
     ) -> Self {
         Self {
-            handle,
+            backing_image,
             guest_width: guest_width.max(1),
             guest_height: guest_height.max(1),
+            hud,
             on_input: Box::new(on_input),
         }
     }
@@ -114,40 +154,61 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for AndroidViewpo
     ) {
         let bounds = layout.bounds();
         let state = tree.state.downcast_ref::<ViewportInteractionState>();
-
-        // Edge-to-edge matte canvas behind the Android app surface
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds,
-                border: Border {
-                    color: if state.focused {
-                        Color::from_rgba(0.35, 0.72, 0.98, 0.65)
-                    } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.08)
-                    },
-                    width: if state.focused { 1.5 } else { 1.0 },
-                    radius: border::Radius::from(8.0),
-                },
-                ..renderer::Quad::default()
-            },
-            Background::Color(Color::from_rgb(0.04, 0.05, 0.07)),
-        );
-
         let draw_rect = self.compute_draw_rect(bounds);
-        if draw_rect.width >= 1.0 && draw_rect.height >= 1.0 {
-            renderer.draw_image(
-                image::Image {
-                    handle: self.handle.clone(),
-                    filter_method: image::FilterMethod::Linear,
-                    rotation: Radians(0.0),
-                    border_radius: border::Radius::from(6.0),
-                    opacity: 1.0,
-                    snap: true,
+
+        if let Some(handle) = &self.backing_image {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: Border {
+                        color: if state.focused {
+                            Color::from_rgba(0.35, 0.72, 0.98, 0.65)
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                        },
+                        width: if state.focused { 1.5 } else { 1.0 },
+                        radius: border::Radius::from(8.0),
+                    },
+                    ..renderer::Quad::default()
                 },
-                draw_rect,
-                bounds,
+                Background::Color(Color::from_rgb(0.04, 0.05, 0.07)),
+            );
+            if draw_rect.width >= 1.0 && draw_rect.height >= 1.0 {
+                renderer.draw_image(
+                    image::Image {
+                        handle: handle.clone(),
+                        filter_method: image::FilterMethod::Linear,
+                        rotation: Radians(0.0),
+                        border_radius: border::Radius::from(6.0),
+                        opacity: 1.0,
+                        snap: true,
+                    },
+                    draw_rect,
+                    bounds,
+                );
+            }
+        } else if state.focused {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: Border {
+                        color: Color::from_rgba(0.35, 0.78, 0.98, 0.55),
+                        width: 1.5,
+                        radius: border::Radius::from(6.0),
+                    },
+                    ..renderer::Quad::default()
+                },
+                Background::Color(Color::TRANSPARENT),
             );
         }
+
+        draw_viewport_hud(
+            renderer,
+            draw_rect,
+            bounds,
+            &self.hud,
+            state.dragging_hud_binding,
+        );
     }
 
     fn update(
@@ -168,7 +229,7 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for AndroidViewpo
             Event::Mouse(mouse_evt) => {
                 self.handle_mouse_event(state, *mouse_evt, draw_rect, cursor, shell);
             }
-            Event::Keyboard(kbd_evt) if state.focused => {
+            Event::Keyboard(kbd_evt) if state.focused && !self.hud.edit_mode => {
                 self.handle_keyboard_event(kbd_evt, shell);
             }
             _ => {}
@@ -177,13 +238,25 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for AndroidViewpo
 
     fn mouse_interaction(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         layout: layout::Layout<'_>,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
         _renderer: &cosmic::Renderer,
     ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<ViewportInteractionState>();
         let draw_rect = self.compute_draw_rect(layout.bounds());
+        if self.hud.edit_mode {
+            if state.dragging_hud_binding.is_some() {
+                return mouse::Interaction::Grabbing;
+            }
+            if let Some(pos) = cursor.position()
+                && hit_test_hud_binding(&self.hud.bindings, pos, draw_rect).is_some()
+            {
+                return mouse::Interaction::Grab;
+            }
+            return mouse::Interaction::Crosshair;
+        }
         if cursor.position().is_some_and(|p| draw_rect.contains(p)) {
             mouse::Interaction::Pointer
         } else {
@@ -199,7 +272,7 @@ impl<Message> AndroidViewportWidget<Message> {
         )));
     }
 
-    fn handle_mouse_event(
+    fn handle_hud_edit_mouse(
         &self,
         state: &mut ViewportInteractionState,
         mouse_evt: mouse::Event,
@@ -208,7 +281,56 @@ impl<Message> AndroidViewportWidget<Message> {
         shell: &mut Shell<'_, Message>,
     ) {
         match mouse_evt {
+            mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                if let Some(pos) = cursor.position()
+                    && let Some(idx) = hit_test_hud_binding(&self.hud.bindings, pos, draw_rect)
+                {
+                    state.dragging_hud_binding = Some(idx);
+                    shell.publish((self.on_input)(ViewportInputEvent::SelectHudBinding(idx)));
+                    shell.capture_event();
+                }
+            }
             mouse::Event::CursorMoved { position } => {
+                if let Some(idx) = state.dragging_hud_binding {
+                    let norm = point_to_normalized(position, draw_rect);
+                    shell.publish((self.on_input)(ViewportInputEvent::MoveHudBinding {
+                        index: idx,
+                        position: norm,
+                    }));
+                    shell.capture_event();
+                }
+            }
+            mouse::Event::ButtonReleased(mouse::Button::Left)
+                if state.dragging_hud_binding.take().is_some() =>
+            {
+                shell.capture_event();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_mouse_event(
+        &self,
+        state: &mut ViewportInteractionState,
+        mouse_evt: mouse::Event,
+        draw_rect: Rectangle,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if self.hud.edit_mode {
+            self.handle_hud_edit_mouse(state, mouse_evt, draw_rect, cursor, shell);
+            return;
+        }
+        match mouse_evt {
+            mouse::Event::CursorMoved { position } => {
+                if state.moba_rmb_active {
+                    let norm = point_to_normalized(position, draw_rect);
+                    shell.publish((self.on_input)(ViewportInputEvent::MobaRightClick {
+                        position: norm,
+                        pressed: true,
+                    }));
+                    return;
+                }
                 if let Some((gx, gy)) =
                     map_point_to_guest(position, draw_rect, self.guest_width, self.guest_height)
                 {
@@ -228,9 +350,26 @@ impl<Message> AndroidViewportWidget<Message> {
             mouse::Event::ButtonPressed(btn) => {
                 let inside = cursor.position().and_then(|pos| {
                     map_point_to_guest(pos, draw_rect, self.guest_width, self.guest_height)
+                        .map(|g| (pos, g))
                 });
-                if let Some((gx, gy)) = inside {
+                if let Some((pos, (gx, gy))) = inside {
                     state.focused = true;
+                    if btn == mouse::Button::Right
+                        && self.hud.keymap_runtime_active
+                        && self.hud.moba_right_click_move
+                    {
+                        state.moba_rmb_active = true;
+                        shell.publish((self.on_input)(ViewportInputEvent::MobaRightClick {
+                            position: point_to_normalized(pos, draw_rect),
+                            pressed: true,
+                        }));
+                        shell.capture_event();
+                        return;
+                    }
+                    if btn == mouse::Button::Left && self.hud.macro_recording {
+                        state.macro_press_origin =
+                            Some((point_to_normalized(pos, draw_rect), Instant::now()));
+                    }
                     state.last_guest_pos = (gx, gy);
                     state.button_mask |= mouse_button_bit(btn);
                     self.publish_pointer(shell, gx, gy, state.button_mask);
@@ -240,16 +379,7 @@ impl<Message> AndroidViewportWidget<Message> {
                 }
             }
             mouse::Event::ButtonReleased(btn) => {
-                let bit = mouse_button_bit(btn);
-                if (state.button_mask & bit) != 0 {
-                    state.button_mask &= !bit;
-                    let (gx, gy) = cursor.position().map_or(state.last_guest_pos, |pos| {
-                        clamp_point_to_guest(pos, draw_rect, self.guest_width, self.guest_height)
-                    });
-                    state.last_guest_pos = (gx, gy);
-                    self.publish_pointer(shell, gx, gy, state.button_mask);
-                    shell.capture_event();
-                }
+                self.handle_mouse_button_released(state, btn, draw_rect, cursor, shell);
             }
             mouse::Event::WheelScrolled { delta } => {
                 let Some(pos) = cursor.position() else {
@@ -278,6 +408,64 @@ impl<Message> AndroidViewportWidget<Message> {
         }
     }
 
+    fn handle_mouse_button_released(
+        &self,
+        state: &mut ViewportInteractionState,
+        btn: mouse::Button,
+        draw_rect: Rectangle,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if btn == mouse::Button::Right && state.moba_rmb_active {
+            state.moba_rmb_active = false;
+            let norm = cursor
+                .position()
+                .map_or(NormalizedPoint::new(0.5, 0.5), |p| {
+                    point_to_normalized(p, draw_rect)
+                });
+            shell.publish((self.on_input)(ViewportInputEvent::MobaRightClick {
+                position: norm,
+                pressed: false,
+            }));
+            shell.capture_event();
+            return;
+        }
+        if btn == mouse::Button::Left
+            && self.hud.macro_recording
+            && let Some((from, started)) = state.macro_press_origin.take()
+        {
+            let to = cursor
+                .position()
+                .map_or(from, |p| point_to_normalized(p, draw_rect));
+            let elapsed_ms = u32::try_from(started.elapsed().as_millis())
+                .unwrap_or(60)
+                .max(25);
+            let dist = (to.x - from.x).hypot(to.y - from.y);
+            if dist >= 0.035 {
+                shell.publish((self.on_input)(ViewportInputEvent::MacroSwipe {
+                    from,
+                    to,
+                    duration_ms: elapsed_ms.clamp(60, 2_000),
+                }));
+            } else {
+                shell.publish((self.on_input)(ViewportInputEvent::MacroTap {
+                    position: from,
+                    hold_ms: elapsed_ms.clamp(30, 1_500),
+                }));
+            }
+        }
+        let bit = mouse_button_bit(btn);
+        if (state.button_mask & bit) != 0 {
+            state.button_mask &= !bit;
+            let (gx, gy) = cursor.position().map_or(state.last_guest_pos, |pos| {
+                clamp_point_to_guest(pos, draw_rect, self.guest_width, self.guest_height)
+            });
+            state.last_guest_pos = (gx, gy);
+            self.publish_pointer(shell, gx, gy, state.button_mask);
+            shell.capture_event();
+        }
+    }
+
     fn handle_keyboard_event(&self, kbd_evt: &keyboard::Event, shell: &mut Shell<'_, Message>) {
         match kbd_evt {
             keyboard::Event::KeyPressed {
@@ -286,46 +474,30 @@ impl<Message> AndroidViewportWidget<Message> {
                 modifiers,
                 text,
                 ..
-            } => {
-                if modifiers.control()
-                    && !modifiers.alt()
-                    && !modifiers.logo()
-                    && matches!(key, keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v"))
-                {
-                    shell.publish((self.on_input)(ViewportInputEvent::PasteFromHost));
-                    shell.capture_event();
-                    return;
-                }
-                if !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
-                    let unicode_candidate = text.as_deref().or_else(|| match modified_key {
-                        keyboard::Key::Character(s) => Some(s.as_str()),
-                        _ => None,
-                    });
-                    if let Some(txt) = unicode_candidate
-                        && should_route_as_unicode_text(txt)
-                    {
-                        shell.publish((self.on_input)(ViewportInputEvent::UnicodeText(
-                            txt.to_string(),
-                        )));
-                        shell.capture_event();
-                        return;
-                    }
-                }
-                if let Some(keysym) =
-                    iced_key_to_x11_keysym(modified_key).or_else(|| iced_key_to_x11_keysym(key))
-                {
-                    shell.publish((self.on_input)(ViewportInputEvent::Vnc(
-                        VncInputCommand::Key { down: true, keysym },
-                    )));
-                    shell.capture_event();
-                }
-            }
+            } => self.handle_key_pressed(key, modified_key, *modifiers, text.as_deref(), shell),
             keyboard::Event::KeyReleased {
                 key,
                 modified_key,
                 modifiers,
                 ..
             } => {
+                if matches!(
+                    key,
+                    keyboard::Key::Named(Named::F1 | Named::F2 | Named::F9 | Named::F10)
+                ) {
+                    return;
+                }
+                if self.hud.keymap_runtime_active
+                    && let Some(code) = iced_key_to_keymap_code(key)
+                    && self.binding_uses_key(&code)
+                {
+                    shell.publish((self.on_input)(ViewportInputEvent::KeymapKey {
+                        code,
+                        pressed: false,
+                    }));
+                    shell.capture_event();
+                    return;
+                }
                 if !modifiers.control()
                     && !modifiers.alt()
                     && matches!(modified_key, keyboard::Key::Character(s) if should_route_as_unicode_text(s))
@@ -347,6 +519,125 @@ impl<Message> AndroidViewportWidget<Message> {
             }
             keyboard::Event::ModifiersChanged(_) => {}
         }
+    }
+
+    fn handle_key_pressed(
+        &self,
+        key: &keyboard::Key,
+        modified_key: &keyboard::Key,
+        modifiers: keyboard::Modifiers,
+        text: Option<&str>,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if matches!(
+            key,
+            keyboard::Key::Named(Named::F1 | Named::F2 | Named::F9 | Named::F10)
+        ) {
+            return;
+        }
+        if modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            && matches!(key, keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v"))
+        {
+            shell.publish((self.on_input)(ViewportInputEvent::PasteFromHost));
+            shell.capture_event();
+            return;
+        }
+        if self.hud.keymap_runtime_active
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            && let Some(code) = iced_key_to_keymap_code(key)
+            && self.binding_uses_key(&code)
+        {
+            shell.publish((self.on_input)(ViewportInputEvent::KeymapKey {
+                code,
+                pressed: true,
+            }));
+            shell.capture_event();
+            return;
+        }
+        if !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
+            let unicode_candidate = text.or_else(|| match modified_key {
+                keyboard::Key::Character(s) => Some(s.as_str()),
+                _ => None,
+            });
+            if let Some(txt) = unicode_candidate
+                && should_route_as_unicode_text(txt)
+            {
+                shell.publish((self.on_input)(ViewportInputEvent::UnicodeText(
+                    txt.to_string(),
+                )));
+                shell.capture_event();
+                return;
+            }
+        }
+        if let Some(keysym) =
+            iced_key_to_x11_keysym(modified_key).or_else(|| iced_key_to_x11_keysym(key))
+        {
+            shell.publish((self.on_input)(ViewportInputEvent::Vnc(
+                VncInputCommand::Key { down: true, keysym },
+            )));
+            shell.capture_event();
+        }
+    }
+
+    fn binding_uses_key(&self, code: &str) -> bool {
+        self.hud.bindings.iter().any(|b| match b {
+            cosmodroid_input::ControlBinding::DPad {
+                up,
+                down,
+                left,
+                right,
+                ..
+            } => {
+                up.eq_ignore_ascii_case(code)
+                    || down.eq_ignore_ascii_case(code)
+                    || left.eq_ignore_ascii_case(code)
+                    || right.eq_ignore_ascii_case(code)
+            }
+            cosmodroid_input::ControlBinding::Tap { key, .. }
+            | cosmodroid_input::ControlBinding::Swipe { key, .. }
+            | cosmodroid_input::ControlBinding::MobaSkillShot { key, .. }
+            | cosmodroid_input::ControlBinding::RepeatTap { key, .. }
+            | cosmodroid_input::ControlBinding::Macro { key, .. } => key.eq_ignore_ascii_case(code),
+            cosmodroid_input::ControlBinding::FpsAim {
+                toggle_lock_key, ..
+            } => toggle_lock_key.eq_ignore_ascii_case(code),
+        })
+    }
+}
+
+/// Maps an `iced` [`keyboard::Key`] into `CosmoDroid`'s canonical keymapper code (`KeyW`, `Space`, etc.).
+#[must_use]
+pub fn iced_key_to_keymap_code(key: &keyboard::Key) -> Option<String> {
+    match key {
+        keyboard::Key::Named(named) => match named {
+            Named::Tab => Some("Tab".into()),
+            Named::Shift => Some("ShiftLeft".into()),
+            Named::Control => Some("ControlLeft".into()),
+            Named::F1 => Some("F1".into()),
+            Named::F2 => Some("F2".into()),
+            _ => None,
+        },
+        keyboard::Key::Character(ch) => {
+            let mut chars = ch.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            if c == ' ' {
+                Some("Space".into())
+            } else if c.is_ascii_alphabetic() {
+                Some(format!("Key{}", c.to_ascii_uppercase()))
+            } else if c.is_ascii_digit() {
+                Some(format!("Digit{c}"))
+            } else {
+                None
+            }
+        }
+        keyboard::Key::Unidentified => None,
     }
 }
 

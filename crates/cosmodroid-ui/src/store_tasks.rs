@@ -25,13 +25,21 @@ impl CosmoDroidApp {
         Subscription::run_with(socket, daemon_event_stream)
     }
 
-    /// Background `Subscription` streaming live RGBA8888 frames over the active instance's
-    /// local Unix RFB (VNC) socket (`-display egl-headless` / `-display none` + `-vnc unix:...`).
+    /// Background `Subscription` streaming live RGBA8888 frames at `60–120 FPS` over either
+    /// QEMU `org.qemu.Display1` D-Bus GL or pipelined Unix RFB, feeding the `F9`/`F10` replay buffer.
     pub(crate) fn vnc_display_subscription(&self) -> Subscription<Message> {
-        let Some(socket) = self.state.viewport.vnc_socket_path.clone() else {
+        if self.state.viewport.dbus_socket_path.is_none()
+            && self.state.viewport.vnc_socket_path.is_none()
+        {
             return Subscription::none();
+        }
+        let key = DisplayStreamKey {
+            dbus_socket: self.state.viewport.dbus_socket_path.clone(),
+            vnc_socket: self.state.viewport.vnc_socket_path.clone(),
+            target_fps: std::sync::Arc::clone(&self.state.viewport.target_fps_atomic),
+            replay_buffer: std::sync::Arc::clone(&self.state.viewport.replay_buffer),
         };
-        Subscription::run_with(socket, vnc_event_stream)
+        Subscription::run_with(key, adaptive_event_stream)
     }
 
     /// Inline Store Account / Login drawer opened from the Store's top-right `Giriş Yap` button.
@@ -1059,6 +1067,7 @@ impl CosmoDroidApp {
         self.state.viewport.active_app_label = Some(label.clone());
         self.state.viewport.reveal_raw_viewport = false;
         self.state.viewport.last_app_launched_at = Some(std::time::Instant::now());
+        self.maybe_auto_apply_game_profile(&package_name);
         self.activate_section(crate::state::AppSection::Instances);
         self.attach_vnc_if_available(instance_id);
 
@@ -1240,13 +1249,34 @@ fn daemon_event_stream(
     ))
 }
 
-#[allow(clippy::ptr_arg)]
-fn vnc_event_stream(
-    socket: &PathBuf,
+#[derive(Clone)]
+struct DisplayStreamKey {
+    dbus_socket: Option<PathBuf>,
+    vnc_socket: Option<PathBuf>,
+    target_fps: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    replay_buffer: crate::media_capture::SharedReplayBuffer,
+}
+
+impl std::hash::Hash for DisplayStreamKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.dbus_socket.hash(state);
+        self.vnc_socket.hash(state);
+    }
+}
+
+fn adaptive_event_stream(
+    key: &DisplayStreamKey,
 ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Message> + Send>> {
     use futures_util::StreamExt;
-    let socket = socket.clone();
-    Box::pin(crate::vnc_client::vnc_display_stream(socket).map(Message::VncEvent))
+    Box::pin(
+        crate::dbus_display::adaptive_display_stream(
+            key.dbus_socket.clone(),
+            key.vnc_socket.clone(),
+            std::sync::Arc::clone(&key.target_fps),
+            std::sync::Arc::clone(&key.replay_buffer),
+        )
+        .map(Message::VncEvent),
+    )
 }
 
 async fn run_direct_catalog_download(

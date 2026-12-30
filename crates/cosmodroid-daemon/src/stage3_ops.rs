@@ -329,3 +329,47 @@ fn resolve_cached_icon_file(
     }
     None
 }
+
+impl Orchestrator {
+    pub(crate) async fn handle_inject_guest_gesture(
+        &self,
+        instance_id: &str,
+        x1: u32,
+        y1: u32,
+        x2: Option<u32>,
+        y2: Option<u32>,
+        duration_ms: u32,
+    ) -> DaemonResponse {
+        let Some((port, _)) = self.resolve_adb_fallback_port(instance_id).await else {
+            return DaemonResponse::Error {
+                code: "not_running".into(),
+                message: "Jest göndermek için çalışan bir Android motoru gerekli.".into(),
+            };
+        };
+        match crate::adb_bridge::inject_guest_gesture(port, x1, y1, x2, y2, duration_ms).await {
+            Ok(()) => DaemonResponse::Ok,
+            Err((code, message)) => DaemonResponse::Error { code, message },
+        }
+    }
+
+    pub(crate) async fn handle_capture_screenshot(
+        &self,
+        instance_id: &str,
+        output_path: &str,
+    ) -> DaemonResponse {
+        let Some((port, _)) = self.resolve_adb_fallback_port(instance_id).await else {
+            return DaemonResponse::Error {
+                code: "not_running".into(),
+                message: "Ekran görüntüsü almak için çalışan bir Android motoru gerekli.".into(),
+            };
+        };
+        let target = PathBuf::from(output_path);
+        match crate::adb_bridge::capture_screenshot_png(port, &target).await {
+            Ok(bytes) => DaemonResponse::MediaCaptured {
+                path: target.display().to_string(),
+                bytes,
+            },
+            Err((code, message)) => DaemonResponse::Error { code, message },
+        }
+    }
+}
