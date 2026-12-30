@@ -15,6 +15,18 @@ use cosmic::iced::{
 use crate::display_bridge::fit_aspect_ratio;
 use crate::vnc_client::VncInputCommand;
 
+/// Unified input event emitted by [`AndroidViewportWidget`]:
+/// fast RFB pointer/ASCII key events, Turkish/Unicode IME text, and host `Ctrl+V` paste.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewportInputEvent {
+    /// Standard RFB pointer or ASCII/Named key sent straight to QEMU VNC.
+    Vnc(VncInputCommand),
+    /// Non-ASCII printable Unicode text (e.g. Turkish `ğ, ü, ş, ı, İ, ö, ç`) routed over ADB IME.
+    UnicodeText(String),
+    /// Host `Ctrl+V` paste request inside the focused Android viewport.
+    PasteFromHost,
+}
+
 #[derive(Debug, Default)]
 struct ViewportInteractionState {
     focused: bool,
@@ -27,7 +39,7 @@ pub struct AndroidViewportWidget<Message> {
     handle: image::Handle,
     guest_width: u32,
     guest_height: u32,
-    on_input: Box<dyn Fn(VncInputCommand) -> Message>,
+    on_input: Box<dyn Fn(ViewportInputEvent) -> Message>,
 }
 
 impl<Message> AndroidViewportWidget<Message> {
@@ -36,7 +48,7 @@ impl<Message> AndroidViewportWidget<Message> {
         handle: image::Handle,
         guest_width: u32,
         guest_height: u32,
-        on_input: impl Fn(VncInputCommand) -> Message + 'static,
+        on_input: impl Fn(ViewportInputEvent) -> Message + 'static,
     ) -> Self {
         Self {
             handle,
@@ -103,22 +115,22 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for AndroidViewpo
         let bounds = layout.bounds();
         let state = tree.state.downcast_ref::<ViewportInteractionState>();
 
-        // Deep matte canvas behind the aspect-fitted Android display
+        // Edge-to-edge matte canvas behind the Android app surface
         renderer.fill_quad(
             renderer::Quad {
                 bounds,
                 border: Border {
                     color: if state.focused {
-                        Color::from_rgb(0.35, 0.72, 0.98)
+                        Color::from_rgba(0.35, 0.72, 0.98, 0.65)
                     } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.08)
                     },
-                    width: if state.focused { 2.0 } else { 1.0 },
-                    radius: border::Radius::from(10.0),
+                    width: if state.focused { 1.5 } else { 1.0 },
+                    radius: border::Radius::from(8.0),
                 },
                 ..renderer::Quad::default()
             },
-            Background::Color(Color::from_rgb(0.05, 0.06, 0.08)),
+            Background::Color(Color::from_rgb(0.04, 0.05, 0.07)),
         );
 
         let draw_rect = self.compute_draw_rect(bounds);
@@ -181,6 +193,12 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for AndroidViewpo
 }
 
 impl<Message> AndroidViewportWidget<Message> {
+    fn publish_pointer(&self, shell: &mut Shell<'_, Message>, x: u16, y: u16, button_mask: u8) {
+        shell.publish((self.on_input)(ViewportInputEvent::Vnc(
+            VncInputCommand::Pointer { x, y, button_mask },
+        )));
+    }
+
     fn handle_mouse_event(
         &self,
         state: &mut ViewportInteractionState,
@@ -195,11 +213,7 @@ impl<Message> AndroidViewportWidget<Message> {
                     map_point_to_guest(position, draw_rect, self.guest_width, self.guest_height)
                 {
                     state.last_guest_pos = (gx, gy);
-                    shell.publish((self.on_input)(VncInputCommand::Pointer {
-                        x: gx,
-                        y: gy,
-                        button_mask: state.button_mask,
-                    }));
+                    self.publish_pointer(shell, gx, gy, state.button_mask);
                 } else if state.button_mask != 0 {
                     let (gx, gy) = clamp_point_to_guest(
                         position,
@@ -208,11 +222,7 @@ impl<Message> AndroidViewportWidget<Message> {
                         self.guest_height,
                     );
                     state.last_guest_pos = (gx, gy);
-                    shell.publish((self.on_input)(VncInputCommand::Pointer {
-                        x: gx,
-                        y: gy,
-                        button_mask: state.button_mask,
-                    }));
+                    self.publish_pointer(shell, gx, gy, state.button_mask);
                 }
             }
             mouse::Event::ButtonPressed(btn) => {
@@ -223,11 +233,7 @@ impl<Message> AndroidViewportWidget<Message> {
                     state.focused = true;
                     state.last_guest_pos = (gx, gy);
                     state.button_mask |= mouse_button_bit(btn);
-                    shell.publish((self.on_input)(VncInputCommand::Pointer {
-                        x: gx,
-                        y: gy,
-                        button_mask: state.button_mask,
-                    }));
+                    self.publish_pointer(shell, gx, gy, state.button_mask);
                     shell.capture_event();
                 } else {
                     state.focused = false;
@@ -241,11 +247,7 @@ impl<Message> AndroidViewportWidget<Message> {
                         clamp_point_to_guest(pos, draw_rect, self.guest_width, self.guest_height)
                     });
                     state.last_guest_pos = (gx, gy);
-                    shell.publish((self.on_input)(VncInputCommand::Pointer {
-                        x: gx,
-                        y: gy,
-                        button_mask: state.button_mask,
-                    }));
+                    self.publish_pointer(shell, gx, gy, state.button_mask);
                     shell.capture_event();
                 }
             }
@@ -268,16 +270,8 @@ impl<Message> AndroidViewportWidget<Message> {
                 } else {
                     return;
                 };
-                shell.publish((self.on_input)(VncInputCommand::Pointer {
-                    x: gx,
-                    y: gy,
-                    button_mask: state.button_mask | scroll_bit,
-                }));
-                shell.publish((self.on_input)(VncInputCommand::Pointer {
-                    x: gx,
-                    y: gy,
-                    button_mask: state.button_mask,
-                }));
+                self.publish_pointer(shell, gx, gy, state.button_mask | scroll_bit);
+                self.publish_pointer(shell, gx, gy, state.button_mask);
                 shell.capture_event();
             }
             mouse::Event::CursorEntered | mouse::Event::CursorLeft => {}
@@ -285,22 +279,83 @@ impl<Message> AndroidViewportWidget<Message> {
     }
 
     fn handle_keyboard_event(&self, kbd_evt: &keyboard::Event, shell: &mut Shell<'_, Message>) {
-        let (down, key, modified_key) = match kbd_evt {
+        match kbd_evt {
             keyboard::Event::KeyPressed {
-                key, modified_key, ..
-            } => (true, key, modified_key),
+                key,
+                modified_key,
+                modifiers,
+                text,
+                ..
+            } => {
+                if modifiers.control()
+                    && !modifiers.alt()
+                    && !modifiers.logo()
+                    && matches!(key, keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v"))
+                {
+                    shell.publish((self.on_input)(ViewportInputEvent::PasteFromHost));
+                    shell.capture_event();
+                    return;
+                }
+                if !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
+                    let unicode_candidate = text.as_deref().or_else(|| match modified_key {
+                        keyboard::Key::Character(s) => Some(s.as_str()),
+                        _ => None,
+                    });
+                    if let Some(txt) = unicode_candidate
+                        && should_route_as_unicode_text(txt)
+                    {
+                        shell.publish((self.on_input)(ViewportInputEvent::UnicodeText(
+                            txt.to_string(),
+                        )));
+                        shell.capture_event();
+                        return;
+                    }
+                }
+                if let Some(keysym) =
+                    iced_key_to_x11_keysym(modified_key).or_else(|| iced_key_to_x11_keysym(key))
+                {
+                    shell.publish((self.on_input)(ViewportInputEvent::Vnc(
+                        VncInputCommand::Key { down: true, keysym },
+                    )));
+                    shell.capture_event();
+                }
+            }
             keyboard::Event::KeyReleased {
-                key, modified_key, ..
-            } => (false, key, modified_key),
-            keyboard::Event::ModifiersChanged(_) => return,
-        };
-        if let Some(keysym) =
-            iced_key_to_x11_keysym(modified_key).or_else(|| iced_key_to_x11_keysym(key))
-        {
-            shell.publish((self.on_input)(VncInputCommand::Key { down, keysym }));
-            shell.capture_event();
+                key,
+                modified_key,
+                modifiers,
+                ..
+            } => {
+                if !modifiers.control()
+                    && !modifiers.alt()
+                    && matches!(modified_key, keyboard::Key::Character(s) if should_route_as_unicode_text(s))
+                {
+                    shell.capture_event();
+                    return;
+                }
+                if let Some(keysym) =
+                    iced_key_to_x11_keysym(modified_key).or_else(|| iced_key_to_x11_keysym(key))
+                {
+                    shell.publish((self.on_input)(ViewportInputEvent::Vnc(
+                        VncInputCommand::Key {
+                            down: false,
+                            keysym,
+                        },
+                    )));
+                    shell.capture_event();
+                }
+            }
+            keyboard::Event::ModifiersChanged(_) => {}
         }
     }
+}
+
+/// Returns `true` when `text` contains printable non-ASCII Unicode characters (such as Turkish
+/// `ğ, Ğ, ü, Ü, ş, Ş, ı, İ, ö, Ö, ç, Ç`) that QEMU's US-QWERTY VNC scancode table drops and
+/// must be routed through `CosmoDroid`'s ADB Unicode IME bridge instead.
+#[must_use]
+pub fn should_route_as_unicode_text(text: &str) -> bool {
+    !text.is_empty() && text.chars().any(|c| !c.is_ascii() && !c.is_control())
 }
 
 fn mouse_button_bit(button: mouse::Button) -> u8 {
@@ -445,5 +500,22 @@ mod tests {
             iced_key_to_x11_keysym(&keyboard::Key::Character("ğ".into())),
             Some(0x0100_0000 | ('ğ' as u32))
         );
+    }
+
+    #[test]
+    fn routes_turkish_and_unicode_characters_via_ime_bridge() {
+        for ch in [
+            "ğ", "Ğ", "ü", "Ü", "ş", "Ş", "ı", "İ", "ö", "Ö", "ç", "Ç", "€",
+        ] {
+            assert!(
+                should_route_as_unicode_text(ch),
+                "expected '{ch}' to route via Unicode IME bridge"
+            );
+        }
+        assert!(!should_route_as_unicode_text(""));
+        assert!(!should_route_as_unicode_text("a"));
+        assert!(!should_route_as_unicode_text("Hello 123!"));
+        assert!(!should_route_as_unicode_text("\n"));
+        assert!(!should_route_as_unicode_text("\x08"));
     }
 }

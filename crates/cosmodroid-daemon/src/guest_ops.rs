@@ -265,6 +265,59 @@ impl Orchestrator {
         }
     }
 
+    pub(crate) async fn handle_resize_guest_display(
+        &self,
+        instance_id: &str,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    ) -> DaemonResponse {
+        let Some((port, _)) = self.resolve_adb_fallback_port(instance_id).await else {
+            return DaemonResponse::Error {
+                code: "instance_not_running".into(),
+                message: "Ekran boyutlandırma için çalışan bir Android motoru gerekli.".into(),
+            };
+        };
+        match crate::adb_bridge::set_display_geometry(port, width, height, dpi).await {
+            Ok(()) => DaemonResponse::Ok,
+            Err((code, message)) => DaemonResponse::Error { code, message },
+        }
+    }
+
+    pub(crate) async fn handle_input_guest_text(
+        &self,
+        instance_id: &str,
+        text: &str,
+    ) -> DaemonResponse {
+        let Some((port, _)) = self.resolve_adb_fallback_port(instance_id).await else {
+            return DaemonResponse::Error {
+                code: "instance_not_running".into(),
+                message: "Metin girişi için çalışan bir Android motoru gerekli.".into(),
+            };
+        };
+        match crate::adb_bridge::input_unicode_text(port, text).await {
+            Ok(()) => DaemonResponse::Ok,
+            Err((code, message)) => DaemonResponse::Error { code, message },
+        }
+    }
+
+    pub(crate) async fn handle_push_file_to_guest(
+        &self,
+        instance_id: &str,
+        host_path: &str,
+    ) -> DaemonResponse {
+        let Some((port, _)) = self.resolve_adb_fallback_port(instance_id).await else {
+            return DaemonResponse::Error {
+                code: "instance_not_running".into(),
+                message: "Dosya aktarımı için çalışan bir Android motoru gerekli.".into(),
+            };
+        };
+        match crate::adb_bridge::push_file_and_scan(port, Path::new(host_path)).await {
+            Ok(guest_path) => DaemonResponse::GuestFilePushed { guest_path },
+            Err((code, message)) => DaemonResponse::Error { code, message },
+        }
+    }
+
     pub(crate) async fn resolve_adb_fallback_port(&self, instance_id: &str) -> Option<(u16, Uuid)> {
         let uuid = Uuid::parse_str(instance_id).ok()?;
         let config = self.repo.get_instance(uuid).ok()?;

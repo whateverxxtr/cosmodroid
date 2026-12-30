@@ -80,6 +80,10 @@ pub struct GlobalConfig {
     /// When `true`, skip the native COSMIC boot splash and show raw GRUB / Android boot frames.
     #[serde(default)]
     pub show_raw_boot_screen: bool,
+    /// When `true`, automatically return to `CosmoDroid`'s `Uygulamalarım` view if the user exits
+    /// an Android app back to the Android home launcher instead of showing the Bliss OS desktop.
+    #[serde(default = "default_true")]
+    pub hide_android_desktop: bool,
     /// Accumulated active playtime in seconds per Android package name.
     #[serde(default)]
     pub app_playtime_secs: BTreeMap<String, u64>,
@@ -108,6 +112,7 @@ impl Default for GlobalConfig {
             onboarding_completed: false,
             auto_start_engine_on_launch: true,
             show_raw_boot_screen: false,
+            hide_android_desktop: true,
             app_playtime_secs: BTreeMap::new(),
             recent_apps: Vec::new(),
         }

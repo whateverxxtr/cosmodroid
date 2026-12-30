@@ -196,6 +196,13 @@ pub struct ImageDownloadProgressUi {
     pub status_text: String,
 }
 
+/// Open Android application tab displayed in the BlueStacks-style top tab strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAppTab {
+    pub package_name: String,
+    pub label: String,
+}
+
 /// State of the embedded Android app viewport & slim side control bar.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -212,6 +219,7 @@ pub struct ViewportState {
     pub show_fps_hud: bool,
     pub show_keymap_overlay: bool,
     pub muted: bool,
+    pub toolbar_collapsed: bool,
     pub fps: f32,
     pub frame_time_ms: f32,
     pub status_banner: String,
@@ -222,6 +230,10 @@ pub struct ViewportState {
     pub active_app_label: Option<String>,
     pub pending_launch_package: Option<String>,
     pub playtime_ticks_unsaved: u32,
+    pub last_app_launched_at: Option<std::time::Instant>,
+    pub last_host_window_size: Option<(u32, u32)>,
+    pub last_guest_resize_sent: Option<(u32, u32)>,
+    pub last_resize_sent_at: Option<std::time::Instant>,
 }
 
 impl Default for ViewportState {
@@ -239,6 +251,7 @@ impl Default for ViewportState {
             show_fps_hud: false,
             show_keymap_overlay: false,
             muted: false,
+            toolbar_collapsed: false,
             fps: 0.0,
             frame_time_ms: 0.0,
             status_banner: "Uygulamalarım rafından bir uygulama açın.".into(),
@@ -249,6 +262,10 @@ impl Default for ViewportState {
             active_app_label: None,
             pending_launch_package: None,
             playtime_ticks_unsaved: 0,
+            last_app_launched_at: None,
+            last_host_window_size: None,
+            last_guest_resize_sent: None,
+            last_resize_sent_at: None,
         }
     }
 }
@@ -408,6 +425,8 @@ pub struct UiState {
     pub device_profiles: Vec<DeviceProfile>,
     pub create_draft: CreateInstanceDraft,
     pub viewport: ViewportState,
+    pub open_app_tabs: Vec<OpenAppTab>,
+    pub dragging_file_over: bool,
     pub library_query: String,
     pub auto_warm_attempted: bool,
     pub guest_apps_synced_for_boot: bool,
@@ -491,6 +510,104 @@ impl UiState {
             .find(|s| s.id == id_str)
             .is_some_and(|s| s.boot_completed)
             || self.viewport.boot_completed
+    }
+
+    /// Returns the foreground Android package reported for the active engine instance, if known.
+    pub fn active_foreground_package(&self) -> Option<&str> {
+        let id_str = self.viewport.active_instance_id?.to_string();
+        self.live_summaries
+            .iter()
+            .find(|s| s.id == id_str)
+            .and_then(|s| s.foreground_package.as_deref())
+    }
+
+    /// Opens or focuses a BlueStacks-style tab for `package_name` (capping open tabs at 8).
+    pub fn open_or_focus_app_tab(&mut self, package_name: &str, label: String) {
+        if let Some(existing) = self
+            .open_app_tabs
+            .iter_mut()
+            .find(|t| t.package_name == package_name)
+        {
+            if !label.is_empty() {
+                existing.label = label;
+            }
+            return;
+        }
+        if self.open_app_tabs.len() >= 8 {
+            let remove_idx = self
+                .open_app_tabs
+                .iter()
+                .position(|t| {
+                    self.viewport.active_app_package.as_deref() != Some(t.package_name.as_str())
+                })
+                .unwrap_or(0);
+            self.open_app_tabs.remove(remove_idx);
+        }
+        self.open_app_tabs.push(OpenAppTab {
+            package_name: package_name.to_string(),
+            label,
+        });
+    }
+
+    /// Closes an open app tab. If it was the active foreground app, selects the next remaining tab
+    /// (returning its package name so the caller can bring it to front) or clears active app state.
+    pub fn close_app_tab(&mut self, package_name: &str) -> Option<String> {
+        self.open_app_tabs
+            .retain(|t| t.package_name != package_name);
+        if self.viewport.active_app_package.as_deref() == Some(package_name) {
+            if let Some(next) = self.open_app_tabs.last().cloned() {
+                self.viewport.active_app_package = Some(next.package_name.clone());
+                self.viewport.active_app_label = Some(next.label);
+                return Some(next.package_name);
+            }
+            self.viewport.active_app_package = None;
+            self.viewport.active_app_label = None;
+        }
+        None
+    }
+
+    /// Computes optimal even guest display dimensions `(width, height, dpi)` matching the current
+    /// host window size, collapsible toolbar width, and `Landscape`/`Portrait` orientation.
+    #[must_use]
+    pub fn compute_target_guest_geometry(&self) -> (u32, u32, u32) {
+        let (win_w, win_h) = self.viewport.last_host_window_size.unwrap_or((1440, 860));
+        let nav_chrome = if win_w >= 960 { 220 } else { 0 };
+        let toolbar_chrome = if self.viewport.toolbar_collapsed {
+            58
+        } else {
+            132
+        };
+        let avail_w = win_w
+            .saturating_sub(nav_chrome + toolbar_chrome + 24)
+            .clamp(480, 2560);
+        let avail_h = win_h.saturating_sub(96).clamp(480, 1600);
+
+        let (raw_w, raw_h) = match self.viewport.orientation {
+            Orientation::Landscape => {
+                if avail_w >= avail_h {
+                    (avail_w, avail_h)
+                } else {
+                    (avail_h.max(avail_w), avail_w.min(avail_h).max(480))
+                }
+            }
+            Orientation::Portrait => {
+                let target_h = avail_h.clamp(800, 1920);
+                let target_w = (target_h * 9 / 16).clamp(480, avail_w.min(1080));
+                (target_w, target_h)
+            }
+        };
+
+        let width = (raw_w.clamp(480, 2560)) & !1;
+        let height = (raw_h.clamp(480, 2560)) & !1;
+        let min_dim = width.min(height);
+        let dpi = if min_dim >= 1080 {
+            320
+        } else if min_dim >= 800 {
+            280
+        } else {
+            240
+        };
+        (width, height, dpi)
     }
 
     /// Returns `true` while the active Android VM is booting and raw GRUB/boot frames should be
@@ -931,6 +1048,8 @@ mod tests {
             device_profiles: DeviceProfile::built_in_presets(),
             create_draft: CreateInstanceDraft::default(),
             viewport: ViewportState::default(),
+            open_app_tabs: Vec::new(),
+            dragging_file_over: false,
             library_query: String::new(),
             auto_warm_attempted: false,
             guest_apps_synced_for_boot: false,
@@ -1044,6 +1163,7 @@ mod tests {
             eco_mode_enabled: false,
             eco_target_fps: 15,
             boot_completed: false,
+            foreground_package: None,
         });
         assert!(state.should_mask_boot_screen());
 
@@ -1085,5 +1205,46 @@ mod tests {
         let filtered = state.filtered_installed_apps();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].package_name, "org.videolan.vlc");
+    }
+
+    #[test]
+    fn manages_open_app_tabs_and_focus_fallback() {
+        let mut state = sample_state();
+        state.open_or_focus_app_tab("org.videolan.vlc", "VLC".into());
+        state.open_or_focus_app_tab("com.aurora.store", "Aurora".into());
+        state.open_or_focus_app_tab("org.videolan.vlc", "VLC Player".into());
+        assert_eq!(state.open_app_tabs.len(), 2);
+        assert_eq!(state.open_app_tabs[0].label, "VLC Player");
+
+        state.viewport.active_app_package = Some("com.aurora.store".into());
+        let next = state.close_app_tab("com.aurora.store");
+        assert_eq!(next.as_deref(), Some("org.videolan.vlc"));
+        assert_eq!(
+            state.viewport.active_app_package.as_deref(),
+            Some("org.videolan.vlc")
+        );
+
+        let none_left = state.close_app_tab("org.videolan.vlc");
+        assert!(none_left.is_none());
+        assert_eq!(state.open_app_tabs.len(), 0);
+        assert!(state.viewport.active_app_package.is_none());
+    }
+
+    #[test]
+    fn computes_even_guest_display_geometry_for_landscape_and_portrait() {
+        let mut state = sample_state();
+        state.viewport.last_host_window_size = Some((1920, 1080));
+        state.viewport.orientation = Orientation::Landscape;
+        let (lw, lh, ldpi) = state.compute_target_guest_geometry();
+        assert_eq!(lw % 2, 0);
+        assert_eq!(lh % 2, 0);
+        assert!(lw > lh);
+        assert!((240..=320).contains(&ldpi));
+
+        state.viewport.orientation = Orientation::Portrait;
+        let (pw, ph, _pdpi) = state.compute_target_guest_geometry();
+        assert_eq!(pw % 2, 0);
+        assert_eq!(ph % 2, 0);
+        assert!(ph > pw);
     }
 }

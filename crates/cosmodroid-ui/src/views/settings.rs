@@ -232,11 +232,15 @@ fn cosmic_theme_card(state: &UiState) -> Element<'_, Message> {
 fn engine_and_instances_card(state: &UiState) -> Element<'_, Message> {
     let sp = cosmic::theme::spacing();
     let header =
-        widget::row::with_capacity(4)
+        widget::row::with_capacity(5)
             .push(widget::text::title4(
                 "Android Motoru & Örnek Yönetimi (Gelişmiş)",
             ))
             .push(h_spacer())
+            .push(
+                widget::button::standard("Android Masaüstünü Aç (Gelişmiş)")
+                    .on_press(Message::OpenRawAndroidDesktop),
+            )
             .push(widget::button::standard("Çoklu Örnek / Sync").on_press(
                 Message::ToggleContextPage(crate::state::ContextPage::MultiInstanceManager),
             ))
@@ -310,6 +314,15 @@ fn global_preferences_section(state: &UiState) -> Element<'_, Message> {
             .control(
                 widget::toggler(state.global_config.auto_start_engine_on_launch)
                     .on_toggle(Message::SetAutoStartEngineOnLaunch),
+            ),
+        )
+        .add(
+            widget::settings::item::builder(
+                "Android masaüstünü gizle (uygulama kapanınca Uygulamalarım'a dön)",
+            )
+            .control(
+                widget::toggler(state.global_config.hide_android_desktop)
+                    .on_toggle(Message::SetHideAndroidDesktop),
             ),
         )
         .add(

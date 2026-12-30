@@ -1,5 +1,5 @@
 Name:           cosmodroid
-Version:        1.2.0
+Version:        1.3.0
 Release:        1%{?dist}
 Summary:        COSMIC-native, KVM + VirtIO-GPU Android emulator for Linux
 License:        GPL-3.0-or-later
@@ -17,6 +17,7 @@ BuildRequires:  systemd-rpm-macros
 Recommends:     qemu-system-x86-core
 Recommends:     qemu-img
 Recommends:     android-tools
+Recommends:     wl-clipboard
 Recommends:     mesa-vulkan-drivers
 Recommends:     pipewire
 

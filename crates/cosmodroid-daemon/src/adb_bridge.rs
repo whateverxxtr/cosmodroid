@@ -101,6 +101,300 @@ pub async fn apply_immersive_zero_bars(port: u16) -> Result<(), (String, String)
     Ok(())
 }
 
+/// Queries the currently focused foreground Android package via `dumpsys window` / `dumpsys activity`.
+pub async fn query_foreground_package(port: u16) -> Option<String> {
+    let serial = format!("127.0.0.1:{port}");
+    let out = run_adb(
+        &["-s", &serial, "shell", "dumpsys", "window", "windows"],
+        ADB_BOOT_PROBE_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    if out.success
+        && let Some(pkg) = parse_foreground_package_from_dumpsys(&out.stdout)
+    {
+        return Some(pkg);
+    }
+    let act = run_adb(
+        &["-s", &serial, "shell", "dumpsys", "activity", "activities"],
+        ADB_BOOT_PROBE_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    if act.success {
+        return parse_foreground_package_from_dumpsys(&act.stdout);
+    }
+    None
+}
+
+/// Extracts the active Android package name from `dumpsys window` or `dumpsys activity` output.
+#[must_use]
+pub fn parse_foreground_package_from_dumpsys(raw: &str) -> Option<String> {
+    const MARKERS: &[&str] = &[
+        "mCurrentFocus=Window{",
+        "mFocusedApp=ActivityRecord{",
+        "topResumedActivity=ActivityRecord{",
+        "mResumedActivity: ActivityRecord{",
+    ];
+    for marker in MARKERS {
+        for line in raw.lines() {
+            let Some(after) = line.split_once(marker).map(|(_, rhs)| rhs) else {
+                continue;
+            };
+            if let Some(pkg) = extract_component_package(after) {
+                return Some(pkg);
+            }
+        }
+    }
+    None
+}
+
+fn extract_component_package(fragment: &str) -> Option<String> {
+    for token in fragment.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| matches!(c, '{' | '}' | ',' | ';'));
+        if let Some((pkg, activity)) = cleaned.split_once('/')
+            && !pkg.is_empty()
+            && !activity.is_empty()
+            && pkg.contains('.')
+            && pkg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Some(pkg.to_string());
+        }
+    }
+    None
+}
+
+/// Returns `true` when `pkg` is a known Android home launcher / desktop shell package
+/// (used by `CosmoDroid`'s "Zero Android Desktop" auto-return guard).
+#[must_use]
+pub fn is_android_launcher_package(pkg: &str) -> bool {
+    let lower = pkg.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "com.android.launcher"
+            | "com.android.launcher2"
+            | "com.android.launcher3"
+            | "com.google.android.apps.nexuslauncher"
+            | "com.blissos.launcher"
+            | "org.blissos.launcher"
+            | "foundation.e.blisslauncher"
+            | "com.farmerbb.taskbar"
+            | "com.farmerbb.taskbar.support"
+            | "ch.deletescape.lawnchair"
+            | "ch.deletescape.lawnchair.plah"
+            | "com.android.tv.launcher"
+            | "com.android.car.carlauncher"
+            | "com.android.systemui"
+    ) || lower.contains("launcher3")
+        || (lower.contains("bliss") && lower.contains("launcher"))
+}
+
+/// Clamps requested guest display dimensions to safe even pixels and reasonable DPI bounds.
+#[must_use]
+pub fn clamp_display_geometry(width: u32, height: u32, dpi: u32) -> (u32, u32, u32) {
+    let w = (width.clamp(480, 3840) / 2) * 2;
+    let h = (height.clamp(480, 2160) / 2) * 2;
+    let d = dpi.clamp(120, 480);
+    (w, h, d)
+}
+
+/// Dynamically resizes Android's framebuffer (`wm size` + `wm density`) to match the host
+/// `CosmoDroid` viewport edge-to-edge without black letterbox bars, then re-applies immersive mode.
+pub async fn set_display_geometry(
+    port: u16,
+    width: u32,
+    height: u32,
+    dpi: u32,
+) -> Result<(), (String, String)> {
+    let serial = ensure_connected(port).await?;
+    let (w, h, d) = clamp_display_geometry(width, height, dpi);
+    let size_arg = format!("{w}x{h}");
+    let dpi_arg = d.to_string();
+
+    let sz = run_adb(
+        &["-s", &serial, "shell", "wm", "size", &size_arg],
+        ADB_CMD_TIMEOUT,
+    )
+    .await?;
+    if !sz.success {
+        return Err((
+            "adb_resize_failed".into(),
+            non_empty_detail(&sz.stdout, &sz.stderr),
+        ));
+    }
+    let _ = run_adb(
+        &["-s", &serial, "shell", "wm", "density", &dpi_arg],
+        ADB_CMD_TIMEOUT,
+    )
+    .await;
+    let _ = apply_immersive_zero_bars(port).await;
+    info!(
+        serial,
+        width = w,
+        height = h,
+        dpi = d,
+        "resized Android guest display"
+    );
+    Ok(())
+}
+
+/// Injects Unicode text (including Turkish characters `ğ, ü, ş, ı, İ, ö, ç` and pasted strings)
+/// into the focused Android text field via Android 12+ clipboard + `KEYCODE_PASTE` (`279`),
+/// falling back to `input text` for simple ASCII strings.
+pub async fn input_unicode_text(port: u16, text: &str) -> Result<(), (String, String)> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let serial = ensure_connected(port).await?;
+    let simple_ascii = text.len() <= 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b',' | b'-' | b'_' | b' '));
+    if simple_ascii {
+        let escaped = text.replace(' ', "%s");
+        let out = run_adb(
+            &["-s", &serial, "shell", "input", "text", &escaped],
+            ADB_CMD_TIMEOUT,
+        )
+        .await?;
+        if out.success {
+            return Ok(());
+        }
+    }
+
+    let quoted = posix_shell_quote(text);
+    let clip = run_adb(
+        &[
+            "-s",
+            &serial,
+            "shell",
+            "cmd",
+            "clipboard",
+            "set-text",
+            &quoted,
+        ],
+        ADB_CMD_TIMEOUT,
+    )
+    .await?;
+    if !clip.success {
+        return Err((
+            "adb_unicode_input_failed".into(),
+            non_empty_detail(&clip.stdout, &clip.stderr),
+        ));
+    }
+    let paste = run_adb(
+        &["-s", &serial, "shell", "input", "keyevent", "279"],
+        ADB_CMD_TIMEOUT,
+    )
+    .await?;
+    if !paste.success {
+        return Err((
+            "adb_paste_failed".into(),
+            non_empty_detail(&paste.stdout, &paste.stderr),
+        ));
+    }
+    Ok(())
+}
+
+/// Safely quotes arbitrary UTF-8 text for Android's POSIX `/system/bin/sh` (`adb shell`).
+#[must_use]
+fn posix_shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Pushes a host file into Android's `/sdcard/Download/CosmoDroid/` directory and broadcasts
+/// `MEDIA_SCANNER_SCAN_FILE` so photos, videos, and documents appear immediately in Android apps.
+pub async fn push_file_and_scan(port: u16, host_path: &Path) -> Result<String, (String, String)> {
+    if !host_path.is_file() {
+        return Err((
+            "file_not_found".into(),
+            format!("Dosya bulunamadı: {}", host_path.display()),
+        ));
+    }
+    let raw_name = host_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("dosya");
+    let safe_name = sanitize_guest_filename(raw_name);
+    let guest_dir = "/sdcard/Download/CosmoDroid";
+    let guest_path = format!("{guest_dir}/{safe_name}");
+    let host_str = host_path.to_string_lossy().into_owned();
+
+    let serial = ensure_connected(port).await?;
+    let _ = run_adb(
+        &["-s", &serial, "shell", "mkdir", "-p", guest_dir],
+        ADB_CMD_TIMEOUT,
+    )
+    .await;
+    let push = run_adb(
+        &["-s", &serial, "push", &host_str, &guest_path],
+        ADB_INSTALL_TIMEOUT,
+    )
+    .await?;
+    if !push.success {
+        return Err((
+            "adb_push_failed".into(),
+            format!(
+                "Dosya Android'e aktarılamadı: {}",
+                non_empty_detail(&push.stdout, &push.stderr)
+            ),
+        ));
+    }
+    let file_uri = format!("file://{guest_path}");
+    let _ = run_adb(
+        &[
+            "-s",
+            &serial,
+            "shell",
+            "am",
+            "broadcast",
+            "-a",
+            "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+            "-d",
+            &file_uri,
+        ],
+        ADB_CMD_TIMEOUT,
+    )
+    .await;
+    info!(serial, guest_path, "pushed host file to Android guest");
+    Ok(guest_path)
+}
+
+#[must_use]
+pub fn sanitize_guest_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.');
+    if trimmed.is_empty() {
+        "cosmodroid_file".into()
+    } else {
+        trimmed.replace(' ', "_")
+    }
+}
+
 /// Ensures `adb` is connected to `127.0.0.1:<port>` and the guest responds as `device`.
 pub async fn ensure_connected(port: u16) -> Result<String, (String, String)> {
     let serial = format!("127.0.0.1:{port}");
@@ -371,8 +665,17 @@ pub async fn inject_keyevent(port: u16, keycode: u32) -> Result<(), (String, Str
 /// Writes text to Android's clipboard (Android 12+ `cmd clipboard set-text` with fallback).
 pub async fn set_clipboard(port: u16, text: &str) -> Result<(), (String, String)> {
     let serial = ensure_connected(port).await?;
+    let quoted = posix_shell_quote(text);
     let out = run_adb(
-        &["-s", &serial, "shell", "cmd", "clipboard", "set-text", text],
+        &[
+            "-s",
+            &serial,
+            "shell",
+            "cmd",
+            "clipboard",
+            "set-text",
+            &quoted,
+        ],
         ADB_CMD_TIMEOUT,
     )
     .await?;
@@ -381,7 +684,7 @@ pub async fn set_clipboard(port: u16, text: &str) -> Result<(), (String, String)
     }
     // Fallback for older Android versions: input text directly if short single-line
     if !text.contains('\n') && text.len() <= 256 {
-        let escaped = text.replace(' ', "%s");
+        let escaped = posix_shell_quote(&text.replace(' ', "%s"));
         let fallback = run_adb(
             &["-s", &serial, "shell", "input", "text", &escaped],
             ADB_CMD_TIMEOUT,
@@ -838,6 +1141,42 @@ package:com.example.mygame
         assert_eq!(
             parse_aapt_application_label(sample).as_deref(),
             Some("Demo Uygulama")
+        );
+    }
+
+    #[test]
+    fn parses_foreground_package_and_classifies_android_launchers() {
+        let dumpsys = "\
+  mCurrentFocus=Window{1a2b3c4 u0 com.supercell.brawlstars/com.supercell.titan.GameApp}
+  mFocusedApp=ActivityRecord{9a8b7c u0 com.supercell.brawlstars/.GameApp t42}
+";
+        let pkg = parse_foreground_package_from_dumpsys(dumpsys).unwrap();
+        assert_eq!(pkg, "com.supercell.brawlstars");
+        assert!(!is_android_launcher_package(&pkg));
+
+        let launcher_dump = "  topResumedActivity=ActivityRecord{deadbeef u0 com.android.launcher3/.uioverrides.QuickstepLauncher t1}\n";
+        let launcher_pkg = parse_foreground_package_from_dumpsys(launcher_dump).unwrap();
+        assert_eq!(launcher_pkg, "com.android.launcher3");
+        assert!(is_android_launcher_package(&launcher_pkg));
+        assert!(is_android_launcher_package("foundation.e.blisslauncher"));
+        assert!(is_android_launcher_package("com.farmerbb.taskbar"));
+    }
+
+    #[test]
+    fn clamps_display_geometry_and_sanitizes_guest_filenames() {
+        assert_eq!(clamp_display_geometry(1367, 769, 600), (1366, 768, 480));
+        assert_eq!(clamp_display_geometry(200, 100, 80), (480, 480, 120));
+        assert_eq!(
+            sanitize_guest_filename("..ekran görüntüsü (1).png"),
+            "ekran_görüntüsü__1_.png"
+        );
+    }
+
+    #[test]
+    fn quotes_turkish_and_shell_metacharacters_safely() {
+        assert_eq!(
+            posix_shell_quote("Türkiye'nin $100 & en iyisi; ğüşıİöç"),
+            "'Türkiye'\\''nin $100 & en iyisi; ğüşıİöç'"
         );
     }
 }

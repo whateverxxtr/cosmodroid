@@ -1053,8 +1053,12 @@ impl CosmoDroidApp {
         let label = self.state.app_label_for(&package_name);
         self.state.global_config.record_app_launch(&package_name);
         self.persist_global_config();
+        self.state
+            .open_or_focus_app_tab(&package_name, label.clone());
         self.state.viewport.active_app_package = Some(package_name.clone());
         self.state.viewport.active_app_label = Some(label.clone());
+        self.state.viewport.reveal_raw_viewport = false;
+        self.state.viewport.last_app_launched_at = Some(std::time::Instant::now());
         self.activate_section(crate::state::AppSection::Instances);
         self.attach_vnc_if_available(instance_id);
 
@@ -1085,7 +1089,7 @@ impl CosmoDroidApp {
         self.state.last_toast = Some(format!("'{label}' başlatılıyor..."));
         let socket = self.paths.daemon_socket();
         let pkg_reply = package_name.clone();
-        Task::perform(
+        let launch_task = Task::perform(
             async move {
                 let mut client = DaemonClient::connect(&socket, "cosmodroid-ui")
                     .await
@@ -1110,7 +1114,13 @@ impl CosmoDroidApp {
                     result: res,
                 })
             },
-        )
+        );
+
+        if self.state.viewport.last_guest_resize_sent.is_none() {
+            let fit_task = self.spawn_fit_guest_display(false);
+            return Task::batch([launch_task, fit_task]);
+        }
+        launch_task
     }
 
     /// Asynchronously fetches and caches real PNG app icons for featured F-Droid apps
@@ -1159,7 +1169,7 @@ impl CosmoDroidApp {
         )
     }
 
-    fn resolve_target_instance_id(&self) -> Option<uuid::Uuid> {
+    pub(crate) fn resolve_target_instance_id(&self) -> Option<uuid::Uuid> {
         self.state
             .viewport
             .active_instance_id

@@ -55,6 +55,8 @@ pub struct InstanceSummary {
     pub eco_target_fps: u32,
     #[serde(default)]
     pub boot_completed: bool,
+    #[serde(default)]
+    pub foreground_package: Option<String>,
 }
 
 /// Compact search result card returned to the COSMIC Store UI.
@@ -409,6 +411,20 @@ pub enum DaemonRequest {
         instance_id: String,
         text: String,
     },
+    ResizeGuestDisplay {
+        instance_id: String,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    },
+    InputGuestText {
+        instance_id: String,
+        text: String,
+    },
+    PushFileToGuest {
+        instance_id: String,
+        host_path: String,
+    },
     GetPlayAuthStatus,
     AuthenticatePlayAnonymous {
         dispenser_url: Option<String>,
@@ -554,6 +570,9 @@ pub enum DaemonResponse {
     },
     GuestApps {
         apps: Vec<InstalledAppInfo>,
+    },
+    GuestFilePushed {
+        guest_path: String,
     },
     StoreResults {
         items: Vec<StoreSearchSummary>,

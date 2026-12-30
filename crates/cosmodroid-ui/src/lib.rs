@@ -8,6 +8,7 @@ mod multi_instance_tasks;
 mod release_tasks;
 pub mod state;
 mod store_tasks;
+mod viewport_tasks;
 pub mod viewport_widget;
 pub mod views;
 pub mod vnc_client;

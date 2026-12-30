@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-30
+
+### Added — Stage 2: BlueStacks-Style App Tabs, Zero Android Desktop, Dynamic `wm size`, Turkish IME & Drag-and-Drop Bridge
+- **BlueStacks-Style Top Application Tab Strip (`cosmodroid-ui::views::app_tabs`)**:
+  - Added a persistent top tab bar (`Uygulamalarım`, `Mağaza`, plus live running Android application tabs with extracted mini icons, instant tab switching, and `×` close buttons that gracefully force-stop the app via `DaemonRequest::StopApp` and return to the next open tab or `Uygulamalarım`).
+  - Removed redundant card chrome above the embedded Android canvas so active apps run edge-to-edge in a true full-bleed COSMIC layout, paired with a collapsible slim side rail (`Daralt »` / `«`).
+- **Zero Android Desktop Auto-Return Guard (`cosmodroid-daemon`, `cosmodroid-ui`, `cosmodroid-core`)**:
+  - Added non-blocking background foreground-package probing (`dumpsys activity activities` / `dumpsys window`) exposed on `InstanceSummary.foreground_package` and an Android launcher classifier (`is_android_launcher_package`).
+  - When an app exits back to the Android launcher (with a 6-second launch grace period and `hide_android_desktop = true`), `CosmoDroid` automatically returns to `Uygulamalarım` so users never get stranded on a bare Android home screen. Advanced users can still open the raw Android desktop on demand via **Ayarlar → Android Masaüstünü Aç (Gelişmiş)**.
+- **Dynamic Edge-to-Edge Resolution (`wm size` / `wm density`)**:
+  - Added `DaemonRequest::ResizeGuestDisplay` (`adb_bridge::set_display_geometry`) with clamped even-pixel geometry and automatic immersive re-application.
+  - `CosmoDroid` automatically fits guest resolution on first app launch, on Portrait/Landscape orientation toggle, on side-toolbar collapse/expand, via the 1-click **`Ekrana Sığdır`** button, and on debounced host window resize (`>= 64px` / `1.5s`).
+- **Native Turkish Keyboard Unicode IME & Host Clipboard Paste (`Ctrl+V`)**:
+  - Extended `AndroidViewportWidget` (`ViewportInputEvent::UnicodeText` & `PasteFromHost`) and added `DaemonRequest::InputGuestText` (`adb_bridge::input_unicode_text`) so Turkish characters (`ğ, Ğ, ü, Ü, ş, Ş, ı, İ, ö, Ö, ç, Ç`) and `Ctrl+V` / **`Yapıştır`** pastes (`wl-paste` / `xclip` / `xsel`) work seamlessly inside Android without being dropped by QEMU's US-QWERTY VNC scancode table.
+- **Drag-and-Drop File & `.apk/.xapk` Bridge**:
+  - Added `DaemonRequest::PushFileToGuest` (`adb_bridge::push_file_and_scan`) pushing dropped images, videos, and documents to `/sdcard/Download/CosmoDroid/` with automatic Android MediaScanner indexing, while dropped `.apk`/`.xapk`/`.apkm`/`.apks` archives install directly with 1 drop and a live drop-zone banner.
+
 ## [1.2.0] - 2026-12-29
 
 ### Added — Stage 1: Invisible Background Engine, App-First COSMIC Launcher & Real APK Icons

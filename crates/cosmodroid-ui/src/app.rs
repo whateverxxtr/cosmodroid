@@ -10,7 +10,7 @@ use cosmic::prelude::*;
 use cosmic::widget::{self, about::About, icon, menu, nav_bar};
 use cosmodroid_core::{
     APP_ID, APP_NAME, ConfigRepository, CosmoDroidPaths, DeviceProfile, EcoModePolicy,
-    HypervisorKind, InstanceConfig, Orientation,
+    HypervisorKind, InstanceConfig,
 };
 use cosmodroid_daemon::DaemonClient;
 use cosmodroid_doctor::{HostReport, run_diagnostics};
@@ -34,6 +34,7 @@ use crate::state::{
     PlayAuthUiState, StoreCategory, StoreSourceFilter, StoreTab, UiState, UpdaterUiState,
     ViewportState,
 };
+use crate::viewport_widget::ViewportInputEvent;
 use crate::views;
 use crate::vnc_client::{VncInputCommand, VncStreamEvent};
 
@@ -85,7 +86,20 @@ pub enum Message {
     OpenInstanceViewport(Uuid),
     SelectTargetInstance(Uuid),
     VncEvent(VncStreamEvent),
-    VncInput(VncInputCommand),
+    ViewportInput(ViewportInputEvent),
+    SwitchToAppTab(String),
+    CloseAppTab(String),
+    AppTabStopped(Result<String, String>),
+    ToggleViewportToolbar,
+    FitGuestDisplay,
+    GuestDisplayResized(Result<String, String>),
+    GuestTextSent(Result<(), String>),
+    PasteHostClipboard,
+    WindowResized(u32, u32),
+    FileHoveredOverWindow(bool),
+    FilesDroppedOnWindow(Vec<PathBuf>),
+    GuestFilePushed(Result<String, String>),
+    OpenRawAndroidDesktop,
     RunDoctor,
     DoctorCompleted(Box<HostReport>),
     RefreshDaemon,
@@ -169,6 +183,7 @@ pub enum Message {
     SetEcoMode(bool),
     SetAutoStartEngineOnLaunch(bool),
     SetShowRawBootScreen(bool),
+    SetHideAndroidDesktop(bool),
     ToggleOrientation,
     ToggleMute,
     ToggleFpsHud,
@@ -517,12 +532,18 @@ impl cosmic::Application for CosmoDroidApp {
             .copied()
             .unwrap_or(AppSection::Library);
 
+        let tab_bar = views::app_tabs::view(&self.state, active);
         let page = match active {
             AppSection::Library => views::library::view(&self.state),
             AppSection::Store => views::store::view(&self.state),
             AppSection::Instances => views::instances::view(&self.state),
             AppSection::Settings => views::settings::view(&self.state),
         };
+
+        let mut root = widget::column::with_capacity(3)
+            .push(tab_bar)
+            .push(page)
+            .height(Length::Fill);
 
         if let Some(toast) = &self.state.last_toast {
             let sp = cosmic::theme::spacing();
@@ -537,18 +558,38 @@ impl cosmic::Application for CosmoDroidApp {
             .width(Length::Fill)
             .class(cosmic::style::Container::Card);
 
-            widget::column::with_capacity(2)
-                .push(page)
-                .push(bar)
-                .height(Length::Fill)
-                .into()
-        } else {
-            page
+            root = root.push(bar);
         }
+
+        root.into()
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
-        let quick_launch_hotkey = cosmic::iced::event::listen_with(|event, status, _id| {
+        let window_and_hotkey_events = cosmic::iced::event::listen_with(|event, status, _id| {
+            match event {
+                cosmic::iced::Event::Window(
+                    cosmic::iced::window::Event::Opened { size, .. }
+                    | cosmic::iced::window::Event::Resized(size),
+                ) => {
+                    let (w, h) = window_size_to_u32(size);
+                    if w > 0 && h > 0 {
+                        return Some(Message::WindowResized(w, h));
+                    }
+                    return None;
+                }
+                cosmic::iced::Event::Window(cosmic::iced::window::Event::FileHovered(_)) => {
+                    return Some(Message::FileHoveredOverWindow(true));
+                }
+                cosmic::iced::Event::Window(cosmic::iced::window::Event::FilesHoveredLeft) => {
+                    return Some(Message::FileHoveredOverWindow(false));
+                }
+                cosmic::iced::Event::Window(cosmic::iced::window::Event::FileDropped(paths))
+                    if !paths.is_empty() =>
+                {
+                    return Some(Message::FilesDroppedOnWindow(paths));
+                }
+                _ => {}
+            }
             if status == cosmic::iced::event::Status::Captured {
                 return None;
             }
@@ -568,7 +609,7 @@ impl cosmic::Application for CosmoDroidApp {
             cosmic::iced::time::every(Duration::from_secs(5)).map(|_| Message::RefreshDaemon),
             cosmic::iced::time::every(Duration::from_secs(300))
                 .map(|_| Message::PeriodicSelfUpdateCheck),
-            quick_launch_hotkey,
+            window_and_hotkey_events,
             self.daemon_events_subscription(),
             self.vnc_display_subscription(),
         ])
@@ -722,6 +763,8 @@ impl CosmoDroidApp {
                 active_instance_id,
                 ..ViewportState::default()
             },
+            open_app_tabs: Vec::new(),
+            dragging_file_over: false,
             library_query: String::new(),
             auto_warm_attempted: false,
             guest_apps_synced_for_boot: false,
@@ -852,6 +895,21 @@ impl CosmoDroidApp {
             | Message::HostBenchmarkFinished(_)
             | Message::OnboardingStepSelected(_)
             | Message::CompleteOnboardingWizard) => self.handle_release_message(msg),
+            msg @ (Message::ViewportInput(_)
+            | Message::SwitchToAppTab(_)
+            | Message::CloseAppTab(_)
+            | Message::AppTabStopped(_)
+            | Message::ToggleViewportToolbar
+            | Message::ToggleOrientation
+            | Message::FitGuestDisplay
+            | Message::GuestDisplayResized(_)
+            | Message::GuestTextSent(_)
+            | Message::PasteHostClipboard
+            | Message::WindowResized(_, _)
+            | Message::FileHoveredOverWindow(_)
+            | Message::FilesDroppedOnWindow(_)
+            | Message::GuestFilePushed(_)
+            | Message::OpenRawAndroidDesktop) => self.handle_viewport_stage2_message(msg),
             other => {
                 self.handle_sync_message(other);
                 Task::none()
@@ -893,11 +951,6 @@ impl CosmoDroidApp {
                 self.attach_vnc_if_available(id);
             }
             Message::VncEvent(evt) => self.on_vnc_event(evt),
-            Message::VncInput(cmd) => {
-                if let Some(tx) = &self.state.viewport.vnc_input_tx {
-                    let _ = tx.send(cmd);
-                }
-            }
             Message::DoctorCompleted(report) => {
                 self.state.host_report = *report;
                 self.state.last_toast = Some("Sistem donanım taraması güncellendi.".into());
@@ -931,13 +984,8 @@ impl CosmoDroidApp {
             | Message::SetCreateDesktopShortcuts(_)
             | Message::SetEcoMode(_)
             | Message::SetAutoStartEngineOnLaunch(_)
-            | Message::SetShowRawBootScreen(_) => self.handle_preference_toggle(&message),
-            Message::ToggleOrientation => {
-                self.state.viewport.orientation = match self.state.viewport.orientation {
-                    Orientation::Landscape => Orientation::Portrait,
-                    Orientation::Portrait => Orientation::Landscape,
-                };
-            }
+            | Message::SetShowRawBootScreen(_)
+            | Message::SetHideAndroidDesktop(_) => self.handle_preference_toggle(&message),
             Message::ToggleMute => self.state.viewport.muted = !self.state.viewport.muted,
             Message::ToggleFpsHud => {
                 self.state.viewport.show_fps_hud = !self.state.viewport.show_fps_hud;
@@ -967,6 +1015,9 @@ impl CosmoDroidApp {
             }
             Message::SetShowRawBootScreen(v) => {
                 self.state.global_config.show_raw_boot_screen = v;
+            }
+            Message::SetHideAndroidDesktop(v) => {
+                self.state.global_config.hide_android_desktop = v;
             }
             _ => return,
         }
@@ -1050,6 +1101,11 @@ impl CosmoDroidApp {
                 self.state.viewport.boot_started_at = None;
                 self.state.viewport.reveal_raw_viewport = false;
                 self.state.viewport.pending_launch_package = None;
+                self.state.viewport.active_app_package = None;
+                self.state.viewport.active_app_label = None;
+                self.state.viewport.last_app_launched_at = None;
+                self.state.viewport.last_guest_resize_sent = None;
+                self.state.open_app_tabs.clear();
                 self.state.guest_apps_synced_for_boot = false;
             }
         } else if let Some(sock) = outcome.display_socket {
@@ -1247,6 +1303,7 @@ impl CosmoDroidApp {
                             follow_ups.push(self.spawn_launch_guest_app(pkg));
                         }
                         self.tick_active_app_playtime();
+                        self.check_zero_desktop_return();
                     }
                 }
 
@@ -1592,14 +1649,51 @@ impl CosmoDroidApp {
         }
     }
 
-    fn flush_pending_playtime(&mut self) {
+    pub(crate) fn flush_pending_playtime(&mut self) {
         if self.state.viewport.playtime_ticks_unsaved > 0 {
             self.state.viewport.playtime_ticks_unsaved = 0;
             self.persist_global_config();
         }
     }
 
-    fn update_title(&mut self) -> Task<cosmic::Action<Message>> {
+    pub(crate) fn is_on_instances_view(&self) -> bool {
+        self.nav.active_data::<AppSection>() == Some(&AppSection::Instances)
+    }
+
+    fn check_zero_desktop_return(&mut self) {
+        if !self.state.global_config.hide_android_desktop
+            || self.state.viewport.reveal_raw_viewport
+            || self.state.viewport.pending_launch_package.is_some()
+            || !self.is_on_instances_view()
+        {
+            return;
+        }
+        if let Some(launched_at) = self.state.viewport.last_app_launched_at
+            && launched_at.elapsed() < Duration::from_secs(6)
+        {
+            return;
+        }
+        let Some(fg) = self.state.active_foreground_package() else {
+            return;
+        };
+        if cosmodroid_daemon::is_android_launcher_package(fg) {
+            self.flush_pending_playtime();
+            self.activate_section(AppSection::Library);
+            self.state.last_toast =
+                Some("Uygulama kapandı — Uygulamalarım ekranına dönüldü.".into());
+        } else if let Some(tab) = self
+            .state
+            .open_app_tabs
+            .iter()
+            .find(|t| t.package_name == fg)
+            .cloned()
+        {
+            self.state.viewport.active_app_package = Some(tab.package_name);
+            self.state.viewport.active_app_label = Some(tab.label);
+        }
+    }
+
+    pub(crate) fn update_title(&mut self) -> Task<cosmic::Action<Message>> {
         let section_title = self
             .nav
             .active_data::<AppSection>()
@@ -1863,4 +1957,12 @@ impl CosmoDroidApp {
             .spacing(sp.space_s)
             .into()
     }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn window_size_to_u32(size: cosmic::iced::Size) -> (u32, u32) {
+    (
+        size.width.max(0.0).round() as u32,
+        size.height.max(0.0).round() as u32,
+    )
 }

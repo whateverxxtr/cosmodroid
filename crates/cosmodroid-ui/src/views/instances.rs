@@ -10,7 +10,7 @@ use cosmodroid_core::Orientation;
 
 use crate::app::Message;
 use crate::state::{ContextPage, UiState};
-use crate::views::{app_icon_widget, cosmic_card, h_spacer, v_spacer};
+use crate::views::{app_icon_widget, cosmic_card, v_spacer};
 
 pub fn view(state: &UiState) -> Element<'_, Message> {
     let sp = cosmic::theme::spacing();
@@ -21,13 +21,13 @@ pub fn view(state: &UiState) -> Element<'_, Message> {
     let main_row = widget::row::with_capacity(2)
         .push(viewport_canvas)
         .push(side_bar)
-        .spacing(sp.space_s)
+        .spacing(sp.space_xs)
         .height(Length::Fill);
 
     widget::column::with_capacity(1)
         .push(main_row)
-        .spacing(sp.space_s)
-        .padding(sp.space_m)
+        .spacing(sp.space_xxs)
+        .padding([sp.space_xxs, sp.space_xs])
         .height(Length::Fill)
         .into()
 }
@@ -44,7 +44,7 @@ fn build_viewport_canvas(state: &UiState) -> Element<'_, Message> {
     }
 
     if let Some((w, h, handle)) = &state.viewport.vnc_frame {
-        return build_live_vnc_viewport(state, active, *w, *h, handle);
+        return build_live_vnc_viewport(state, *w, *h, handle);
     }
 
     build_idle_engine_canvas(state, active)
@@ -192,67 +192,23 @@ fn build_idle_engine_canvas<'a>(
 
 fn build_live_vnc_viewport<'a>(
     state: &'a UiState,
-    active: Option<&'a cosmodroid_core::InstanceConfig>,
     width: u32,
     height: u32,
     handle: &cosmic::widget::image::Handle,
 ) -> Element<'a, Message> {
     let sp = cosmic::theme::spacing();
-    let mut live_col = widget::column::with_capacity(3)
-        .spacing(sp.space_xs)
-        .height(Length::Fill)
-        .width(Length::Fill);
-
-    let title = state
-        .viewport
-        .active_app_label
-        .as_deref()
-        .or_else(|| active.map(|i| i.name.as_str()))
-        .unwrap_or("CosmoDroid");
-
-    let mut top_bar = widget::row::with_capacity(6)
-        .push(widget::button::standard("← Uygulamalarım").on_press(Message::JumpToLibrary))
-        .push(widget::text::title4(title))
-        .spacing(sp.space_s)
-        .align_y(Alignment::Center);
-
-    if state.viewport.show_fps_hud {
-        top_bar = top_bar.push(widget::text::caption(format!(
-            "{width}x{height} • {:.0} FPS",
-            state.viewport.fps
-        )));
-    }
-    top_bar = top_bar.push(h_spacer());
-
-    if let Some(inst) = active {
-        let status = state.runtime_state_for(inst.id);
-        if status == "paused" {
-            top_bar = top_bar.push(
-                widget::button::suggested("Devam Et").on_press(Message::ResumeInstance(inst.id)),
-            );
-        } else {
-            top_bar = top_bar.push(
-                widget::button::standard("Duraklat").on_press(Message::PauseInstance(inst.id)),
-            );
-        }
-        top_bar = top_bar
-            .push(widget::button::destructive("Durdur").on_press(Message::StopInstance(inst.id)));
-    }
-
-    live_col = live_col.push(
-        widget::container(top_bar)
-            .padding([sp.space_xxs, sp.space_s])
-            .width(Length::Fill)
-            .class(cosmic::style::Container::Card),
-    );
-
     let screen = crate::viewport_widget::AndroidViewportWidget::new(
         handle.clone(),
         width,
         height,
-        Message::VncInput,
+        Message::ViewportInput,
     );
-    live_col = live_col.push(screen);
+
+    let mut live_col = widget::column::with_capacity(2)
+        .push(screen)
+        .spacing(sp.space_xxs)
+        .height(Length::Fill)
+        .width(Length::Fill);
 
     if state.viewport.show_keymap_overlay {
         live_col = live_col.push(build_keymap_overlay_card(state));
@@ -286,6 +242,35 @@ fn build_keymap_overlay_card(state: &UiState) -> Element<'_, Message> {
 }
 
 fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
+    if state.viewport.toolbar_collapsed {
+        build_collapsed_side_rail()
+    } else {
+        build_expanded_side_toolbar(state)
+    }
+}
+
+fn build_collapsed_side_rail<'a>() -> Element<'a, Message> {
+    let sp = cosmic::theme::spacing();
+    let rail = widget::column::with_capacity(7)
+        .push(widget::button::standard("«").on_press(Message::ToggleViewportToolbar))
+        .push(widget::button::standard("⊞").on_press(Message::FitGuestDisplay))
+        .push(widget::button::standard("↻").on_press(Message::ToggleOrientation))
+        .push(widget::button::standard("P").on_press(Message::PasteHostClipboard))
+        .push(v_spacer())
+        .push(widget::button::standard("←").on_press(Message::AndroidNavBack))
+        .push(widget::button::standard("⌂").on_press(Message::JumpToLibrary))
+        .spacing(sp.space_xxs)
+        .align_x(Alignment::Center);
+
+    widget::container(rail)
+        .padding(sp.space_xxs)
+        .width(Length::Fixed(46.0))
+        .height(Length::Fill)
+        .class(cosmic::style::Container::Card)
+        .into()
+}
+
+fn build_expanded_side_toolbar(state: &UiState) -> Element<'_, Message> {
     let sp = cosmic::theme::spacing();
     let fps_btn = if state.keymapper.fps_pointer_locked {
         widget::button::suggested("FPS Kilidi")
@@ -315,8 +300,9 @@ fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
         ))
     };
 
-    let col = widget::column::with_capacity(11)
-        .push(widget::text::caption("Araçlar"))
+    let col = widget::column::with_capacity(14)
+        .push(widget::button::text("Daralt »").on_press(Message::ToggleViewportToolbar))
+        .push(widget::button::suggested("Ekrana Sığdır").on_press(Message::FitGuestDisplay))
         .push(
             widget::button::standard(if state.viewport.orientation == Orientation::Landscape {
                 "Dikey"
@@ -325,6 +311,7 @@ fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
             })
             .on_press(Message::ToggleOrientation),
         )
+        .push(widget::button::standard("Yapıştır").on_press(Message::PasteHostClipboard))
         .push(
             widget::button::standard(if state.viewport.muted {
                 "Sesi Aç"
@@ -358,11 +345,17 @@ fn build_side_toolbar(state: &UiState) -> Element<'_, Message> {
         .push(v_spacer())
         .push(widget::button::standard("Geri").on_press(Message::AndroidNavBack))
         .push(widget::button::standard("Uygulamalar").on_press(Message::JumpToLibrary))
-        .spacing(sp.space_xs)
+        .spacing(sp.space_xxs)
         .align_x(Alignment::Center);
 
-    widget::container(cosmic_card(col))
-        .width(Length::Fixed(128.0))
-        .height(Length::Fill)
-        .into()
+    widget::container(
+        widget::container(col)
+            .padding(sp.space_xs)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::style::Container::Card),
+    )
+    .width(Length::Fixed(118.0))
+    .height(Length::Fill)
+    .into()
 }

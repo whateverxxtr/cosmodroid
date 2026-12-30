@@ -1,5 +1,6 @@
 //! Modular `libcosmic` page views using native COSMIC spacing, typography, and card styling.
 
+pub mod app_tabs;
 pub mod instances;
 pub mod keymapper;
 pub mod library;

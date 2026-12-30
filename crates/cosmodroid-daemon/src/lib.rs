@@ -41,6 +41,7 @@ use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+pub use adb_bridge::is_android_launcher_package;
 pub use client::{ClientError, DaemonClient};
 pub use guest_client::{GuestClient, GuestClientError, GuestEndpoint};
 
@@ -71,7 +72,8 @@ pub struct Orchestrator {
     input_engines: Mutex<HashMap<Uuid, KeymapperEngine>>,
     sync_session: Mutex<Option<SyncSessionConfig>>,
     sync_sequence: AtomicU64,
-    foreground_packages: Mutex<HashMap<Uuid, String>>,
+    foreground_packages: Arc<Mutex<HashMap<Uuid, String>>>,
+    foreground_probe_in_flight: Arc<Mutex<HashSet<Uuid>>>,
     prev_cpu_samples: Mutex<HashMap<Uuid, (u64, Instant)>>,
     boot_ready_instances: Arc<Mutex<HashSet<Uuid>>>,
     boot_probe_in_flight: Arc<Mutex<HashSet<Uuid>>>,
@@ -146,7 +148,8 @@ impl Orchestrator {
             input_engines: Mutex::new(HashMap::new()),
             sync_session: Mutex::new(None),
             sync_sequence: AtomicU64::new(0),
-            foreground_packages: Mutex::new(HashMap::new()),
+            foreground_packages: Arc::new(Mutex::new(HashMap::new())),
+            foreground_probe_in_flight: Arc::new(Mutex::new(HashSet::new())),
             prev_cpu_samples: Mutex::new(HashMap::new()),
             boot_ready_instances: Arc::new(Mutex::new(HashSet::new())),
             boot_probe_in_flight: Arc::new(Mutex::new(HashSet::new())),
@@ -370,6 +373,31 @@ impl Orchestrator {
                 self.handle_simple_guest_rpc(&instance_id, GuestRequest::SetClipboard { text })
                     .await
             }
+            DaemonRequest::ResizeGuestDisplay {
+                instance_id,
+                width,
+                height,
+                dpi,
+            } => {
+                self.handle_resize_guest_display(&instance_id, width, height, dpi)
+                    .await
+            }
+            DaemonRequest::InputGuestText { instance_id, text } => {
+                self.handle_input_guest_text(&instance_id, &text).await
+            }
+            DaemonRequest::PushFileToGuest {
+                instance_id,
+                host_path,
+            } => {
+                self.handle_push_file_to_guest(&instance_id, &host_path)
+                    .await
+            }
+            other => self.handle_store_or_play_request(other).await,
+        }
+    }
+
+    async fn handle_store_or_play_request(&self, request: DaemonRequest) -> DaemonResponse {
+        match request {
             DaemonRequest::SearchStore { query, limit } => {
                 self.handle_search_store(&query, limit).await
             }
@@ -465,10 +493,60 @@ impl Orchestrator {
                 .unwrap_or(InstanceState::Stopped);
             let mut summary = to_summary(&inst, state, &self.host_report);
             summary.boot_completed = self.check_or_spawn_boot_probe(&inst, state).await;
+            summary.foreground_package = self
+                .read_or_spawn_foreground_probe(&inst, summary.boot_completed)
+                .await;
             items.push(summary);
         }
 
         DaemonResponse::Instances { items }
+    }
+
+    async fn read_or_spawn_foreground_probe(
+        &self,
+        inst: &InstanceConfig,
+        boot_completed: bool,
+    ) -> Option<String> {
+        if !boot_completed {
+            self.foreground_packages.lock().await.remove(&inst.id);
+            return None;
+        }
+        let current = self.foreground_packages.lock().await.get(&inst.id).cloned();
+        {
+            let mut in_flight = self.foreground_probe_in_flight.lock().await;
+            if !in_flight.insert(inst.id) {
+                return current;
+            }
+        }
+
+        let uuid = inst.id;
+        let port = crate::adb_bridge::adb_port_for_cid(inst.vsock_cid);
+        let fg_map = Arc::clone(&self.foreground_packages);
+        let in_flight_set = Arc::clone(&self.foreground_probe_in_flight);
+        let events = self.events.clone();
+
+        tokio::spawn(async move {
+            if let Some(pkg) = crate::adb_bridge::query_foreground_package(port).await {
+                let changed = {
+                    let mut guard = fg_map.lock().await;
+                    let prev = guard.get(&uuid).cloned();
+                    if prev.as_deref() == Some(pkg.as_str()) {
+                        false
+                    } else {
+                        guard.insert(uuid, pkg.clone());
+                        true
+                    }
+                };
+                if changed {
+                    let _ = events.send(DaemonEvent::ForegroundPackageChanged {
+                        instance_id: uuid.to_string(),
+                        package_name: pkg,
+                    });
+                }
+            }
+            in_flight_set.lock().await.remove(&uuid);
+        });
+        current
     }
 
     async fn check_or_spawn_boot_probe(&self, inst: &InstanceConfig, state: InstanceState) -> bool {
@@ -930,6 +1008,7 @@ fn to_summary(inst: &InstanceConfig, state: InstanceState, report: &HostReport) 
         eco_mode_enabled: inst.eco_mode.enabled,
         eco_target_fps: inst.eco_mode.target_fps,
         boot_completed: false,
+        foreground_package: None,
     }
 }
 
